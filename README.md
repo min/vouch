@@ -36,7 +36,7 @@ Most screen bugs happen when **state updates** and **async tasks** (network requ
 Verity solves this by separating **what your screen should do** from **actually running async tasks**:
 
 <p align="center">
-  <img alt="Verity overview — Your Feature Logic runs live in your SwiftUI/UIKit app and is exhaustively checked in swift test" src="assets/verity-architecture.png" width="840">
+  <img alt="Verity overview — Your Feature Logic runs live in your SwiftUI/UIKit app and is exhaustively checked in swift test" src="assets/verity-architecture.png" width="600">
 </p>
 
 1. **Describe your feature's rules once (`StateMachine`)** — When a user taps a button (like *Refresh*, *Filter*, or *Log Out*), update your state immediately and declare any async task that needs to run (like fetching data). No `Task {}` or networking code lives here.
@@ -50,7 +50,7 @@ Verity solves this by separating **what your screen should do** from **actually 
 ### Unit tests check the scenarios you thought of. Verity checks the timings you didn't.
 
 <p align="center">
-  <img alt="Unit Tests vs. Verity — one scripted path vs. every possible order of user taps, late responses, and mid-flight cancels" src="assets/verity-verification-flow.png" width="840">
+  <img alt="Unit Tests vs. Verity — one scripted path vs. every possible order of user taps, late responses, and mid-flight cancels" src="assets/verity-verification-flow.png" width="600">
 </p>
 
 The hardest bugs to catch in real apps aren't simple logic errors — they're **timing bugs**:

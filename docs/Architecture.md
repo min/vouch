@@ -8,7 +8,7 @@
 ## How Data Flows
 
 <p align="center">
-  <img alt="Verity Architecture" src="../assets/verity-architecture.png" width="800">
+  <img alt="Verity Architecture" src="../assets/verity-architecture.png" width="600">
 </p>
 
 1. **State updates happen immediately on `@MainActor`** so the UI reacts right away (e.g. showing a loading indicator or disabling a button against double-taps) before any background work begins.

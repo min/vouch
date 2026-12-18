@@ -3,7 +3,7 @@
 Import `VerityTesting` in your test target and call `.verify { ... }` on any `StateMachine`.
 
 <p align="center">
-  <img alt="Unit Tests vs. Verity Formal Proofs" src="../assets/verity-verification-flow.png" width="800">
+  <img alt="Unit Tests vs. Verity Formal Proofs" src="../assets/verity-verification-flow.png" width="600">
 </p>
 
 ## Declarative Proof DSL

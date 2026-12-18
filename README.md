@@ -5,7 +5,7 @@
 <h1>Verity</h1>
 
 <p>
-  <strong>A native Swift 6 formal verification engine and formally verifiable MVI <code>StateMachine</code> + <code>ViewModel</code> architecture.</strong>
+  <strong>Write your screen's state and async logic once — run it in SwiftUI or UIKit, and automatically prove it has no race conditions or broken states.</strong>
 </p>
 
 <p>
@@ -18,7 +18,7 @@
 <p>
   <a href="#what-is-verity">What</a> ·
   <a href="#why-verity">Why</a> ·
-  <a href="#at-a-glance">At a Glance</a> ·
+  <a href="#how-it-works">How It Works</a> ·
   <a href="#modules">Modules</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#documentation">Docs</a> ·
@@ -31,64 +31,72 @@
 
 ## What is Verity?
 
-Verity brings **model checking** — exhaustively exploring every reachable state and concurrent interleaving — directly into everyday Swift development across two cleanly decoupled layers:
+Most screen bugs happen when **state updates** and **async tasks** (network requests, background processing, cancellations) collide in unexpected orders.
+
+Verity solves this by separating **what your screen should do** from **actually running async tasks**:
 
 <p align="center">
-  <img alt="Verity Architecture — Same StateMachine shared by App Target (Verity) and Test Target (VerityTesting)" src="assets/verity-architecture.png" width="840">
+  <img alt="Verity overview — Your Feature Logic runs live in your SwiftUI/UIKit app and is exhaustively checked in swift test" src="assets/verity-architecture.png" width="840">
 </p>
 
-1. **Verifiable App Runtime (`Verity`)** — A lightweight, composable MVI architecture (`StateMachine`, `AsyncWork`, `Compose`/`Scope`, `@Observable @MainActor ViewModel`, `ScopedViewModel`) built for both **SwiftUI** and **UIKit**. Reducers run synchronously on `@MainActor`, expensive `Work` runs off `@MainActor` by default, and parallel completions reconcile serially.
-2. **Native Formal Verification Engine (`VerityTesting`, `VerityCore`, `VerityTranspiler`, `verity` CLI)** — A pure-Swift explicit-state model checker (BFS/DFS + Tarjan SCC weak/strong fairness liveness) that verifies your production `StateMachine`s directly inside `swift test`, transpiles Swift `actor`s (automatically splitting `async` methods at every `await` to expose reentrancy bugs), and checks standard `.tla`/`.cfg` specs.
+1. **Describe your feature's rules once (`StateMachine`)** — When a user taps a button (like *Refresh*, *Filter*, or *Log Out*), update your state immediately and declare any async task that needs to run (like fetching data). No `Task {}` or networking code lives here.
+2. **Run it live in your app (`ViewModel`)** — Drives SwiftUI (`@Observable`, two-way bindings) or UIKit (`observe`, `AsyncStream`), runs heavy tasks off the main thread automatically, cancels stale work, and applies results back on the main thread one at a time.
+3. **Test every possible timing automatically (`VerityTesting`)** — Inside `swift test`, Verity explores **every possible order** of user taps, slow responses, errors, and mid-flight cancellations on that exact same feature logic — no sleeps, no flaky mocks.
 
 ---
 
 ## Why Verity?
 
-### Unit tests check the scenarios you thought of. Verity checks the interleavings you didn't.
+### Unit tests check the scenarios you thought of. Verity checks the timings you didn't.
 
 <p align="center">
-  <img alt="Unit Tests vs. Verity Formal Proofs — Single scripted path vs. exhaustive prism state-space exploration" src="assets/verity-verification-flow.png" width="840">
+  <img alt="Unit Tests vs. Verity — one scripted path vs. every possible order of user taps, late responses, and mid-flight cancels" src="assets/verity-verification-flow.png" width="840">
 </p>
 
-The hardest bugs in real apps aren't simple logic errors — they're **state and timing bugs**:
+The hardest bugs to catch in real apps aren't simple logic errors — they're **timing bugs**:
 
-- A slow background response arrives out of order and overwrites fresher data.
-- A user logs out or switches tabs while three requests are in flight, and a late completion resurrects stale state.
-- A cancellation races with a background completion arriving a millisecond earlier.
-- A multi-source screen degrades or retries into an infinite loading spinner.
-- A Swift `actor` suspends at `await`, another task reenters and mutates state, and the first task resumes with stale assumptions.
+- A slow network response arrives late and overwrites newer data.
+- A user logs out while three requests are in flight, and a late completion puts stale data back on screen.
+- A cancellation arrives a millisecond after a background task already finished.
+- A partial error or retry leaves a loading spinner stuck forever.
+- A Swift `actor` suspends at `await`, another task enters and changes state, and the first task resumes with stale assumptions.
 
-| | Traditional Unit Tests | Verity Formal Proofs |
+| | Traditional Unit Tests | Verity |
 |---|---|---|
-| **What you write** | Hand-picked input/output scenarios | Properties that must **always** (`Always`/`Never`) or **eventually** (`LeadsTo`) hold |
-| **Concurrency & timing** | Fragile sleeps, mocks, or missed races | Exhaustively explores **every** interleaving, out-of-order completion, and cancel race |
-| **When a bug exists** | Only caught if you wrote that exact test | Prints the **shortest counterexample trace**, field-level diffs, and a Swift regression test |
-| **Spec drift** | — | **Zero** — verifies your exact production `StateMachine` (`@ProofIgnored` skips heavy payloads) |
+| **What you write** | Step-by-step scripted scenarios | Simple rules that must **always** hold (e.g., *"never show data after logout"*) or **eventually** happen (e.g., *"loading always finishes"*) |
+| **Async & timing edge cases** | Easy to miss or flaky with timers | Automatically tries **every possible order** of taps, late responses, failures, and cancellations |
+| **When a bug exists** | Only caught if you scripted that exact sequence | Prints the **exact shortest sequence of steps** to reproduce it (plus a ready-to-paste Swift test) |
+| **Keeps in sync with code** | — | Checks your **real production feature logic** directly — no separate spec file to drift out of date |
 
-### Design Principles
+### Built for Production Swift Apps
 
-- **Zero app-binary overhead** — Your app target imports only `Verity`. The parser, transpiler, and model checker stay strictly in test targets or the CLI.
-- **Strict Swift 6 concurrency** — Built with `-warnings-as-errors`, zero `@unchecked Sendable`, and zero external dependencies.
-- **Self-verified** — `ViewModel`'s own FIFO reentrant dispatch, cancellation gate, `inFlightWork` mirror, and task termination are formally proved by Verity itself.
+- **Zero app-binary bloat** — Your app target imports only `Verity`. The verification engine (`VerityTesting`) lives exclusively in your test target.
+- **Works with SwiftUI & UIKit** — Native `@Observable` + `Binding` support for SwiftUI, and deduplicated `observe` / `AsyncStream` APIs for `UIViewController` and `UIView`.
+- **Strict Swift 6, zero dependencies** — Builds cleanly with `-warnings-as-errors`, zero `@unchecked Sendable`, and zero third-party packages.
+- **Self-verified** — `ViewModel`'s own reentrant dispatch, cancellation gate, and task cleanup are formally proved by Verity itself.
 
 ---
 
-## At a Glance
+## How It Works
 
-### 1. Ship the `StateMachine` in your app (`import Verity`)
+### 1. Hook up your feature in your app (`import Verity`)
+
+Your `StateMachine` handles state transitions synchronously on the main thread, and `ViewModel` executes any returned async tasks in the background:
 
 ```swift
 import Verity
 
-let viewModel = ViewModel(DashboardMachine()) { operation in
-    switch operation {
+let viewModel = ViewModel(DashboardMachine()) { task in
+    switch task {
     case .fetchDashboard: try await api.fetchDashboard()
     case .filterItems(let filter): await filterEngine.apply(filter)
     }
 }
 ```
 
-### 2. Prove every interleaving in your tests (`import VerityTesting`)
+### 2. Prove every timing in your tests (`import VerityTesting`)
+
+Instead of scripting one happy path, tell Verity which actions a user can trigger and which rules must never break:
 
 ```swift
 import Testing
@@ -96,23 +104,29 @@ import VerityTesting
 
 @Test func verifyDashboard() {
     let result = DashboardMachine().verify {
+        // Actions a user can take
         Action(.refresh, when: { $0.phase != .loading }, maxTimes: 2)
         Action(anyOf: [.selectFilter(.all), .selectFilter(.active)], maxTimes: 2)
 
+        // Rules that must ALWAYS hold (across every timing & order)
         Always("settledFilterMatchesSelection") {
             $0.isFiltering || $0.displayedFilter == nil || $0.displayedFilter == $0.filter
         }
         Never("displayedFilterDuringFailure") {
             $0.phase == .failed && $0.displayedFilter != nil
         }
+
+        // Rules that must EVENTUALLY happen (no stuck spinners)
         LeadsTo("loadingAlwaysSettles", from: { $0.phase == .loading }, to: { $0.phase != .loading })
+
+        // Even simulate late responses racing with cancellation
         Options(allowCancelRaces: true)
     }
     #expect(result.passed, "\(result.report)")
 }
 ```
 
-### 3. Get minimal counterexample traces when a race exists
+### 3. If a race condition exists, Verity shows you the exact steps
 
 ```text
 FAIL  BuggyFeedMachine
@@ -128,14 +142,16 @@ FAIL  BuggyFeedMachine
 
 ## Modules
 
-| Product | Layer | Purpose | Dependencies |
+Verity is split into focused SwiftPM products — most apps only need **`Verity`** (in the app target) and **`VerityTesting`** (in tests). The lower-level TLA+ and Swift `actor` verification engine is also available standalone.
+
+| Product | Where to Use | Purpose | Dependencies |
 |---|---|---|---|
-| **`Verity`** | App target | `StateMachine`, `AsyncWork`, `Executor`, `@ProofIgnored`, `Compose`/`Scope`/`CaseLens`, `@Observable @MainActor ViewModel`, `ScopedViewModel`, `IntentHandle`, UIKit `observe`/`AsyncStream`, SwiftUI `binding` | None |
-| **`VerityTesting`** | Test target | `machine.verify { ... }` (`@ProofBuilder`: `Action`, `Always`, `Never`, `Eventually`, `LeadsTo`, `OnWork`, `Options`), field-level diff traces, action coverage reports | `Verity`, `VerityCore` |
-| **`VerityCore`** | Engine | Standalone TLA+ lexer, parser (column-aligned `/\` & `\/`), `.cfg` parser, evaluator, BFS/DFS model checker, Tarjan SCC liveness/fairness (`WF`/`SF`), coverage reports | None |
-| **`VerityTranspiler`** | Engine | Swift-to-TLA+ transpiler (`struct`, `enum`, `actor`, `choose`/`either`) + automatic `actor` `async`/`await` reentrancy splitting | `VerityCore` |
-| **`VerityChecker`** | Engine | High-level facade (`VerityCheck.checkSwift`, `checkTLA`, `transpileSwift`) + `EmbeddedModelChecker` | `VerityCore`, `VerityTranspiler` |
-| **`verity`** | CLI | Standalone executable (`check`, `transpile`, `--coverage`, `--emit-tla`, `--emit-test`, `--format json`) | `VerityCore`, `VerityTranspiler`, `VerityChecker` |
+| **`Verity`** | App target | `StateMachine`, `AsyncWork`, `Executor`, `@ProofIgnored`, `Compose`/`Scope`, `@Observable @MainActor ViewModel`, `ScopedViewModel`, `IntentHandle`, UIKit `observe`/`AsyncStream`, SwiftUI `binding` | None |
+| **`VerityTesting`** | Test target | `machine.verify { ... }` (`Action`, `Always`, `Never`, `Eventually`, `LeadsTo`, `OnWork`, `Options`), field-level diff traces, and action coverage reports | `Verity`, `VerityCore` |
+| **`VerityCore`** | Standalone engine | Pure-Swift TLA+ parser, evaluator, BFS/DFS model checker, liveness/fairness checker (`WF`/`SF`), and coverage reports | None |
+| **`VerityTranspiler`** | Standalone engine | Swift-to-TLA+ transpiler (`struct`, `enum`, `actor`, `choose`/`either`) with automatic `actor` `async`/`await` reentrancy splitting | `VerityCore` |
+| **`VerityChecker`** | Standalone engine | High-level verification API (`VerityCheck.checkSwift`, `checkTLA`, `transpileSwift`) + `EmbeddedModelChecker` | `VerityCore`, `VerityTranspiler` |
+| **`verity`** | CLI | Command-line tool (`check`, `transpile`, `--coverage`, `--emit-tla`, `--emit-test`, `--format json`) | `VerityCore`, `VerityTranspiler`, `VerityChecker` |
 
 ---
 
@@ -170,10 +186,10 @@ targets: [
 
 | Guide | Covers |
 |---|---|
-| [Architecture (`Verity`)](docs/Architecture.md) | `StateMachine`, `ViewModel`, `AsyncWork`, `@ProofIgnored`, `Compose`/`Scope` |
+| [Architecture (`Verity`)](docs/Architecture.md) | `StateMachine`, `ViewModel`, `AsyncWork`, `@ProofIgnored`, composing features with `Compose` & `Scope` |
 | [Writing Proofs (`VerityTesting`)](docs/WritingProofs.md) | `@ProofBuilder`, `Action`, `Always`/`Never`/`LeadsTo`, cancel races, coverage reports |
 | [SwiftUI & UIKit Integration](docs/UIKitAndSwiftUI.md) | `@Observable`, `binding`, `UIViewController`/`UIView` `observe`, `ScopedViewModel` |
-| [CLI, Swift Actors & TLA+](docs/CLIAndTLA.md) | `verity` CLI, `actor` `await` reentrancy splitting, raw `.tla`/`.cfg` checking |
+| [CLI, Swift Actors & TLA+](docs/CLIAndTLA.md) | `verity` CLI, catching Swift `actor` `await` reentrancy bugs, raw `.tla`/`.cfg` specs |
 
 ---
 
@@ -183,7 +199,7 @@ targets: [
 # Run all test suites (57 tests, strict Swift 6)
 swift test
 
-# Check a top-level Swift spec and emit a regression test on failure
+# Check a standalone Swift spec and emit a regression test on failure
 swift run verity Examples/Counter.swift --emit-test
 
 # Catch a Swift actor async/await reentrancy bug automatically

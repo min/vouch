@@ -1,16 +1,19 @@
 # Architecture (`Verity`)
 
-`Verity` separates your feature into a **pure state-machine blueprint** (`StateMachine`) and a **live runtime container** (`ViewModel`).
+`Verity` splits a feature into two simple parts:
 
-## The Loop
+1. **Your feature logic (`StateMachine`)** — A plain Swift struct that says *"when this user action happens, update state like this and run these async tasks."* It has no networking, timers, or UI code, so it's deterministic and easy to verify.
+2. **The live runner (`ViewModel`)** — Holds your state for SwiftUI or UIKit, runs async tasks in the background, cancels stale tasks, and feeds results back onto the main thread one at a time.
+
+## How Data Flows
 
 <p align="center">
   <img alt="Verity Architecture" src="../assets/verity-architecture.png" width="800">
 </p>
 
-1. **`reduce(_:intent:)` runs synchronously on `@MainActor`** so UI feedback is immediate and double-tap / reentrancy guards take effect atomically before any async task begins.
-2. **Async `Work` runs off `@MainActor`** by default via `Task.detached(priority:)` (`Executor.background`), preventing expensive CPU or I/O work from stalling UI frames. Use `Executor.mainActor` (or `AsyncWork.mainActor`) for lightweight UI effects like haptics or focus.
-3. **Reconciliation is serialized on `@MainActor`:** Multiple background tasks execute in parallel, never mutate `State` directly, and deliver completion `Intent`s back onto `@MainActor` one at a time.
+1. **State updates happen immediately on `@MainActor`** so the UI reacts right away (e.g. showing a loading indicator or disabling a button against double-taps) before any background work begins.
+2. **Async tasks run off `@MainActor` by default** via `Task.detached(priority:)` (`Executor.background`), keeping heavy CPU or network work from stalling UI frames. Use `Executor.mainActor` (or `AsyncWork.mainActor`) for quick UI-only effects like haptics or focus.
+3. **Results come back one at a time on `@MainActor`:** Multiple background tasks can run in parallel, never mutate `State` directly, and deliver their completion results serially through your state update function.
 
 ## Keeping Production Payloads Out of BFS (`@ProofIgnored`)
 

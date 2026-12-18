@@ -1,6 +1,6 @@
 # Verity
 
-A native Swift 6 formal verification engine and formally verifiable MVI `StateMachine` + `ViewModel` architecture — zero external dependencies, zero JVM required.
+A native Swift 6 formal verification engine and formally verifiable MVI `StateMachine` + `ViewModel` architecture with zero external dependencies.
 
 ## What is Verity?
 
@@ -25,7 +25,7 @@ Traditional unit tests have to guess these exact timings (often with flaky sleep
 ### Why not separate TLA+ specs?
 - **No spec drift:** Hand-written TLA+ models quickly diverge from production code. With `Verity`, your **exact production `StateMachine`** is what gets verified (`@ProofIgnored` keeps runtime payloads like `[Order]` or `Date` out of the state space).
 - **Zero app-binary bloat:** Your app target only imports `Verity`. The model checker (`VerityTesting`) lives exclusively in your test target.
-- **Pure Swift 6, zero JVM:** Runs in milliseconds inside `swift test` and Xcode Test Navigator with strict Swift 6 concurrency and no external dependencies.
+- **Pure Swift 6:** Runs in milliseconds inside `swift test` and Xcode Test Navigator with strict Swift 6 concurrency and no external dependencies.
 - **Self-verified:** Even `ViewModel`'s own FIFO reentrant dispatch, cancellation gate, `inFlightWork` mirror, and task termination are formally proved by Verity itself.
 
 ## Installation (Swift Package Manager)

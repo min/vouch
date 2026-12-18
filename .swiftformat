@@ -1,0 +1,26 @@
+--swiftversion 6.0
+--indent 4
+--maxwidth 120
+--commas always
+--trimwhitespace always
+--self remove
+--patternlet inline
+--stripunusedargs closure-only
+--ranges no-space
+--operatorfunc spaced
+--elseposition same-line
+--guardelse same-line
+--wraparguments before-first
+--wrapparameters before-first
+--wrapcollections before-first
+--funcattributes prev-line
+--typeattributes prev-line
+--storedvarattrs same-line
+--computedvarattrs prev-line
+--header strip
+--enable sortDeclarations
+# redundantSendable strips `Sendable` conformances it thinks are implied, but
+# enums/structs are NOT always implicitly Sendable — dropping it can be a real
+# regression. Keep multiline braces compatible with SwiftLint.
+--disable redundantClosure,redundantSendable,wrapMultilineStatementBraces
+--exclude **/.build,**/build,DerivedData,.build-artifacts,.swiftpm

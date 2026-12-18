@@ -1,0 +1,573 @@
+import Foundation
+
+// MARK: - CaseLens (Prism for Enum Intents & Work)
+
+/// Bidirectional projection between a parent enum (e.g. `AppIntent`) and a child case (e.g. `FeedIntent`).
+public struct CaseLens<Parent: Sendable, Child: Sendable>: Sendable {
+    public let embed: @Sendable (Child) -> Parent
+    public let extract: @Sendable (Parent) -> Child?
+
+    public init(
+        embed: @escaping @Sendable (Child) -> Parent,
+        extract: @escaping @Sendable (Parent) -> Child?
+    ) {
+        self.embed = embed
+        self.extract = extract
+    }
+
+    /// Identity lens when parent and child share the exact same type.
+    public static var identity: CaseLens<Parent, Parent> {
+        CaseLens<Parent, Parent>(embed: { $0 }, extract: { $0 })
+    }
+}
+
+// MARK: - Type-Erased StateMachine
+
+/// Type-erased `StateMachine` wrapper used internally by `@StateMachineBuilder` and `Compose`.
+public struct AnyStateMachine<
+    State: Hashable & Sendable,
+    Intent: Hashable & Sendable,
+    Work: Hashable & Sendable
+>: StateMachine {
+    public let initialState: State
+
+    private let _reduce: @Sendable (inout State, Intent) -> [Work]
+    private let _shouldCancel: @Sendable (Work, Intent, State) -> Bool
+    private let _cancellationIntent: @Sendable (Intent) -> Intent?
+    private let _executor: @Sendable (Work) -> Executor?
+    private let _userIntents: @Sendable (State) -> [Intent]
+    private let _outcomes: @Sendable (Work) -> [Intent]
+    public let invariants: [Invariant<State>]
+    public let liveness: [Liveness<State>]
+
+    public init<M: StateMachine>(_ machine: M) where M.State == State, M.Intent == Intent, M.Work == Work {
+        initialState = machine.initialState
+        _reduce = { state, intent in machine.reduce(&state, intent: intent) }
+        _shouldCancel = { work, intent, state in machine.shouldCancel(work, on: intent, state: state) }
+        _cancellationIntent = { intent in machine.cancellationIntent(for: intent) }
+        _executor = { work in machine.executor(for: work) }
+        _userIntents = { state in machine.userIntents(in: state) }
+        _outcomes = { work in machine.outcomes(of: work) }
+        invariants = machine.invariants
+        liveness = machine.liveness
+    }
+
+    init(
+        initialState: State,
+        reduce: @escaping @Sendable (inout State, Intent) -> [Work],
+        shouldCancel: @escaping @Sendable (Work, Intent, State) -> Bool = { _, _, _ in false },
+        cancellationIntent: @escaping @Sendable (Intent) -> Intent? = { _ in nil },
+        executor: @escaping @Sendable (Work) -> Executor? = { _ in nil },
+        userIntents: @escaping @Sendable (State) -> [Intent] = { _ in [] },
+        outcomes: @escaping @Sendable (Work) -> [Intent] = { _ in [] },
+        invariants: [Invariant<State>] = [],
+        liveness: [Liveness<State>] = []
+    ) {
+        self.initialState = initialState
+        _reduce = reduce
+        _shouldCancel = shouldCancel
+        _cancellationIntent = cancellationIntent
+        _executor = executor
+        _userIntents = userIntents
+        _outcomes = outcomes
+        self.invariants = invariants
+        self.liveness = liveness
+    }
+
+    public func reduce(_ state: inout State, intent: Intent) -> [Work] {
+        _reduce(&state, intent)
+    }
+
+    public func shouldCancel(_ work: Work, on intent: Intent, state: State) -> Bool {
+        _shouldCancel(work, intent, state)
+    }
+
+    public func cancellationIntent(for intent: Intent) -> Intent? {
+        _cancellationIntent(intent)
+    }
+
+    public func executor(for work: Work) -> Executor {
+        _executor(work) ?? .background(priority: nil)
+    }
+
+    func explicitExecutor(for work: Work) -> Executor? {
+        _executor(work)
+    }
+
+    public func userIntents(in state: State) -> [Intent] {
+        _userIntents(state)
+    }
+
+    public func outcomes(of work: Work) -> [Intent] {
+        _outcomes(work)
+    }
+}
+
+// MARK: - Scoping a Child StateMachine into a Parent Domain
+
+/// A child `StateMachine` lifted into a parent `(ParentState, ParentIntent, ParentWork)` domain.
+/// Preserves the child's reducer, work, cancellation rules, executor policy, verification intents/outcomes,
+/// invariants, and liveness properties.
+public struct ScopedStateMachine<
+    Child: StateMachine,
+    ParentState: Hashable & Sendable,
+    ParentIntent: Hashable & Sendable,
+    ParentWork: Hashable & Sendable
+>: StateMachine {
+    public let initialState: ParentState
+    private let child: Child
+    private let statePath: WritableKeyPath<ParentState, Child.State> & Sendable
+    private let intentLens: CaseLens<ParentIntent, Child.Intent>
+    private let workLens: CaseLens<ParentWork, Child.Work>
+    private let label: String
+
+    public init(
+        child: Child,
+        initialParentState: ParentState,
+        state statePath: WritableKeyPath<ParentState, Child.State> & Sendable,
+        intent intentLens: CaseLens<ParentIntent, Child.Intent>,
+        work workLens: CaseLens<ParentWork, Child.Work>,
+        label: String? = nil
+    ) {
+        self.child = child
+        initialState = initialParentState
+        self.statePath = statePath
+        self.intentLens = intentLens
+        self.workLens = workLens
+        self.label = label ?? String(describing: Child.self)
+    }
+
+    public func reduce(_ state: inout ParentState, intent: ParentIntent) -> [ParentWork] {
+        guard let childIntent = intentLens.extract(intent) else { return [] }
+        let childWork = child.reduce(&state[keyPath: statePath], intent: childIntent)
+        return childWork.map(workLens.embed)
+    }
+
+    public func shouldCancel(_ work: ParentWork, on intent: ParentIntent, state: ParentState) -> Bool {
+        guard let childWork = workLens.extract(work),
+              let childIntent = intentLens.extract(intent) else {
+            return false
+        }
+        return child.shouldCancel(childWork, on: childIntent, state: state[keyPath: statePath])
+    }
+
+    public func cancellationIntent(for intent: ParentIntent) -> ParentIntent? {
+        guard let childIntent = intentLens.extract(intent),
+              let childCancel = child.cancellationIntent(for: childIntent) else {
+            return nil
+        }
+        return intentLens.embed(childCancel)
+    }
+
+    public func executor(for work: ParentWork) -> Executor {
+        if let childWork = workLens.extract(work) {
+            return child.executor(for: childWork)
+        }
+        return .background(priority: nil)
+    }
+
+    func explicitExecutor(for work: ParentWork) -> Executor? {
+        guard let childWork = workLens.extract(work) else { return nil }
+        return child.executor(for: childWork)
+    }
+
+    public func userIntents(in state: ParentState) -> [ParentIntent] {
+        child.userIntents(in: state[keyPath: statePath]).map(intentLens.embed)
+    }
+
+    public func outcomes(of work: ParentWork) -> [ParentIntent] {
+        guard let childWork = workLens.extract(work) else { return [] }
+        return child.outcomes(of: childWork).map(intentLens.embed)
+    }
+
+    public var invariants: [Invariant<ParentState>] {
+        let path = statePath
+        let prefix = label
+        return child.invariants.map { inv in
+            Invariant("\(prefix).\(inv.name)") { parentState in
+                inv.check(parentState[keyPath: path])
+            }
+        }
+    }
+
+    public var liveness: [Liveness<ParentState>] {
+        let path = statePath
+        let prefix = label
+        return child.liveness.map { prop in
+            switch prop {
+            case .eventually(let name, let pred):
+                .eventually("\(prefix).\(name)") { pred($0[keyPath: path]) }
+            case .leadsTo(let name, let from, let to):
+                .leadsTo(
+                    "\(prefix).\(name)",
+                    from: { from($0[keyPath: path]) },
+                    to: { to($0[keyPath: path]) }
+                )
+            case .alwaysEventually(let name, let pred):
+                .alwaysEventually("\(prefix).\(name)") { pred($0[keyPath: path]) }
+            }
+        }
+    }
+}
+
+// MARK: - Inline Reducer Component (for Cross-Feature Coordination)
+
+/// Lightweight reducer component for cross-feature glue logic inside `Compose { ... }`.
+public struct Reduce<
+    State: Hashable & Sendable,
+    Intent: Hashable & Sendable,
+    Work: Hashable & Sendable
+>: Sendable {
+    let body: @Sendable (inout State, Intent) -> [Work]
+
+    public init(_ body: @escaping @Sendable (inout State, Intent) -> [Work]) {
+        self.body = body
+    }
+}
+
+// MARK: - Result Builder & Composed StateMachine
+
+/// A composable component operating on `(State, Intent, Work)` used inside `Compose(initialState:) { ... }`.
+public struct StateMachineComponent<
+    State: Hashable & Sendable,
+    Intent: Hashable & Sendable,
+    Work: Hashable & Sendable
+>: Sendable {
+    let reduce: @Sendable (inout State, Intent) -> [Work]
+    let shouldCancel: @Sendable (Work, Intent, State) -> Bool
+    let cancellationIntent: @Sendable (Intent) -> Intent?
+    let explicitExecutor: @Sendable (Work) -> Executor?
+    let userIntents: @Sendable (State) -> [Intent]
+    let outcomes: @Sendable (Work) -> [Intent]
+    let invariants: [Invariant<State>]
+    let liveness: [Liveness<State>]
+
+    public init<M: StateMachine>(_ machine: M) where M.State == State, M.Intent == Intent, M.Work == Work {
+        reduce = { state, intent in machine.reduce(&state, intent: intent) }
+        shouldCancel = { work, intent, state in machine.shouldCancel(work, on: intent, state: state) }
+        cancellationIntent = { intent in machine.cancellationIntent(for: intent) }
+        explicitExecutor = { work in machine.executor(for: work) }
+        userIntents = { state in machine.userIntents(in: state) }
+        outcomes = { work in machine.outcomes(of: work) }
+        invariants = machine.invariants
+        liveness = machine.liveness
+    }
+
+    init(
+        reduce: @escaping @Sendable (inout State, Intent) -> [Work] = { _, _ in [] },
+        shouldCancel: @escaping @Sendable (Work, Intent, State) -> Bool = { _, _, _ in false },
+        cancellationIntent: @escaping @Sendable (Intent) -> Intent? = { _ in nil },
+        explicitExecutor: @escaping @Sendable (Work) -> Executor? = { _ in nil },
+        userIntents: @escaping @Sendable (State) -> [Intent] = { _ in [] },
+        outcomes: @escaping @Sendable (Work) -> [Intent] = { _ in [] },
+        invariants: [Invariant<State>] = [],
+        liveness: [Liveness<State>] = []
+    ) {
+        self.reduce = reduce
+        self.shouldCancel = shouldCancel
+        self.cancellationIntent = cancellationIntent
+        self.explicitExecutor = explicitExecutor
+        self.userIntents = userIntents
+        self.outcomes = outcomes
+        self.invariants = invariants
+        self.liveness = liveness
+    }
+}
+
+/// Scopes a child `StateMachine` directly into a `StateMachineComponent` for use inside `Compose { ... }`.
+public struct Scope<
+    Child: StateMachine,
+    ParentState: Hashable & Sendable,
+    ParentIntent: Hashable & Sendable,
+    ParentWork: Hashable & Sendable
+>: Sendable {
+    let component: StateMachineComponent<ParentState, ParentIntent, ParentWork>
+
+    public init(
+        state statePath: WritableKeyPath<ParentState, Child.State> & Sendable,
+        intent intentLens: CaseLens<ParentIntent, Child.Intent>,
+        work workLens: CaseLens<ParentWork, Child.Work>,
+        label: String? = nil,
+        _ child: Child
+    ) {
+        let prefix = label ?? String(describing: Child.self)
+        let liftedInvariants: [Invariant<ParentState>] = child.invariants.map { inv in
+            Invariant("\(prefix).\(inv.name)") { inv.check($0[keyPath: statePath]) }
+        }
+        let liftedLiveness: [Liveness<ParentState>] = child.liveness.map { prop in
+            switch prop {
+            case .eventually(let n, let p):
+                .eventually("\(prefix).\(n)") { p($0[keyPath: statePath]) }
+            case .leadsTo(let n, let f, let t):
+                .leadsTo(
+                    "\(prefix).\(n)", from: { f($0[keyPath: statePath]) }, to: { t($0[keyPath: statePath]) }
+                )
+            case .alwaysEventually(let n, let p):
+                .alwaysEventually("\(prefix).\(n)") { p($0[keyPath: statePath]) }
+            }
+        }
+        component = StateMachineComponent(
+            reduce: { parentState, parentIntent in
+                guard let childIntent = intentLens.extract(parentIntent) else { return [] }
+                return child.reduce(&parentState[keyPath: statePath], intent: childIntent).map(workLens.embed)
+            },
+            shouldCancel: { parentWork, parentIntent, parentState in
+                guard let cw = workLens.extract(parentWork),
+                      let ci = intentLens.extract(parentIntent) else { return false }
+                return child.shouldCancel(cw, on: ci, state: parentState[keyPath: statePath])
+            },
+            cancellationIntent: { parentIntent in
+                guard let ci = intentLens.extract(parentIntent),
+                      let cancel = child.cancellationIntent(for: ci) else { return nil }
+                return intentLens.embed(cancel)
+            },
+            explicitExecutor: { parentWork in
+                guard let cw = workLens.extract(parentWork) else { return nil }
+                return child.executor(for: cw)
+            },
+            userIntents: { parentState in
+                child.userIntents(in: parentState[keyPath: statePath]).map(intentLens.embed)
+            },
+            outcomes: { parentWork in
+                guard let cw = workLens.extract(parentWork) else { return [] }
+                return child.outcomes(of: cw).map(intentLens.embed)
+            },
+            invariants: liftedInvariants,
+            liveness: liftedLiveness
+        )
+    }
+
+    /// Convenience initializer for synchronous child machines (`Work == Never`).
+    public init(
+        state statePath: WritableKeyPath<ParentState, Child.State> & Sendable,
+        intent intentLens: CaseLens<ParentIntent, Child.Intent>,
+        label: String? = nil,
+        _ child: Child
+    ) where Child.Work == Never {
+        let prefix = label ?? String(describing: Child.self)
+        let liftedInvariants: [Invariant<ParentState>] = child.invariants.map { inv in
+            Invariant("\(prefix).\(inv.name)") { inv.check($0[keyPath: statePath]) }
+        }
+        let liftedLiveness: [Liveness<ParentState>] = child.liveness.map { prop in
+            switch prop {
+            case .eventually(let n, let p):
+                .eventually("\(prefix).\(n)") { p($0[keyPath: statePath]) }
+            case .leadsTo(let n, let f, let t):
+                .leadsTo(
+                    "\(prefix).\(n)", from: { f($0[keyPath: statePath]) }, to: { t($0[keyPath: statePath]) }
+                )
+            case .alwaysEventually(let n, let p):
+                .alwaysEventually("\(prefix).\(n)") { p($0[keyPath: statePath]) }
+            }
+        }
+        component = StateMachineComponent(
+            reduce: { parentState, parentIntent in
+                guard let childIntent = intentLens.extract(parentIntent) else { return [] }
+                _ = child.reduce(&parentState[keyPath: statePath], intent: childIntent)
+                return []
+            },
+            shouldCancel: { _, _, _ in false },
+            cancellationIntent: { parentIntent in
+                guard let ci = intentLens.extract(parentIntent),
+                      let cancel = child.cancellationIntent(for: ci) else { return nil }
+                return intentLens.embed(cancel)
+            },
+            explicitExecutor: { _ in nil },
+            userIntents: { parentState in
+                child.userIntents(in: parentState[keyPath: statePath]).map(intentLens.embed)
+            },
+            outcomes: { _ in [] },
+            invariants: liftedInvariants,
+            liveness: liftedLiveness
+        )
+    }
+}
+
+@resultBuilder
+public enum StateMachineBuilder<
+    State: Hashable & Sendable,
+    Intent: Hashable & Sendable,
+    Work: Hashable & Sendable
+> {
+    public static func buildExpression(
+        _ component: StateMachineComponent<State, Intent, Work>
+    ) -> [StateMachineComponent<State, Intent, Work>] {
+        [component]
+    }
+
+    public static func buildExpression<M: StateMachine>(
+        _ machine: M
+    ) -> [StateMachineComponent<State, Intent, Work>]
+        where M.State == State, M.Intent == Intent, M.Work == Work {
+        [StateMachineComponent(machine)]
+    }
+
+    public static func buildExpression(
+        _ scope: Scope<some StateMachine, State, Intent, Work>
+    ) -> [StateMachineComponent<State, Intent, Work>] {
+        [scope.component]
+    }
+
+    public static func buildExpression(
+        _ reducer: Reduce<State, Intent, Work>
+    ) -> [StateMachineComponent<State, Intent, Work>] {
+        [StateMachineComponent(reduce: reducer.body)]
+    }
+
+    public static func buildBlock(
+        _ parts: [StateMachineComponent<State, Intent, Work>]...
+    ) -> [StateMachineComponent<State, Intent, Work>] {
+        parts.flatMap(\.self)
+    }
+
+    public static func buildOptional(
+        _ component: [StateMachineComponent<State, Intent, Work>]?
+    ) -> [StateMachineComponent<State, Intent, Work>] {
+        component ?? []
+    }
+
+    public static func buildEither(
+        first component: [StateMachineComponent<State, Intent, Work>]
+    ) -> [StateMachineComponent<State, Intent, Work>] {
+        component
+    }
+
+    public static func buildEither(
+        second component: [StateMachineComponent<State, Intent, Work>]
+    ) -> [StateMachineComponent<State, Intent, Work>] {
+        component
+    }
+}
+
+/// Composes multiple child `StateMachine`s (`Scope(...)`) and cross-feature `Reduce` blocks
+/// into a single unified `StateMachine` that works identically in `ViewModel` and `.verify()`.
+public struct Compose<
+    State: Hashable & Sendable,
+    Intent: Hashable & Sendable,
+    Work: Hashable & Sendable
+>: StateMachine {
+    public let initialState: State
+    private let components: [StateMachineComponent<State, Intent, Work>]
+
+    public init(
+        initialState: State,
+        @StateMachineBuilder<State, Intent, Work> _ build: () -> [StateMachineComponent<State, Intent, Work>]
+    ) {
+        self.initialState = initialState
+        components = build()
+    }
+
+    public func reduce(_ state: inout State, intent: Intent) -> [Work] {
+        var allWork: [Work] = []
+        for component in components {
+            allWork.append(contentsOf: component.reduce(&state, intent))
+        }
+        return allWork
+    }
+
+    public func shouldCancel(_ work: Work, on intent: Intent, state: State) -> Bool {
+        components.contains { $0.shouldCancel(work, intent, state) }
+    }
+
+    public func cancellationIntent(for intent: Intent) -> Intent? {
+        for component in components {
+            if let cancel = component.cancellationIntent(intent) {
+                return cancel
+            }
+        }
+        return nil
+    }
+
+    public func executor(for work: Work) -> Executor {
+        for component in components {
+            if let exec = component.explicitExecutor(work) {
+                return exec
+            }
+        }
+        return .background(priority: nil)
+    }
+
+    public func userIntents(in state: State) -> [Intent] {
+        var seen: Set<Intent> = []
+        var result: [Intent] = []
+        for component in components {
+            for intent in component.userIntents(state) where seen.insert(intent).inserted {
+                result.append(intent)
+            }
+        }
+        return result
+    }
+
+    public func outcomes(of work: Work) -> [Intent] {
+        var seen: Set<Intent> = []
+        var result: [Intent] = []
+        for component in components {
+            for intent in component.outcomes(work) where seen.insert(intent).inserted {
+                result.append(intent)
+            }
+        }
+        return result
+    }
+
+    public var invariants: [Invariant<State>] {
+        components.flatMap(\.invariants)
+    }
+
+    public var liveness: [Liveness<State>] {
+        components.flatMap(\.liveness)
+    }
+}
+
+// MARK: - Fluent Modifiers on Any StateMachine
+
+public extension StateMachine {
+    /// Attaches an additional safety `Invariant` to this `StateMachine`.
+    func invariant(
+        _ name: String,
+        _ check: @escaping @Sendable (State) -> Bool
+    ) -> AnyStateMachine<State, Intent, Work> {
+        AnyStateMachine(
+            initialState: initialState,
+            reduce: { s, i in self.reduce(&s, intent: i) },
+            shouldCancel: { w, i, s in self.shouldCancel(w, on: i, state: s) },
+            cancellationIntent: { i in self.cancellationIntent(for: i) },
+            executor: { w in self.executor(for: w) },
+            userIntents: { s in self.userIntents(in: s) },
+            outcomes: { w in self.outcomes(of: w) },
+            invariants: invariants + [Invariant(name, check)],
+            liveness: liveness
+        )
+    }
+
+    /// Attaches an additional `Liveness` temporal property to this `StateMachine`.
+    func liveness(_ property: Liveness<State>) -> AnyStateMachine<State, Intent, Work> {
+        AnyStateMachine(
+            initialState: initialState,
+            reduce: { s, i in self.reduce(&s, intent: i) },
+            shouldCancel: { w, i, s in self.shouldCancel(w, on: i, state: s) },
+            cancellationIntent: { i in self.cancellationIntent(for: i) },
+            executor: { w in self.executor(for: w) },
+            userIntents: { s in self.userIntents(in: s) },
+            outcomes: { w in self.outcomes(of: w) },
+            invariants: invariants,
+            liveness: liveness + [property]
+        )
+    }
+
+    /// Attaches an additional cross-feature cancellation rule (OR'd with existing `shouldCancel`).
+    func cancelling(
+        _ rule: @escaping @Sendable (Work, Intent, State) -> Bool
+    ) -> AnyStateMachine<State, Intent, Work> {
+        AnyStateMachine(
+            initialState: initialState,
+            reduce: { s, i in self.reduce(&s, intent: i) },
+            shouldCancel: { w, i, s in self.shouldCancel(w, on: i, state: s) || rule(w, i, s) },
+            cancellationIntent: { i in self.cancellationIntent(for: i) },
+            executor: { w in self.executor(for: w) },
+            userIntents: { s in self.userIntents(in: s) },
+            outcomes: { w in self.outcomes(of: w) },
+            invariants: invariants,
+            liveness: liveness
+        )
+    }
+}

@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift version
+        run: swift --version
+      - name: Install SwiftFormat & SwiftLint
+        run: brew install swiftformat swiftlint
+      - name: Format check (SwiftFormat)
+        run: swiftformat --lint .
+      - name: Lint (SwiftLint --strict)
+        run: swiftlint lint --strict --quiet
+      - name: Build isolated products (Swift 6 warnings-as-errors)
+        run: |
+          swift build -Xswiftc -warnings-as-errors --product Verity
+          swift build -Xswiftc -warnings-as-errors --product VerityTesting
+          swift build -Xswiftc -warnings-as-errors --product VerityCore
+          swift build -Xswiftc -warnings-as-errors --product VerityChecker
+          swift build -Xswiftc -warnings-as-errors --product verity
+      - name: Run tests (Swift 6 warnings-as-errors)
+        run: swift test -Xswiftc -warnings-as-errors
+      - name: Smoke test CLI
+        run: |
+          swift run verity Examples/TokenRefreshActorFixed.swift --coverage
+          swift run verity Examples/Mutex.tla --coverage

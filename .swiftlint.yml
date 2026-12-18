@@ -1,0 +1,72 @@
+excluded:
+  - DerivedData
+  - .build
+  - .swiftpm
+  - build
+  - .build-artifacts
+  - Examples
+
+disabled_rules:
+  - todo
+  - line_length
+  - trailing_comma
+  - type_body_length
+  - file_length
+  - function_body_length
+  - cyclomatic_complexity
+  - function_parameter_count
+  - for_where
+  - empty_count
+
+opt_in_rules:
+  # Syntax-aware: require names in multiline closures, allow shorthand on one line.
+  - anonymous_argument_in_multiline_closure
+  - empty_string
+  - explicit_init
+  - first_where
+  - force_unwrapping
+  - last_where
+  - sorted_first_last
+  - closure_spacing
+  - contains_over_filter_count
+  - redundant_nil_coalescing
+  - prefer_self_in_static_references
+
+analyzer_rules:
+  - unused_declaration
+  - unused_import
+
+identifier_name:
+  min_length:
+    warning: 2
+    error: 1
+  excluded:
+    - id
+    - x
+    - y
+    - n
+    - p
+    - q
+    - s
+    - t
+    - u
+    - v
+    - w
+    - a
+    - b
+    - c
+    - d
+    - e
+    - f
+    - g
+    - h
+    - i
+    - k
+    - l
+    - m
+    - r
+
+nesting:
+  type_level: 3
+
+reporter: "xcode"

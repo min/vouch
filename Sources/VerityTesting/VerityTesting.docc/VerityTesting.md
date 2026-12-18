@@ -4,7 +4,7 @@ Exhaustive finite-state model checking, liveness verification, and coverage anal
 
 ## Overview
 
-Import `VerityTesting` in your test targets only. Call `machine.verify { ... }` using the declarative ``ProofBuilder`` DSL to explore every reachable interleaving of user intents, concurrent background work completions, failures, and cancellation races (`allowCancelRaces: true`).
+Import `VerityTesting` in your test targets only. Call `machine.verify { ... }` using the declarative ``ProofBuilder`` DSL to explore every reachable interleaving of your declared intents, concurrent background work completions, failures, and cancellation races (`allowCancelRaces: true`).
 
 ## Topics
 

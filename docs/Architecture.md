@@ -2,7 +2,7 @@
 
 `Verity` splits a feature into two simple parts:
 
-1. **Your feature logic (`StateMachine`)** — A plain Swift struct that says *"when this user action happens, update state like this and run these async tasks."* It has no networking, timers, or UI code, so it's deterministic and easy to verify.
+1. **Your feature logic (`StateMachine`)** — A plain Swift struct that defines what `Intent`s (user or system events) your feature handles, how state updates, and which async tasks to run. It has no networking, timers, or UI code, so it's deterministic and directly verifiable.
 2. **The live runner (`ViewModel`)** — Holds your state for SwiftUI or UIKit, runs async tasks in the background, cancels stale tasks, and feeds results back onto the main thread one at a time.
 
 ## How Data Flows

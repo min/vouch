@@ -5,7 +5,7 @@
 <h1>Verity</h1>
 
 <p>
-  <strong>Write your screen's state and async logic once — run it in SwiftUI or UIKit, and automatically prove it has no race conditions or broken states.</strong>
+  <strong>Write your feature's state and async logic once — run it in SwiftUI or UIKit, and exhaustively verify your <code>Intent</code>s and state rules in <code>swift test</code>.</strong>
 </p>
 
 <p>
@@ -39,9 +39,9 @@ Verity solves this by separating **what your screen should do** from **actually 
   <img alt="Verity overview — Your Feature Logic runs live in your SwiftUI/UIKit app and is exhaustively checked in swift test" src="assets/verity-architecture.png" width="600">
 </p>
 
-1. **Describe your feature's rules once (`StateMachine`)** — When a user taps a button (like *Refresh*, *Filter*, or *Log Out*), update your state immediately and declare any async task that needs to run (like fetching data). No `Task {}` or networking code lives here.
+1. **Describe your feature's rules once (`StateMachine`)** — Define the `Intent`s (user or system events like `.refresh`, `.selectFilter`, or `.logout`) your feature accepts, how state updates immediately, and what async tasks should run. No `Task {}` or networking code lives here.
 2. **Run it live in your app (`ViewModel`)** — Drives SwiftUI (`@Observable`, two-way bindings) or UIKit (`observe`, `AsyncStream`), runs heavy tasks off the main thread automatically, cancels stale work, and applies results back on the main thread one at a time.
-3. **Test every possible timing automatically (`VerityTesting`)** — Inside `swift test`, Verity explores **every possible order** of user taps, slow responses, errors, and mid-flight cancellations on that exact same feature logic — no sleeps, no flaky mocks.
+3. **Verify every reachable timing in tests (`VerityTesting`)** — Inside `swift test`, declare which `Intent`s can fire and which rules must hold. Verity exhaustively explores **every reachable order** of those `Intent`s, late/out-of-order async responses, failures, and mid-flight cancellations — without UI tests, sleeps, or flaky mocks.
 
 ---
 
@@ -50,7 +50,7 @@ Verity solves this by separating **what your screen should do** from **actually 
 ### Unit tests check the scenarios you thought of. Verity checks the timings you didn't.
 
 <p align="center">
-  <img alt="Unit Tests vs. Verity — one scripted path vs. every possible order of user taps, late responses, and mid-flight cancels" src="assets/verity-verification-flow.png" width="600">
+  <img alt="Unit Tests vs. Verity — one scripted path vs. every reachable order of declared intents, late responses, and mid-flight cancels" src="assets/verity-verification-flow.png" width="600">
 </p>
 
 The hardest bugs to catch in real apps aren't simple logic errors — they're **timing bugs**:
@@ -64,7 +64,7 @@ The hardest bugs to catch in real apps aren't simple logic errors — they're **
 | | Traditional Unit Tests | Verity |
 |---|---|---|
 | **What you write** | Step-by-step scripted scenarios | Simple rules that must **always** hold (e.g., *"never show data after logout"*) or **eventually** happen (e.g., *"loading always finishes"*) |
-| **Async & timing edge cases** | Easy to miss or flaky with timers | Automatically tries **every possible order** of taps, late responses, failures, and cancellations |
+| **Async & timing edge cases** | Easy to miss or flaky with timers | Exhaustively explores **every reachable order** of your declared `Intent`s, late or failed async responses, and cancellations within your proof bounds |
 | **When a bug exists** | Only caught if you scripted that exact sequence | Prints the **exact shortest sequence of steps** to reproduce it (plus a ready-to-paste Swift test) |
 | **Keeps in sync with code** | — | Checks your **real production feature logic** directly — no separate spec file to drift out of date |
 
@@ -96,7 +96,7 @@ let viewModel = ViewModel(DashboardMachine()) { task in
 
 ### 2. Prove every timing in your tests (`import VerityTesting`)
 
-Instead of scripting one happy path, tell Verity which actions a user can trigger and which rules must never break:
+Instead of scripting one happy path, declare which `Intent`s can fire (and how many times) alongside the rules that must never break:
 
 ```swift
 import Testing
@@ -104,7 +104,7 @@ import VerityTesting
 
 @Test func verifyDashboard() {
     let result = DashboardMachine().verify {
-        // Actions a user can take
+        // Declared intents to explore (with preconditions & bounds)
         Action(.refresh, when: { $0.phase != .loading }, maxTimes: 2)
         Action(anyOf: [.selectFilter(.all), .selectFilter(.active)], maxTimes: 2)
 

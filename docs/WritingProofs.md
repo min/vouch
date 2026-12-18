@@ -14,7 +14,7 @@ import VerityTesting
 
 @Test func verifyDashboard() {
     let result = DashboardMachine().verify {
-        // 1. User actions with optional preconditions & invocation budgets
+        // 1. Declared intents to explore (with optional preconditions & invocation budgets)
         Action(.refresh, when: { $0.phase != .loading }, maxTimes: 2)
         Action(anyOf: [.selectFilter(.all), .selectFilter(.active)], maxTimes: 2)
 

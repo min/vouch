@@ -2,13 +2,39 @@
 
 A native Swift 6 formal verification engine and formally verifiable MVI `StateMachine` + `ViewModel` architecture — zero external dependencies, zero JVM required.
 
+## What is Verity?
+
+Verity brings **model checking** (exhaustively exploring every reachable state and concurrent interleaving) directly into everyday Swift development across two decoupled layers:
+
+1. **Verifiable App Runtime (`Verity`)** — A lightweight, composable MVI architecture (`StateMachine`, `AsyncWork`, `Compose`/`Scope`, `@Observable @MainActor ViewModel`, `ScopedViewModel`) built for both **SwiftUI** and **UIKit**. Reducers run synchronously on `@MainActor`, expensive `Work` runs off `@MainActor` by default, and parallel completions reconcile serially.
+2. **Native Formal Verification Engine (`VerityTesting`, `VerityCore`, `VerityTranspiler`, `verity` CLI)** — A pure-Swift explicit-state model checker (BFS/DFS + Tarjan SCC weak/strong fairness liveness) that verifies your production `StateMachine`s directly inside `swift test`, transpiles Swift `actor`s (automatically splitting `async` methods at every `await` to expose reentrancy bugs), and checks standard `.tla`/`.cfg` specs.
+
+## Why Verity?
+
+### Unit tests check the scenarios you thought of. Verity checks the interleavings you didn't.
+
+The hardest bugs in real apps aren't simple logic errors — they're **state & timing bugs**:
+- A slow background response arrives out of order and overwrites fresher data.
+- A user logs out or switches tabs while three requests are in flight, and a late completion resurrects stale state.
+- A cancellation races with a background completion arriving a millisecond earlier.
+- A multi-source screen degrades or retries into an infinite loading spinner.
+- A Swift `actor` suspends at `await`, another task reenters and mutates state, and the first task resumes with stale assumptions.
+
+Traditional unit tests have to guess these exact timings (often with flaky sleeps or mocks). With Verity, you state **what must always be true** (`Always` / `Never` invariants) and **what must eventually happen** (`Eventually` / `LeadsTo` liveness). Verity exhaustively explores *every* interleaving of user intents, parallel completions, out-of-order delivery, and cancel races — and if a bug exists, prints the **shortest counterexample trace** with field-level diffs and a ready-to-paste Swift regression test.
+
+### Why not separate TLA+ specs?
+- **No spec drift:** Hand-written TLA+ models quickly diverge from production code. With `Verity`, your **exact production `StateMachine`** is what gets verified (`@ProofIgnored` keeps runtime payloads like `[Order]` or `Date` out of the state space).
+- **Zero app-binary bloat:** Your app target only imports `Verity`. The model checker (`VerityTesting`) lives exclusively in your test target.
+- **Pure Swift 6, zero JVM:** Runs in milliseconds inside `swift test` and Xcode Test Navigator with strict Swift 6 concurrency and no external dependencies.
+- **Self-verified:** Even `ViewModel`'s own FIFO reentrant dispatch, cancellation gate, `inFlightWork` mirror, and task termination are formally proved by Verity itself.
+
 ## Installation (Swift Package Manager)
 
 Add `Verity` to your `Package.swift` (or via Xcode → **Add Package Dependencies**):
 
 ```swift
 dependencies: [
-    .package(url: "git@github.com:<org>/verity.git", branch: "main"),
+    .package(url: "git@github.com:min/verity.git", branch: "main"),
 ],
 targets: [
     .target(

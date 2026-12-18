@@ -4,12 +4,9 @@
 
 ## The Loop
 
-```text
-User tap (Intent) ──▶ reduce(&state, intent:) ──▶ [Work]
-                           ▲                        │
-                           │                        ▼  (Task.detached off @MainActor)
-              onSuccess / onFailure Intent ◀── ViewModel executes Work
-```
+<p align="center">
+  <img alt="Verity Architecture" src="../assets/verity-architecture.png" width="800">
+</p>
 
 1. **`reduce(_:intent:)` runs synchronously on `@MainActor`** so UI feedback is immediate and double-tap / reentrancy guards take effect atomically before any async task begins.
 2. **Async `Work` runs off `@MainActor`** by default via `Task.detached(priority:)` (`Executor.background`), preventing expensive CPU or I/O work from stalling UI frames. Use `Executor.mainActor` (or `AsyncWork.mainActor`) for lightweight UI effects like haptics or focus.

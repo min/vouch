@@ -33,16 +33,9 @@
 
 Verity brings **model checking** — exhaustively exploring every reachable state and concurrent interleaving — directly into everyday Swift development across two cleanly decoupled layers:
 
-```text
-  App Target (ships in your binary)              Test Target (never ships in app)
-  ─────────────────────────────────              ────────────────────────────────
-  import Verity                                  import VerityTesting
-
-  Intent ─▶ reduce(&state, intent:) ─▶ [Work]    machine.verify {
-               ▲                          │          Action(...)
-               │  reconcile on @MainActor ▼          Always / Never / LeadsTo
-               └─── onSuccess / onFailure ┘      } ──▶ Exhaustive BFS/DFS + Liveness
-```
+<p align="center">
+  <img alt="Verity Architecture — Same StateMachine shared by App Target (Verity) and Test Target (VerityTesting)" src="assets/verity-architecture.png" width="840">
+</p>
 
 1. **Verifiable App Runtime (`Verity`)** — A lightweight, composable MVI architecture (`StateMachine`, `AsyncWork`, `Compose`/`Scope`, `@Observable @MainActor ViewModel`, `ScopedViewModel`) built for both **SwiftUI** and **UIKit**. Reducers run synchronously on `@MainActor`, expensive `Work` runs off `@MainActor` by default, and parallel completions reconcile serially.
 2. **Native Formal Verification Engine (`VerityTesting`, `VerityCore`, `VerityTranspiler`, `verity` CLI)** — A pure-Swift explicit-state model checker (BFS/DFS + Tarjan SCC weak/strong fairness liveness) that verifies your production `StateMachine`s directly inside `swift test`, transpiles Swift `actor`s (automatically splitting `async` methods at every `await` to expose reentrancy bugs), and checks standard `.tla`/`.cfg` specs.
@@ -52,6 +45,10 @@ Verity brings **model checking** — exhaustively exploring every reachable stat
 ## Why Verity?
 
 ### Unit tests check the scenarios you thought of. Verity checks the interleavings you didn't.
+
+<p align="center">
+  <img alt="Unit Tests vs. Verity Formal Proofs — Single scripted path vs. exhaustive prism state-space exploration" src="assets/verity-verification-flow.png" width="840">
+</p>
 
 The hardest bugs in real apps aren't simple logic errors — they're **state and timing bugs**:
 

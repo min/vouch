@@ -1,10 +1,8 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/verity-logo-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/verity-logo-light.svg">
-  <img alt="Verity — Formal Verification & MVI for Swift 6" src="assets/verity-logo-light.svg" width="380">
-</picture>
+<img alt="Verity" src="assets/verity-icon.png" width="144" height="144">
+
+<h1>Verity</h1>
 
 <p>
   <strong>A native Swift 6 formal verification engine and formally verifiable MVI <code>StateMachine</code> + <code>ViewModel</code> architecture.</strong>

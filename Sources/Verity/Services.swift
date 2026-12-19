@@ -53,9 +53,15 @@ public struct ServiceValues: Sendable {
     }
 
     public static var isRunningUnderTests: Bool {
-        let env = ProcessInfo.processInfo.environment
+        let info = ProcessInfo.processInfo
+        let env = info.environment
+        let name = info.processName.lowercased()
         return env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestBundlePath"] != nil
             || env["SWIFT_TESTING_ENABLED"] != nil
+            || name.contains("xctest")
+            || name.contains("testing-helper")
+            || info.arguments.contains(where: { $0.contains(".xctest") || $0 == "--testing-library" })
             || NSClassFromString("XCTestCase") != nil
     }
 }

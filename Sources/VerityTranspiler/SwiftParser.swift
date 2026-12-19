@@ -420,10 +420,7 @@ public struct SwiftParser: Sendable {
 
         case .kwGuard:
             advance()
-            let prev = allowTrailingClosure
-            allowTrailingClosure = false
-            let cond = try parseExpr()
-            allowTrailingClosure = prev
+            let cond = try parseConditionList()
             try expect(.kwElse, "Expected 'else' in guard statement")
             let elseBody = try parseBlock()
             return .guard(condition: cond, elseBody: elseBody)
@@ -489,12 +486,23 @@ public struct SwiftParser: Sendable {
         return .either(branches)
     }
 
-    private mutating func parseIfStmt() throws -> SwiftStmt {
-        try expect(.kwIf)
+    private mutating func parseConditionList() throws -> SwiftExpr {
         let prev = allowTrailingClosure
         allowTrailingClosure = false
-        let cond = try parseExpr()
-        allowTrailingClosure = prev
+        defer { allowTrailingClosure = prev }
+
+        var cond = try parseExpr()
+        while current.kind == .comma {
+            advance()
+            let rhs = try parseExpr()
+            cond = .binary("&&", cond, rhs)
+        }
+        return cond
+    }
+
+    private mutating func parseIfStmt() throws -> SwiftStmt {
+        try expect(.kwIf)
+        let cond = try parseConditionList()
 
         let thenBody = try parseBlock()
         var elseBody: [SwiftStmt] = []

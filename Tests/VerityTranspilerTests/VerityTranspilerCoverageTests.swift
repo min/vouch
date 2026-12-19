@@ -52,8 +52,10 @@ struct VerityTranspilerCoverageTests {
 
         @StrongFair
         func reset() {
-            guard count > 0 else { return }
-            count = 0
+            guard count > 0, limit > 0 else { return }
+            if count > 0, limit >= 1 {
+                count = 0
+            }
         }
 
         @Invariant

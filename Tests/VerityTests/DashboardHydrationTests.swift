@@ -85,7 +85,7 @@ private struct DashboardMachine: StateMachine {
         var screenPhase: ScreenPhase {
             if profile.isFailed { return .blockingError }
             if !profile.isLoaded { return isHydrating ? .loading : .idle }
-            if orders.isLoaded && recommendations.isLoaded { return .ready }
+            if orders.isLoaded, recommendations.isLoaded { return .ready }
             if !failedSources.isEmpty { return .partial }
             return isHydrating ? .hydratingDetails : .partial
         }

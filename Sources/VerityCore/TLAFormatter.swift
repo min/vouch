@@ -173,8 +173,8 @@ public struct TLAFormatter: Sendable {
             let updStr = updates.map { u -> String in
                 let pathStr = u.path.map { elem -> String in
                     switch elem {
-                    case .field(let f): return ".\(f)"
-                    case .index(let idxs): return "[\(idxs.map { formatExpr($0, indent: 0) }.joined(separator: ", "))]"
+                    case .field(let f): ".\(f)"
+                    case .index(let idxs): "[\(idxs.map { formatExpr($0, indent: 0) }.joined(separator: ", "))]"
                     }
                 }.joined()
                 return "!\(pathStr) = \(formatExpr(u.value, indent: 0))"

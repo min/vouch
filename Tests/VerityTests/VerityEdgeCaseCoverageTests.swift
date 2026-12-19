@@ -1,11 +1,11 @@
 import Foundation
 import os
-#if canImport(SwiftUI)
-    import SwiftUI
-#endif
 import Testing
 import Verity
 import VerityTesting
+#if canImport(SwiftUI)
+    import SwiftUI
+#endif
 
 // MARK: - Helpers
 
@@ -362,10 +362,10 @@ struct VerityEdgeCaseCoverageTests {
         #expect(scoped.invariants[0].check(parentState))
         #expect(scoped.liveness.count == 3)
 
-        /// Test Compose builder with if/else, optional, direct component, and direct machine
         func buildComposed(includeOptional: Bool, useFirstBranch: Bool) -> Compose<
             NestedParentState, NestedParentIntent, NestedParentWork
         > {
+            // Exercise Compose builder with if/else, optional, direct component, and direct machine
             Compose(initialState: NestedParentState()) {
                 Scope(
                     state: \.worker,

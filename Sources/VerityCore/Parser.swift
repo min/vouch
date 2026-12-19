@@ -281,7 +281,7 @@ public struct TLAParser: Sendable {
         bulletColumns.append(col)
         defer { bulletColumns.removeLast() }
 
-        while current.kind == kind && current.location.column == col {
+        while current.kind == kind, current.location.column == col {
             advance()
             try items.append(parseExpr())
         }

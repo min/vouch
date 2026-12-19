@@ -96,12 +96,12 @@ public struct ActorSplitter: Sendable {
             }
         }
 
-        /// Recursively splits `stmts` starting at `entryLabel`, transitioning to `exitLabel` on completion.
         func emitRegion(
             entryLabel: String,
             stmts: [SwiftStmt],
             exitLabel: String
         ) {
+            // Recursively splits `stmts` starting at `entryLabel`, transitioning to `exitLabel` on completion.
             var currentLabel = entryLabel
             var buffer: [SwiftStmt] = []
 

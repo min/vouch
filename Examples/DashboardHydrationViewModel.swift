@@ -120,7 +120,7 @@ public struct DashboardHydrationMachine: StateMachine {
             if !profile.isLoaded {
                 return isHydrating ? .loading : .idle
             }
-            if orders.isLoaded && recommendations.isLoaded {
+            if orders.isLoaded, recommendations.isLoaded {
                 return .ready
             }
             if !failedSources.isEmpty { return .partial }

@@ -5,7 +5,7 @@
 <h1>Verity</h1>
 
 <p>
-  <strong>Write your feature's state and async logic once — run it in SwiftUI or UIKit, and exhaustively verify your <code>Intent</code>s and state rules in <code>swift test</code>.</strong>
+  <strong>Formal verification and proofs for Swift 6 — write your feature's state and async logic once, run it in SwiftUI or UIKit, and formally prove your <code>Intent</code>s and invariants in <code>swift test</code>.</strong>
 </p>
 
 <p>
@@ -31,29 +31,31 @@
 
 ## What is Verity?
 
-Most screen bugs happen when **state updates** and **async tasks** (network requests, background processing, cancellations) collide in unexpected orders.
+Verity brings **formal verification** (exhaustive model checking) and **formal proofs** directly into everyday Swift 6 development — without maintaining a separate spec file that drifts from production code.
 
-Verity solves this by separating **what your screen should do** from **actually running async tasks**:
+Most hard app bugs happen when **state updates** and **async tasks** (network requests, background work, cancellations) collide in unexpected orders. Verity separates **what your feature should do** from **actually running async tasks** so the exact same code can both power your UI and be formally proved:
 
 <p align="center">
-  <img alt="Verity overview — Your Feature Logic runs live in your SwiftUI/UIKit app and is exhaustively checked in swift test" src="assets/verity-architecture.png" width="600">
+  <img alt="Verity overview — Your Feature Logic runs live in your SwiftUI/UIKit app and is formally proved in swift test" src="assets/verity-architecture.png" width="600">
 </p>
 
 1. **Describe your feature's rules once (`StateMachine`)** — Define the `Intent`s (user or system events like `.refresh`, `.selectFilter`, or `.logout`) your feature accepts, how state updates immediately, and what async tasks should run. No `Task {}` or networking code lives here.
 2. **Run it live in your app (`ViewModel`)** — Drives SwiftUI (`@Observable`, two-way bindings) or UIKit (`observe`, `AsyncStream`), runs heavy tasks off the main thread automatically, cancels stale work, and applies results back on the main thread one at a time.
-3. **Verify every reachable timing in tests (`VerityTesting`)** — Inside `swift test`, declare which `Intent`s can fire and which rules must hold. Verity exhaustively explores **every reachable order** of those `Intent`s, late/out-of-order async responses, failures, and mid-flight cancellations — without UI tests, sleeps, or flaky mocks.
+3. **Write formal proofs in tests (`VerityTesting`)** — Inside `swift test`, declare which `Intent`s can fire along with **safety invariants** (rules that must always hold) and **liveness properties** (things that must eventually finish). Verity exhaustively explores **every reachable order** of those `Intent`s, late/out-of-order async responses, failures, and mid-flight cancellations — without UI tests, sleeps, or flaky mocks.
+
+Beyond app features, Verity also ships a standalone **native TLA+ model checker and Swift `actor` transpiler** (`VerityCore`, `VerityTranspiler`, `verity` CLI) for formal proofs of concurrent algorithms, Swift `actor` `await` reentrancy, and standard `.tla`/`.cfg` specs.
 
 ---
 
 ## Why Verity?
 
-### Unit tests check the scenarios you thought of. Verity checks the timings you didn't.
+### Unit tests check examples. Formal proofs check every reachable interleaving.
 
 <p align="center">
-  <img alt="Unit Tests vs. Verity — one scripted path vs. every reachable order of declared intents, late responses, and mid-flight cancels" src="assets/verity-verification-flow.png" width="600">
+  <img alt="Unit Tests vs. Verity Formal Proofs — one scripted path vs. every reachable order of declared intents, late responses, and mid-flight cancels" src="assets/verity-verification-flow.png" width="600">
 </p>
 
-The hardest bugs to catch in real apps aren't simple logic errors — they're **timing bugs**:
+The hardest bugs to catch in real apps aren't simple logic errors — they're **timing and concurrency bugs**:
 
 - A slow network response arrives late and overwrites newer data.
 - A user logs out while three requests are in flight, and a late completion puts stale data back on screen.
@@ -61,12 +63,12 @@ The hardest bugs to catch in real apps aren't simple logic errors — they're **
 - A partial error or retry leaves a loading spinner stuck forever.
 - A Swift `actor` suspends at `await`, another task enters and changes state, and the first task resumes with stale assumptions.
 
-| | Traditional Unit Tests | Verity |
+| | Traditional Unit Tests | Verity Formal Proofs |
 |---|---|---|
-| **What you write** | Step-by-step scripted scenarios | Simple rules that must **always** hold (e.g., *"never show data after logout"*) or **eventually** happen (e.g., *"loading always finishes"*) |
+| **What you write** | Step-by-step scripted scenarios | Formal **invariants** that must always hold (e.g., *"never show data after logout"*) and **liveness** properties that must eventually hold (e.g., *"loading always finishes"*) |
 | **Async & timing edge cases** | Easy to miss or flaky with timers | Exhaustively explores **every reachable order** of your declared `Intent`s, late or failed async responses, and cancellations within your proof bounds |
-| **When a bug exists** | Only caught if you scripted that exact sequence | Prints the **exact shortest sequence of steps** to reproduce it (plus a ready-to-paste Swift test) |
-| **Keeps in sync with code** | — | Checks your **real production feature logic** directly — no separate spec file to drift out of date |
+| **When a bug exists** | Only caught if you scripted that exact sequence | Prints the **shortest counterexample trace** to reproduce it (plus a ready-to-paste Swift test) |
+| **Spec drift** | — | **Zero** — proves your **real production feature logic** directly instead of a separate model |
 
 ### Built for Production Swift Apps
 
@@ -94,9 +96,9 @@ let viewModel = ViewModel(DashboardMachine()) { task in
 }
 ```
 
-### 2. Prove every timing in your tests (`import VerityTesting`)
+### 2. Write a formal proof in your tests (`import VerityTesting`)
 
-Instead of scripting one happy path, declare which `Intent`s can fire (and how many times) alongside the rules that must never break:
+Instead of scripting one happy path, declare which `Intent`s can fire (and how many times) alongside the **invariants** and **liveness** rules your proof must satisfy:
 
 ```swift
 import Testing
@@ -126,7 +128,7 @@ import VerityTesting
 }
 ```
 
-### 3. If a race condition exists, Verity shows you the exact steps
+### 3. When a proof fails, Verity prints the shortest counterexample
 
 ```text
 FAIL  BuggyFeedMachine

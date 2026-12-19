@@ -11,7 +11,7 @@ import os
 public struct IntentSink<Intent: Sendable>: Sendable {
     private let _send: @Sendable (Intent) async -> Void
 
-    init(_ send: @escaping @Sendable (Intent) async -> Void) {
+    public init(_ send: @escaping @Sendable (Intent) async -> Void) {
         _send = send
     }
 
@@ -147,6 +147,8 @@ public final class ViewModel<M: StateMachine> {
 
     @ObservationIgnored private let onInvariantViolation: (@MainActor (String, M.State) -> Void)?
 
+    @ObservationIgnored private let clock: any VerityClock
+
     @ObservationIgnored private var runningTasks: [UUID: RunningTask] = [:]
 
     @ObservationIgnored private var observers: [UUID: @MainActor (M.State) -> Void] = [:]
@@ -160,12 +162,14 @@ public final class ViewModel<M: StateMachine> {
     /// Creates a `ViewModel` with a single-result async work handler (runs off `@MainActor` via `Task.detached`).
     public init(
         _ machine: M,
+        clock: any VerityClock = LiveClock(),
         onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
         onMainActor: (@MainActor (M.Work, IntentSink<M.Intent>) async -> Void)? = nil,
         perform workHandler: @escaping @Sendable (M.Work) async -> M.Intent?
     ) {
         self.machine = machine
         self.state = machine.initialState
+        self.clock = clock
         self.workRunner = { work, send in
             if let intent = await workHandler(work) {
                 await send(intent)
@@ -180,12 +184,14 @@ public final class ViewModel<M: StateMachine> {
     /// (such as progress updates or streamed chunks) from a background thread.
     public init(
         _ machine: M,
+        clock: any VerityClock = LiveClock(),
         onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
         onMainActor: (@MainActor (M.Work, IntentSink<M.Intent>) async -> Void)? = nil,
         stream workHandler: @escaping @Sendable (M.Work, IntentSink<M.Intent>) async -> Void
     ) {
         self.machine = machine
         self.state = machine.initialState
+        self.clock = clock
         self.workRunner = workHandler
         self.mainActorRunner = onMainActor
         self.onInvariantViolation = onInvariantViolation
@@ -195,10 +201,12 @@ public final class ViewModel<M: StateMachine> {
     /// Creates a `ViewModel` for a synchronous `StateMachine` with no async work (`Work == Never`).
     public init(
         _ machine: M,
+        clock: any VerityClock = LiveClock(),
         onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil
     ) where M.Work == Never {
         self.machine = machine
         self.state = machine.initialState
+        self.clock = clock
         self.workRunner = nil
         self.mainActorRunner = nil
         self.onInvariantViolation = onInvariantViolation
@@ -207,26 +215,33 @@ public final class ViewModel<M: StateMachine> {
 
     /// Creates a `ViewModel` for a `StateMachine` using self-describing `AsyncWork<Operation, Intent>`.
     /// Automatically dispatches `onSuccess` when `run(operation)` returns normally, `onFailure` when it throws,
-    /// and `onComplete` for `.run(...)` items — eliminating `do / catch` boilerplate.
-    /// Supply `onMainActor` to handle `.mainActor` work items directly on `@MainActor`.
+    /// `onComplete` for `.run(...)` items, and routes `.stream(...)` items to `onStream` — eliminating `do / catch`
+    /// boilerplate. Supply `clock: TestClock()` for deterministic testing of `.debounced(...)` work.
     public init<Operation: Hashable & Sendable>(
         _ machine: M,
+        clock: any VerityClock = LiveClock(),
         onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
         onMainActor: (@MainActor (Operation) async throws -> Void)? = nil,
+        onStream: (@Sendable (Operation, IntentSink<M.Intent>) async -> Void)? = nil,
         run operationHandler: @escaping @Sendable (Operation) async throws -> Void
     ) where M.Work == AsyncWork<Operation, M.Intent> {
         self.machine = machine
         self.state = machine.initialState
+        self.clock = clock
         self.onInvariantViolation = onInvariantViolation
         self.workRunner = { work, send in
             switch work.kind {
             case .run(let onComplete):
                 try? await operationHandler(work.operation)
-                await send(onComplete)
+                if !Task.isCancelled {
+                    await send(onComplete)
+                }
             case .throwing(let onSuccess, let onFailure):
                 do {
                     try await operationHandler(work.operation)
-                    await send(onSuccess)
+                    if !Task.isCancelled {
+                        await send(onSuccess)
+                    }
                 } catch {
                     if !Task.isCancelled {
                         await send(onFailure)
@@ -234,8 +249,14 @@ public final class ViewModel<M: StateMachine> {
                 }
             case .branching(let outcomes):
                 try? await operationHandler(work.operation)
-                if let first = outcomes.first {
+                if !Task.isCancelled, let first = outcomes.first {
                     await send(first)
+                }
+            case .stream:
+                if let onStream {
+                    await onStream(work.operation, send)
+                } else {
+                    try? await operationHandler(work.operation)
                 }
             }
         }
@@ -244,11 +265,15 @@ public final class ViewModel<M: StateMachine> {
                 switch work.kind {
                 case .run(let onComplete):
                     try? await onMainActor(work.operation)
-                    await send(onComplete)
+                    if !Task.isCancelled {
+                        await send(onComplete)
+                    }
                 case .throwing(let onSuccess, let onFailure):
                     do {
                         try await onMainActor(work.operation)
-                        await send(onSuccess)
+                        if !Task.isCancelled {
+                            await send(onSuccess)
+                        }
                     } catch {
                         if !Task.isCancelled {
                             await send(onFailure)
@@ -256,8 +281,14 @@ public final class ViewModel<M: StateMachine> {
                     }
                 case .branching(let outcomes):
                     try? await onMainActor(work.operation)
-                    if let first = outcomes.first {
+                    if !Task.isCancelled, let first = outcomes.first {
                         await send(first)
+                    }
+                case .stream:
+                    if let onStream {
+                        await onStream(work.operation, send)
+                    } else {
+                        try? await onMainActor(work.operation)
                     }
                 }
             }
@@ -583,20 +614,42 @@ public final class ViewModel<M: StateMachine> {
         }
 
         let task: Task<Void, Never>
+        let debounce = (work as? any SelfDescribingWork)?.debounceDuration
+        let activeClock = clock
         switch executor {
         case .background(let priority):
             // Detached task guarantees execution OFF @MainActor even under Swift 6.2 approachable concurrency.
             task = Task.detached(priority: priority) {
-                await runner(work, sink)
+                if let debounce, debounce > .zero {
+                    do {
+                        try await activeClock.sleep(for: debounce)
+                    } catch {
+                        await finish()
+                        return
+                    }
+                }
+                if !Task.isCancelled {
+                    await runner(work, sink)
+                }
                 await finish()
             }
         case .mainActor:
             let uiRunner = mainActorRunner
             task = Task { @MainActor in
-                if let uiRunner {
-                    await uiRunner(work, sink)
-                } else {
-                    await runner(work, sink)
+                if let debounce, debounce > .zero {
+                    do {
+                        try await activeClock.sleep(for: debounce)
+                    } catch {
+                        await finish()
+                        return
+                    }
+                }
+                if !Task.isCancelled {
+                    if let uiRunner {
+                        await uiRunner(work, sink)
+                    } else {
+                        await runner(work, sink)
+                    }
                 }
                 await finish()
             }

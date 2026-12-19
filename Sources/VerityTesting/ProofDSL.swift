@@ -679,6 +679,11 @@ public func maxInFlightWork<M: StateMachine>(_ limit: Int) -> ProofRule<M> {
     .configureOptions { options in options.maxInFlightWork = limit }
 }
 
+/// Caps how many times each active `AsyncWork.stream` item emits along any execution path.
+public func maxStreamEmissions<M: StateMachine>(_ limit: Int) -> ProofRule<M> {
+    .configureOptions { options in options.maxStreamEmissions = limit }
+}
+
 /// Enables or disables deadlock checking.
 public func checkDeadlock<M: StateMachine>(_ enabled: Bool = true) -> ProofRule<M> {
     .configureOptions { options in options.checkDeadlock = enabled }
@@ -797,6 +802,7 @@ public func Options<M: StateMachine>(
     maxStates: Int = 100_000,
     maxDepth: Int? = nil,
     maxInFlightWork: Int = 8,
+    maxStreamEmissions: Int = 2,
     checkDeadlock: Bool = false,
     checkLiveness: Bool = true,
     allowCancelRaces: Bool = false,
@@ -808,6 +814,7 @@ public func Options<M: StateMachine>(
             maxStates: maxStates,
             maxDepth: maxDepth,
             maxInFlightWork: maxInFlightWork,
+            maxStreamEmissions: maxStreamEmissions,
             checkDeadlock: checkDeadlock,
             checkLiveness: checkLiveness,
             allowCancelRaces: allowCancelRaces,

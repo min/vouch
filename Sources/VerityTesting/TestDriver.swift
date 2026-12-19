@@ -1,0 +1,316 @@
+import Foundation
+@_exported import Verity
+
+/// Error thrown by ``TestDriver`` when a scripted scenario expectation fails.
+public struct TestDriverFailure: Error, CustomStringConvertible, Sendable {
+    public let message: String
+
+    public init(_ message: String) {
+        self.message = message
+    }
+
+    public var description: String {
+        message
+    }
+}
+
+/// Deterministic, step-by-step scenario test harness complementing Verity's exhaustive `.verify { ... }` proofs.
+///
+/// Mirrors TCA's `TestStore` ergonomics: assert exact state mutations on every `send(_:)` and
+/// `receive(_:)`, verify spawned work & cancellations, and call `finish()` to ensure no unexpected
+/// async intents or leaked in-flight tasks remain.
+///
+/// ```swift
+/// let driver = TestDriver(DashboardMachine()) { op in ... }
+/// try await driver.send(.refresh) {
+///     $0.phase = .loading
+///     $0.generation = 1
+/// }
+/// try await driver.receive(.fetchSucceeded(generation: 1)) {
+///     $0.phase = .loaded
+/// }
+/// try await driver.finish()
+/// ```
+@MainActor
+public final class TestDriver<M: StateMachine> {
+    private struct RunningEntry {
+        let work: M.Work
+        let task: Task<Void, Never>
+    }
+
+    public private(set) var state: M.State
+    public private(set) var receivedIntents: [M.Intent] = []
+
+    private let machine: M
+    private let clock: any VerityClock
+    private let workRunner: (@Sendable (M.Work, IntentSink<M.Intent>) async -> Void)?
+    private var running: [UUID: RunningEntry] = [:]
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    public init(
+        _ machine: M,
+        clock: any VerityClock = ImmediateClock(),
+        stream workRunner: (@Sendable (M.Work, IntentSink<M.Intent>) async -> Void)? = nil
+    ) {
+        self.machine = machine
+        state = machine.initialState
+        self.clock = clock
+        self.workRunner = workRunner
+    }
+
+    /// Convenience initializer for `StateMachine`s using self-describing ``AsyncWork``.
+    public init<Operation: Hashable & Sendable>(
+        _ machine: M,
+        clock: any VerityClock = ImmediateClock(),
+        onStream: (@Sendable (Operation, IntentSink<M.Intent>) async -> Void)? = nil,
+        run operationHandler: @escaping @Sendable (Operation) async throws -> Void
+    ) where M.Work == AsyncWork<Operation, M.Intent> {
+        self.machine = machine
+        state = machine.initialState
+        self.clock = clock
+        workRunner = { work, sink in
+            switch work.kind {
+            case .run(let onComplete):
+                try? await operationHandler(work.operation)
+                if !Task.isCancelled {
+                    await sink(onComplete)
+                }
+            case .throwing(let onSuccess, let onFailure):
+                do {
+                    try await operationHandler(work.operation)
+                    if !Task.isCancelled {
+                        await sink(onSuccess)
+                    }
+                } catch {
+                    if !Task.isCancelled {
+                        await sink(onFailure)
+                    }
+                }
+            case .branching(let outcomes):
+                try? await operationHandler(work.operation)
+                if !Task.isCancelled, let first = outcomes.first {
+                    await sink(first)
+                }
+            case .stream:
+                if let onStream {
+                    await onStream(work.operation, sink)
+                } else {
+                    try? await operationHandler(work.operation)
+                }
+            }
+        }
+    }
+
+    /// Currently active in-flight work items.
+    public var inFlightWork: Set<M.Work> {
+        Set(running.values.map(\.work))
+    }
+
+    /// Dispatches `intent` through `machine.reduce`, launches any spawned work, and asserts that the
+    /// resulting state matches `assertChanges` applied to the pre-dispatch state.
+    public func send(
+        _ intent: M.Intent,
+        assert assertChanges: ((inout M.State) -> Void)? = nil
+    ) async throws {
+        var expected = state
+        assertChanges?(&expected)
+
+        let spawned = applyReduce(intent)
+        if state != expected {
+            throw TestDriverFailure(
+                "State mismatch after send(\(intent)):\n\(formatDiff(expected: expected, actual: state))"
+            )
+        }
+        launchAll(spawned)
+    }
+
+    /// Waits for the next async intent delivered by in-flight work, verifies it equals `expectedIntent`,
+    /// reduces it, and asserts the resulting state matches `assertChanges`.
+    public func receive(
+        _ expectedIntent: M.Intent,
+        timeout: Duration = .seconds(2),
+        assert assertChanges: ((inout M.State) -> Void)? = nil
+    ) async throws {
+        let actualIntent = try await popNextReceivedIntent(timeout: timeout)
+        guard actualIntent == expectedIntent else {
+            throw TestDriverFailure(
+                "Received unexpected intent:\n  expected: \(expectedIntent)\n  actual:   \(actualIntent)"
+            )
+        }
+
+        var expected = state
+        assertChanges?(&expected)
+
+        let spawned = applyReduce(actualIntent)
+        if state != expected {
+            throw TestDriverFailure(
+                "State mismatch after receive(\(actualIntent)):\n\(formatDiff(expected: expected, actual: state))"
+            )
+        }
+        launchAll(spawned)
+    }
+
+    /// Skips remaining work by cancelling all in-flight tasks.
+    public func cancelAllWork() async {
+        let tasks = Array(running.values.map(\.task))
+        for entry in running.values {
+            entry.task.cancel()
+        }
+        running.removeAll()
+        for task in tasks {
+            await task.value
+        }
+    }
+
+    /// Waits for active work to finish and asserts that NO unasserted intents or leaked tasks remain.
+    public func finish(timeout: Duration = .seconds(2)) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while !running.isEmpty, ContinuousClock.now < deadline {
+            if !receivedIntents.isEmpty { break }
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        if !receivedIntents.isEmpty {
+            let pending = receivedIntents.map { "\($0)" }.joined(separator: ", ")
+            throw TestDriverFailure("Unasserted received intents remaining at finish(): [\(pending)]")
+        }
+        if !running.isEmpty {
+            let active = inFlightWork.map { "\($0)" }.sorted().joined(separator: ", ")
+            throw TestDriverFailure("In-flight work still running at finish(): [\(active)]")
+        }
+    }
+
+    // MARK: - Internal Helpers
+
+    private func applyReduce(_ intent: M.Intent) -> [M.Work] {
+        let spawned = machine.reduce(&state, intent: intent)
+        let toCancel = running.compactMap { id, entry -> UUID? in
+            if machine.shouldCancel(entry.work, on: intent, state: state)
+                || shouldCancelByGroup(existing: entry.work, spawned: spawned) {
+                return id
+            }
+            return nil
+        }
+        for id in toCancel {
+            running.removeValue(forKey: id)?.task.cancel()
+        }
+        return spawned
+    }
+
+    private func shouldCancelByGroup(existing: M.Work, spawned: [M.Work]) -> Bool {
+        guard let existingSelf = existing as? any SelfDescribingWork,
+              let group = existingSelf.autoCancelGroup else {
+            return false
+        }
+        return spawned.contains { newWork in
+            guard let newSelf = newWork as? any SelfDescribingWork else { return false }
+            return newSelf.cancelsSameGroupOnSpawn && newSelf.autoCancelGroup == group
+        }
+    }
+
+    private func launchAll(_ works: [M.Work]) {
+        guard let runner = workRunner else { return }
+        for work in works {
+            let taskID = UUID()
+            let debounce = (work as? any SelfDescribingWork)?.debounceDuration
+            let activeClock = clock
+            let sink = IntentSink<M.Intent> { [weak self] intent in
+                await MainActor.run { [weak self] in
+                    guard let self, running[taskID] != nil else { return }
+                    receivedIntents.append(intent)
+                    wakeWaiters()
+                }
+            }
+            let task = Task {
+                if let debounce, debounce > .zero {
+                    do {
+                        try await activeClock.sleep(for: debounce)
+                    } catch {
+                        await MainActor.run { [weak self] in
+                            self?.running.removeValue(forKey: taskID)
+                            self?.wakeWaiters()
+                        }
+                        return
+                    }
+                }
+                if !Task.isCancelled {
+                    await runner(work, sink)
+                }
+                await MainActor.run { [weak self] in
+                    self?.running.removeValue(forKey: taskID)
+                    self?.wakeWaiters()
+                }
+            }
+            running[taskID] = RunningEntry(work: work, task: task)
+        }
+    }
+
+    private func popNextReceivedIntent(timeout: Duration) async throws -> M.Intent {
+        let deadline = ContinuousClock.now + timeout
+        while receivedIntents.isEmpty {
+            if running.isEmpty {
+                throw TestDriverFailure("Expected to receive an intent, but no work is in flight and queue is empty.")
+            }
+            if ContinuousClock.now >= deadline {
+                throw TestDriverFailure("Timed out waiting to receive an intent.")
+            }
+            await waitForActivity(until: deadline)
+        }
+        return receivedIntents.removeFirst()
+    }
+
+    private func waitForActivity(until deadline: ContinuousClock.Instant) async {
+        let remaining = ContinuousClock.now.duration(to: deadline)
+        let slice = remaining > .zero ? min(remaining, .milliseconds(50)) : .zero
+        let timer = Task { @MainActor [weak self] in
+            if slice > .zero {
+                try? await Task.sleep(for: slice)
+            }
+            self?.wakeWaiters()
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+        timer.cancel()
+    }
+
+    private func wakeWaiters() {
+        let pending = waiters
+        waiters.removeAll()
+        for cont in pending {
+            cont.resume()
+        }
+    }
+
+    private func formatDiff(expected: M.State, actual: M.State) -> String {
+        let expFields = reflectFields(expected)
+        let actFields = reflectFields(actual)
+        guard let expFields, let actFields else {
+            return "  expected: \(expected)\n  actual:   \(actual)"
+        }
+        let expMap = Dictionary(uniqueKeysWithValues: expFields)
+        var lines: [String] = []
+        for (name, actVal) in actFields {
+            let expVal = expMap[name] ?? "<missing>"
+            if expVal != actVal {
+                lines.append("  * \(name): expected \(expVal), got \(actVal)")
+            }
+        }
+        if lines.isEmpty {
+            return "  expected: \(expected)\n  actual:   \(actual)"
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func reflectFields(_ value: M.State) -> [(String, String)]? {
+        let mirror = Mirror(reflecting: value)
+        guard mirror.displayStyle == .struct, !mirror.children.isEmpty else { return nil }
+        var out: [(String, String)] = []
+        for child in mirror.children {
+            if child.value is ProofIgnoredProtocol { continue }
+            guard let label = child.label else { continue }
+            out.append((label, "\(child.value)"))
+        }
+        return out.isEmpty ? nil : out
+    }
+}

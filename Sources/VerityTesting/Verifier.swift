@@ -8,6 +8,8 @@ public struct VerificationOptions: Sendable {
     public var maxStates: Int
     public var maxDepth: Int?
     public var maxInFlightWork: Int
+    /// Maximum number of emissions explored per active streaming `AsyncWork.stream` item along a path.
+    public var maxStreamEmissions: Int
     public var checkDeadlock: Bool
     public var checkLiveness: Bool
     /// When `true`, `.verify()` also explores the real-world background-thread race where an
@@ -21,6 +23,7 @@ public struct VerificationOptions: Sendable {
         maxStates: Int = 100_000,
         maxDepth: Int? = nil,
         maxInFlightWork: Int = 8,
+        maxStreamEmissions: Int = 2,
         checkDeadlock: Bool = false,
         checkLiveness: Bool = true,
         allowCancelRaces: Bool = false,
@@ -30,6 +33,7 @@ public struct VerificationOptions: Sendable {
         self.maxStates = maxStates
         self.maxDepth = maxDepth
         self.maxInFlightWork = maxInFlightWork
+        self.maxStreamEmissions = maxStreamEmissions
         self.checkDeadlock = checkDeadlock
         self.checkLiveness = checkLiveness
         self.allowCancelRaces = allowCancelRaces
@@ -398,6 +402,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         let entries: Set<InFlightEntry>
         /// Tracks how many times each budgeted `Action(..., maxTimes:)` rule has fired.
         let actionCounts: [Int]
+        /// Tracks emissions per active streaming `AsyncWork.stream` item (empty when no streams exist).
+        let streamCounts: [M.Work: Int]
 
         var inFlight: Set<M.Work> {
             Set(entries.map(\.work))
@@ -465,7 +471,12 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         }
 
         let initialCounts = Array(repeating: 0, count: actionRules?.count ?? 0)
-        let initSnap = Snapshot(state: machine.initialState, entries: [], actionCounts: initialCounts)
+        let initSnap = Snapshot(
+            state: machine.initialState,
+            entries: [],
+            actionCounts: initialCounts,
+            streamCounts: [:]
+        )
         let (initId, _) = intern(initSnap, d: 0)
 
         for inv in invariants where !inv.check(initSnap.state) {
@@ -685,6 +696,15 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         }
     }
 
+    private func pruneStreamCounts(
+        _ counts: [M.Work: Int],
+        keeping entries: Set<InFlightEntry>
+    ) -> [M.Work: Int] {
+        guard !counts.isEmpty else { return [:] }
+        let activeWorks = Set(entries.map(\.work))
+        return counts.filter { activeWorks.contains($0.key) }
+    }
+
     private func enumerateTransitions(from snap: Snapshot) -> [(VerificationEvent<M.Intent, M.Work>, Snapshot)] {
         var result: [(VerificationEvent<M.Intent, M.Work>, Snapshot)] = []
 
@@ -720,7 +740,15 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             }
             if cancelledEntries.count <= options.maxInFlightWork {
                 result.append(
-                    (.user(intent), Snapshot(state: nextState, entries: cancelledEntries, actionCounts: nextCounts))
+                    (
+                        .user(intent),
+                        Snapshot(
+                            state: nextState,
+                            entries: cancelledEntries,
+                            actionCounts: nextCounts,
+                            streamCounts: pruneStreamCounts(snap.streamCounts, keeping: cancelledEntries)
+                        )
+                    )
                 )
             }
 
@@ -731,7 +759,15 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 }
                 if racedEntries != cancelledEntries, racedEntries.count <= options.maxInFlightWork {
                     result.append(
-                        (.user(intent), Snapshot(state: nextState, entries: racedEntries, actionCounts: nextCounts))
+                        (
+                            .user(intent),
+                            Snapshot(
+                                state: nextState,
+                                entries: racedEntries,
+                                actionCounts: nextCounts,
+                                streamCounts: pruneStreamCounts(snap.streamCounts, keeping: racedEntries)
+                            )
+                        )
                     )
                 }
             }
@@ -755,7 +791,12 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 result.append(
                     (
                         .cancelled(origin, delivered: cancelIntent),
-                        Snapshot(state: nextState, entries: remaining, actionCounts: snap.actionCounts)
+                        Snapshot(
+                            state: nextState,
+                            entries: remaining,
+                            actionCounts: snap.actionCounts,
+                            streamCounts: pruneStreamCounts(snap.streamCounts, keeping: remaining)
+                        )
                     )
                 )
             }
@@ -769,21 +810,35 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                     result.append(
                         (
                             .cancelled(origin, delivered: cancelIntent),
-                            Snapshot(state: nextState, entries: raced, actionCounts: snap.actionCounts)
+                            Snapshot(
+                                state: nextState,
+                                entries: raced,
+                                actionCounts: snap.actionCounts,
+                                streamCounts: pruneStreamCounts(snap.streamCounts, keeping: raced)
+                            )
                         )
                     )
                 }
             }
         }
 
-        // 3. Any in-flight async effect completing in ANY order
+        // 3. Any in-flight async effect completing (or streaming work emitting) in ANY order
         for entry in snap.entries {
+            let isStream = (entry.work as? any SelfDescribingWork)?.isStreaming ?? false
+            if isStream, snap.streamCounts[entry.work, default: 0] >= options.maxStreamEmissions {
+                continue
+            }
             let outcomeIntents = outcomeOverride?(entry.work) ?? machine.outcomes(of: entry.work)
             for outcomeIntent in outcomeIntents {
                 var nextState = snap.state
                 let spawned = machine.reduce(&nextState, intent: outcomeIntent)
                 var baseEntries = snap.entries
-                baseEntries.remove(entry)
+                var nextStreamCounts = snap.streamCounts
+                if isStream {
+                    nextStreamCounts[entry.work, default: 0] += 1
+                } else {
+                    baseEntries.remove(entry)
+                }
 
                 var cancelledEntries = baseEntries.filter { item in
                     !machine.shouldCancel(item.work, on: outcomeIntent, state: nextState)
@@ -796,7 +851,12 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                     result.append(
                         (
                             .workCompleted(entry.work, delivered: outcomeIntent),
-                            Snapshot(state: nextState, entries: cancelledEntries, actionCounts: snap.actionCounts)
+                            Snapshot(
+                                state: nextState,
+                                entries: cancelledEntries,
+                                actionCounts: snap.actionCounts,
+                                streamCounts: pruneStreamCounts(nextStreamCounts, keeping: cancelledEntries)
+                            )
                         )
                     )
                 }
@@ -810,7 +870,12 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                         result.append(
                             (
                                 .workCompleted(entry.work, delivered: outcomeIntent),
-                                Snapshot(state: nextState, entries: racedEntries, actionCounts: snap.actionCounts)
+                                Snapshot(
+                                    state: nextState,
+                                    entries: racedEntries,
+                                    actionCounts: snap.actionCounts,
+                                    streamCounts: pruneStreamCounts(nextStreamCounts, keeping: racedEntries)
+                                )
                             )
                         )
                     }

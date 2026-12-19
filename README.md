@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6.0">
   <img src="https://img.shields.io/badge/Platforms-iOS%2017+%20%7C%20macOS%2014+%20%7C%20visionOS%201+-0F172A?style=flat-square" alt="Platforms">
   <img src="https://img.shields.io/badge/Dependencies-Zero-34D399?style=flat-square" alt="Zero Dependencies">
-  <img src="https://img.shields.io/badge/Coverage-96.1%25-6366F1?style=flat-square" alt="96.1% Coverage">
+  <img src="https://img.shields.io/badge/Coverage-94.5%25-6366F1?style=flat-square" alt="94.5% Coverage">
 </p>
 
 <p>
@@ -176,8 +176,9 @@ Verity is split into focused SwiftPM products — most apps only need **`Verity`
 
 | Product | Where to Use | Purpose | Dependencies |
 |---|---|---|---|
-| **`Verity`** | App target | `StateMachine`, `AsyncWork`, `Executor`, `@ProofIgnored`, `Compose`/`Scope`, `@Observable @MainActor ViewModel`, `ScopedViewModel`, `IntentHandle`, UIKit `observe`/`AsyncStream`, SwiftUI `binding` | None |
-| **`VerityTesting`** | Test target | `machine.verify { ... }` zero-`$0` fluent proof DSL (`allow`, `whenever`, `always`/`never`, `eventuallyFinishes`, `neverDecreases`, `mustReach`, `ProofGroup`), field-level diff traces, and coverage enforcement | `Verity`, `VerityCore` |
+| **`Verity`** | App target | `StateMachine`, `AsyncWork` (`.run`/`.throwing`/`.branching`/`.stream`/`.debounced`), `VerityClock`/`TestClock`, `@ProofIgnored`, `Compose`/`Scope`/`IfPresent`/`IfCase`/`ForEachChild`/`ForEachStack`, `IdentifiedList`, `NavigationPathState`, `BindingUpdate`, `StateSlice`, `@Service` DI, `SharedBox`, `.printChanges`/`.signpost`, `@Observable @MainActor ViewModel` | None |
+| **`VerityTesting`** | Test target | `machine.verify { ... }` zero-`$0` fluent proof DSL (`allow`, `whenever`, `always`/`never`, `eventuallyFinishes`, `neverDecreases`, `mustReach`, `ProofGroup`), `TestDriver` scripted scenario runner, field-level diff traces, and coverage enforcement | `Verity`, `VerityCore` |
+| **`VerityMacros`** | Optional | `@CaseLenses` Swift macro synthesizing `CaseLens` static properties and `is<Case>` boolean KeyPaths | `Verity`, `swift-syntax` |
 | **`VerityCore`** | Standalone engine | Pure-Swift TLA+ parser, evaluator, BFS/DFS model checker, liveness/fairness checker (`WF`/`SF`), and coverage reports | None |
 | **`VerityTranspiler`** | Standalone engine | Swift-to-TLA+ transpiler (`struct`, `enum`, `actor`, `choose`/`either`) with automatic `actor` `async`/`await` reentrancy splitting | `VerityCore` |
 | **`VerityChecker`** | Standalone engine | High-level verification API (`VerityCheck.checkSwift`, `checkTLA`, `transpileSwift`) + `EmbeddedModelChecker` | `VerityCore`, `VerityTranspiler` |
@@ -226,7 +227,7 @@ targets: [
 ## CLI Quick Start
 
 ```bash
-# Run all test suites (64 tests, strict Swift 6)
+# Run all test suites (81 tests, strict Swift 6)
 swift test
 
 # Check a standalone Swift spec and emit a regression test on failure

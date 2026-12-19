@@ -100,3 +100,21 @@ Any boolean or comparison expression over `State` KeyPaths builds a `Sendable` `
 ## Cancel-Race Verification (`simulateCancelRaces()`)
 
 On real background threads, a task can finish and queue its result right as `cancel()` fires on `@MainActor`. Enabling `simulateCancelRaces()` explores both clean cancellation and the late-delivery race, proving your reducer guards state defensively rather than relying solely on task cancellation.
+
+## Scripted Scenario Testing (`TestDriver`)
+
+To complement exhaustive `.verify { ... }` proofs with step-by-step integration tests, use `TestDriver`:
+
+```swift
+let driver = TestDriver(ProfileMachine(), clock: TestClock()) { op in
+    // mock async work
+}
+try await driver.send(.load) { state in
+    state.isLoading = true
+}
+try await driver.receive(.loaded("Min")) { state in
+    state.isLoading = false
+    state.name = "Min"
+}
+try await driver.finish() // fails if unasserted intents or leaked tasks remain
+```

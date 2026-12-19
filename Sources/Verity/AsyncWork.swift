@@ -37,12 +37,31 @@ public protocol SelfDescribingWork: Hashable, Sendable {
     var autoExecutor: Executor { get }
     var autoCancelGroup: String? { get }
     var cancelsSameGroupOnSpawn: Bool { get }
+    /// `true` for long-lived streaming subscriptions that emit multiple intents until cancelled.
+    var isStreaming: Bool { get }
+    /// Optional debounce delay applied before running this work in `ViewModel`.
+    var debounceDuration: Duration? { get }
+}
+
+public extension SelfDescribingWork {
+    var isStreaming: Bool {
+        false
+    }
+
+    var debounceDuration: Duration? {
+        nil
+    }
 }
 
 /// A self-describing async work item that declares its own completion outcomes, execution thread
 /// (`Executor`), and optional cancellation group — eliminating hand-written `outcomes(of:)`,
 /// `executor(for:)`, and `do/catch` wiring in `ViewModel`.
-public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Sendable>: SelfDescribingWork {
+public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Sendable>:
+    SelfDescribingWork, CustomStringConvertible {
+    public var description: String {
+        "\(operation)"
+    }
+
     public enum Kind: Hashable, Sendable {
         /// Non-failable async work that always finishes by delivering `onComplete`.
         case run(onComplete: Intent)
@@ -50,6 +69,9 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
         case throwing(onSuccess: Intent, onFailure: Intent)
         /// Multi-outcome async work that can finish with any of the listed `outcomes`.
         case branching(outcomes: [Intent])
+        /// Long-lived streaming subscription (WebSocket, timer, notifications) that may emit
+        /// any of `emits` repeatedly until cancelled.
+        case stream(emits: [Intent])
     }
 
     public let operation: Operation
@@ -57,19 +79,22 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
     public let executor: Executor
     public let cancelGroup: String?
     public let cancelsPreviousInGroup: Bool
+    public let debounceDuration: Duration?
 
     public init(
         operation: Operation,
         kind: Kind,
         executor: Executor = .background(priority: nil),
         cancelGroup: String? = nil,
-        cancelsPreviousInGroup: Bool = false
+        cancelsPreviousInGroup: Bool = false,
+        debounceDuration: Duration? = nil
     ) {
         self.operation = operation
         self.kind = kind
         self.executor = executor
         self.cancelGroup = cancelGroup
         self.cancelsPreviousInGroup = cancelsPreviousInGroup
+        self.debounceDuration = debounceDuration
     }
 
     /// Creates a non-failable background work item (e.g. heavy filtering/parsing) that delivers `onComplete`.
@@ -142,12 +167,92 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
         )
     }
 
+    /// Creates a long-lived streaming subscription that emits any of `emits` repeatedly until cancelled.
+    public static func stream(
+        _ operation: Operation,
+        emits: [Intent],
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = true
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .stream(emits: emits),
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious
+        )
+    }
+
+    /// Creates a long-lived streaming subscription emitting every case of a `CaseIterable` event enum.
+    public static func stream<Event: CaseIterable>(
+        _ operation: Operation,
+        emits eventType: Event.Type,
+        map: (Event) -> Intent,
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = true
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .stream(emits: eventType.allCases.map(map)),
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious
+        )
+    }
+
+    /// Creates a debounced non-failable work item: waits `duration` on `ViewModel`'s `VerityClock`
+    /// and automatically cancels any previous pending work in `cancelGroup`.
+    public static func debounced(
+        _ operation: Operation,
+        for duration: Duration,
+        onComplete: Intent,
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .run(onComplete: onComplete),
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: true,
+            debounceDuration: duration
+        )
+    }
+
+    /// Creates a debounced throwing work item: waits `duration` on `ViewModel`'s `VerityClock`
+    /// and automatically cancels any previous pending work in `cancelGroup`.
+    public static func debounced(
+        _ operation: Operation,
+        for duration: Duration,
+        onSuccess: Intent,
+        onFailure: Intent,
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .throwing(onSuccess: onSuccess, onFailure: onFailure),
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: true,
+            debounceDuration: duration
+        )
+    }
+
     public var autoOutcomes: [Intent] {
         switch kind {
         case .run(let complete): [complete]
         case .throwing(let ok, let err): [ok, err]
         case .branching(let list): list
+        case .stream(let emits): emits
         }
+    }
+
+    public var isStreaming: Bool {
+        if case .stream = kind { return true }
+        return false
     }
 
     public var autoExecutor: Executor {

@@ -69,3 +69,9 @@ final class DashboardViewController: UIViewController {
 ```
 
 You can also consume state changes asynchronously via `for await state in viewModel.states { ... }`.
+
+## Navigation, Form Bindings & Granular Observation
+
+- **Presentation & Stack Bindings (SwiftUI)**: Use `vm.presentationBinding(state:intent:onDismiss:)` with `.sheet(item:)` / `.popover(item:)` / `.fullScreenCover(item:)`, `vm.stackPathBinding(state:popToCount:)` with `NavigationStack(path:)`, and `vm.scopeIfPresent` / `vm.scopeIfCase` / `vm.scopeForEach` / `vm.scopeStackElement` for dynamic child projections.
+- **Single-Intent Form Bindings (`BindingUpdate`)**: Route any number of form fields through one `case binding(BindingUpdate<State>)` intent with `vm.binding(\.name, via: Intent.binding)` while staying `Hashable & Sendable` for formal proofs.
+- **Deduplicated `@Observable` Slices (`StateSlice`)**: Use `let slice = vm.slice(\.field)` when a SwiftUI subview should only re-evaluate when that specific `Equatable` slice changes.

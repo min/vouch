@@ -46,6 +46,24 @@ return [
 ]
 ```
 
-## Feature Composition (`Compose` + `Scope`)
+## Feature Composition & Navigation (`Compose`, `Scope`, `IfPresent`, `IfCase`, `ForEachChild`, `ForEachStack`)
 
-Compose independent child `StateMachine`s into a parent domain with `Compose`, `Scope`, `CaseLens`, and cross-feature `Reduce` blocks. All child reducers, cancellation rules, `Executor` policies, invariants, and liveness properties lift automatically into the parent.
+Compose independent child `StateMachine`s into a parent domain with `Compose` and cross-feature `Reduce` blocks:
+
+- **`Scope`**: Static child feature always present on parent state.
+- **`IfPresent`**: Optional child (`Child.State?`, e.g., sheets/modals/alerts) — automatically cancels all in-flight child work on dismissal (both at runtime and in formal proofs).
+- **`IfCase`**: Enum destination switching (`Destination.editor(Editor.State)`) — automatically cancels old case work when switching cases.
+- **`ForEachChild`**: Dynamic collections backed by `IdentifiedList<Child.State>` — automatically cancels removed row work while leaving sibling rows untouched.
+- **`ForEachStack`**: Push/pop navigation stacks backed by `NavigationPathState<Child.State>` and `StackIntent` — automatically cancels popped screen work.
+- **Optional `VerityMacros` (`@CaseLenses`)**: Synthesizes `static var <case>Lens` and `var is<Case>: Bool` on `enum`s to eliminate manual `CaseLens(embed:extract:)` boilerplate.
+
+## Streaming Work, Debounce & Testable Clock
+
+- **`AsyncWork.stream`**: Long-lived subscriptions (WebSockets, notifications, timers) that emit multiple intents until cancelled — executed via `onStream` in `ViewModel` and bounded in proofs via `maxStreamEmissions(_:)`.
+- **`AsyncWork.debounced`**: Waits a `Duration` on `ViewModel`'s `VerityClock` (`LiveClock`, `ImmediateClock`, or deterministic virtual `TestClock`) and automatically cancels superseded work in its `cancelGroup`.
+
+## App Ecosystem (`@Service`, `SharedBox`, Instrumentation)
+
+- **Task-local DI (`ServiceKey`, `ServiceValues`, `@Service`, `withServices`)**: Zero-dependency `@TaskLocal` dependency injection supporting `liveValue` / `testValue` and parallel test isolation.
+- **Shared & Persisted State (`SharedBox`)**: Thread-safe reactive shared state (`values: AsyncStream<Value>`) backed by `InMemoryPersistence`, `UserDefaultsPersistence`, or atomic `FilePersistence`.
+- **Debug & Profiling Wrappers**: Chain `.printChanges("Feature")` for field-level console diffs or `.signpost()` for `OSSignposter` Instruments intervals on any `StateMachine`.

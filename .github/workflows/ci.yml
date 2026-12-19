@@ -22,6 +22,7 @@ jobs:
         run: |
           swift build -Xswiftc -warnings-as-errors --product Verity
           swift build -Xswiftc -warnings-as-errors --product VerityTesting
+          swift build -Xswiftc -warnings-as-errors --product VerityMacros
           swift build -Xswiftc -warnings-as-errors --product VerityCore
           swift build -Xswiftc -warnings-as-errors --product VerityChecker
           swift build -Xswiftc -warnings-as-errors --product verity

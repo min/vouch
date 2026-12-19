@@ -4,23 +4,19 @@ Exhaustive finite-state model checking, liveness verification, and coverage anal
 
 ## Overview
 
-Import `VerityTesting` in your test targets only. Call `machine.verify { ... }` using the declarative ``ProofBuilder`` DSL to explore every reachable interleaving of your declared intents, concurrent background work completions, failures, and cancellation races (`allowCancelRaces: true`).
+Import `VerityTesting` in your test targets only. Call `machine.verify { ... }` using the declarative ``ProofBuilder`` DSL and KeyPath-based ``StatePredicate`` expressions to explore every reachable interleaving of your declared intents, concurrent background work completions, failures, and cancellation races (`simulateCancelRaces()`).
 
 ## Topics
 
-### Declarative Proof DSL
+### Fluent Proof DSL
 - ``ProofBuilder``
 - ``ProofRule``
-- ``Action(_:when:maxTimes:)``
-- ``Action(anyOf:when:maxTimes:)``
-- ``UserIntents(maxTimes:_:)``
-- ``OnWork(_:)``
-- ``Always(_:_:)``
-- ``Never(_:_:)``
-- ``Eventually(_:_:)``
-- ``LeadsTo(_:from:to:)``
-- ``AlwaysEventually(_:_:)``
-- ``Options(maxStates:maxDepth:maxInFlightWork:checkDeadlock:checkLiveness:allowCancelRaces:strategy:)``
+- ``ProofGroup``
+- ``StatePredicate``
+- ``AllowedAction``
+- ``ConditionalRule``
+- ``TransitionInvariant``
+- ``ReachabilityExpectation``
 
 ### Verification Results & Coverage
 - ``VerificationOptions``

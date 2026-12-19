@@ -13,6 +13,8 @@ public struct VerificationOptions: Sendable {
     /// When `true`, `.verify()` also explores the real-world background-thread race where an
     /// effect finishes and queues its intent right as `shouldCancel` fires (non-cooperative cancellation).
     public var allowCancelRaces: Bool
+    /// When `true`, verification fails if any declared user intent has 0 hits (dead/unreachable action).
+    public var requireFullCoverage: Bool
     public var strategy: SearchStrategy
 
     public init(
@@ -22,6 +24,7 @@ public struct VerificationOptions: Sendable {
         checkDeadlock: Bool = false,
         checkLiveness: Bool = true,
         allowCancelRaces: Bool = false,
+        requireFullCoverage: Bool = false,
         strategy: SearchStrategy = .bfs
     ) {
         self.maxStates = maxStates
@@ -30,7 +33,33 @@ public struct VerificationOptions: Sendable {
         self.checkDeadlock = checkDeadlock
         self.checkLiveness = checkLiveness
         self.allowCancelRaces = allowCancelRaces
+        self.requireFullCoverage = requireFullCoverage
         self.strategy = strategy
+    }
+}
+
+/// Two-state transition invariant evaluated on every explored `(before, event, after)` step.
+public struct TransitionInvariant<M: StateMachine>: Sendable {
+    public let name: String
+    public let check: @Sendable (M.State, VerificationEvent<M.Intent, M.Work>, M.State) -> Bool
+
+    public init(
+        _ name: String,
+        check: @escaping @Sendable (M.State, VerificationEvent<M.Intent, M.Work>, M.State) -> Bool
+    ) {
+        self.name = name
+        self.check = check
+    }
+}
+
+/// Anti-vacuity witness asserting that at least one reachable state satisfies `predicate`.
+public struct ReachabilityExpectation<State: Sendable>: Sendable {
+    public let name: String
+    public let predicate: @Sendable (State) -> Bool
+
+    public init(_ name: String, predicate: @escaping @Sendable (State) -> Bool) {
+        self.name = name
+        self.predicate = predicate
     }
 }
 
@@ -204,14 +233,24 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
 
         let headline = switch ce.kind {
         case .invariant: "INVARIANT VIOLATED: \(ce.propertyName)"
+        case .transition: "TRANSITION INVARIANT VIOLATED: \(ce.propertyName)"
         case .deadlock: "DEADLOCK DETECTED"
         case .liveness: "LIVENESS VIOLATED: \(ce.propertyName)"
+        case .reachability: "UNREACHABLE STATE: \(ce.propertyName)"
+        case .coverage: "INCOMPLETE COVERAGE: \(ce.propertyName)"
         }
 
         lines.append("FAIL  \(machineName) — \(headline)")
         lines.append(
             "      \(statistics.distinctStates) distinct states, \(statistics.transitionsExplored) transitions (\(ms))"
         )
+        if ce.steps.isEmpty {
+            if ce.kind == .coverage {
+                lines.append("")
+                lines.append(coverage.report)
+            }
+            return lines.joined(separator: "\n")
+        }
         lines.append("")
         lines.append("Counterexample trace (\(ce.steps.count) states):")
 
@@ -323,7 +362,9 @@ public extension StateMachine {
             actionRules: nil,
             outcomeOverride: nil,
             invariants: invariants + extraInvariants,
+            transitionInvariants: [],
             liveness: liveness + extraLiveness,
+            reachability: [],
             options: options
         )
         return verifier.run()
@@ -336,7 +377,9 @@ func runProofPlan<M: StateMachine>(machine: M, plan: ProofPlan<M>) -> Verificati
         actionRules: plan.actionRules.isEmpty ? nil : plan.actionRules,
         outcomeOverride: plan.outcomeOverride,
         invariants: plan.invariants,
+        transitionInvariants: plan.transitionInvariants,
         liveness: plan.liveness,
+        reachability: plan.reachability,
         options: plan.options
     )
     return verifier.run()
@@ -365,7 +408,9 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
     let actionRules: [ProofPlan<M>.ActionRule]?
     let outcomeOverride: (@Sendable (M.Work) -> [M.Intent])?
     let invariants: [Invariant<M.State>]
+    let transitionInvariants: [TransitionInvariant<M>]
     let liveness: [Liveness<M.State>]
+    let reachability: [ReachabilityExpectation<M.State>]
     let options: VerificationOptions
 
     func run() -> VerificationResult<M> {
@@ -503,6 +548,30 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                     cancelHits[cleanLabel(origin), default: 0] += 1
                 }
 
+                for transInv in transitionInvariants where !transInv.check(curSnap.state, event, nextSnap.state) {
+                    var steps = trace(to: curId)
+                    steps.append(
+                        VerificationStep(
+                            stepIndex: steps.count,
+                            event: event,
+                            state: nextSnap.state,
+                            inFlight: nextSnap.inFlight
+                        )
+                    )
+                    return VerificationResult(
+                        machineName: name,
+                        passed: false,
+                        counterexample: VerificationTrace(
+                            kind: .transition, propertyName: transInv.name, steps: steps
+                        ),
+                        statistics: stats(
+                            transitions: transitionsExplored, maxDepth: max(maxDepthReached, curDepth + 1),
+                            hitLimit: false
+                        ),
+                        coverage: makeCoverage()
+                    )
+                }
+
                 let (nextId, inserted) = intern(nextSnap, d: curDepth + 1, p: (curId, event))
                 if needEdges {
                     edges[curId].append((event, nextId))
@@ -556,12 +625,45 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             }
         }
 
+        let finalCoverage = makeCoverage()
+
+        // Reachability witness checks (anti-vacuity: ensure expected states were actually visited)
+        for req in reachability where !snapshots.contains(where: { snap in req.predicate(snap.state) }) {
+            return VerificationResult(
+                machineName: name,
+                passed: false,
+                counterexample: VerificationTrace(
+                    kind: .reachability,
+                    propertyName: req.name,
+                    steps: []
+                ),
+                statistics: stats(transitions: transitionsExplored, maxDepth: maxDepthReached, hitLimit: hitLimit),
+                coverage: finalCoverage
+            )
+        }
+
+        // Optional strict action coverage check
+        if options.requireFullCoverage, !finalCoverage.deadUserIntents.isEmpty {
+            let deadList = finalCoverage.deadUserIntents.joined(separator: ", ")
+            return VerificationResult(
+                machineName: name,
+                passed: false,
+                counterexample: VerificationTrace(
+                    kind: .coverage,
+                    propertyName: "Unreached declared intents: \(deadList)",
+                    steps: []
+                ),
+                statistics: stats(transitions: transitionsExplored, maxDepth: maxDepthReached, hitLimit: hitLimit),
+                coverage: finalCoverage
+            )
+        }
+
         return VerificationResult(
             machineName: name,
             passed: true,
             counterexample: nil,
             statistics: stats(transitions: transitionsExplored, maxDepth: maxDepthReached, hitLimit: hitLimit),
-            coverage: makeCoverage()
+            coverage: finalCoverage
         )
     }
 

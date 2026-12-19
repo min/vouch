@@ -61,8 +61,11 @@ public struct Counterexample: Sendable, Equatable {
 
 public enum ViolationKind: String, Sendable, Equatable, Codable {
     case invariant
+    case transition
     case deadlock
     case liveness
+    case reachability
+    case coverage
 }
 
 public struct ModelCheckStatistics: Sendable, Equatable {

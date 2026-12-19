@@ -34,8 +34,11 @@ public struct TLADiagnostics: Sendable {
 
         let label = switch ce.kind {
         case .invariant: "INVARIANT VIOLATED: \(ce.propertyName)"
+        case .transition: "TRANSITION INVARIANT VIOLATED: \(ce.propertyName)"
         case .deadlock: "DEADLOCK DETECTED"
         case .liveness: "LIVENESS VIOLATED: \(ce.propertyName)"
+        case .reachability: "UNREACHABLE STATE: \(ce.propertyName)"
+        case .coverage: "INCOMPLETE COVERAGE: \(ce.propertyName)"
         }
 
         lines.append("FAIL  \(moduleName) — \(label)")

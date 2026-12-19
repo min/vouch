@@ -14,15 +14,692 @@ public enum ProofRule<M: StateMachine>: Sendable {
     )
     case onWork(@Sendable (M.Work) -> [M.Intent])
     case invariant(Invariant<M.State>)
+    case transitionInvariant(TransitionInvariant<M>)
     case liveness(Liveness<M.State>)
+    case reachability(ReachabilityExpectation<M.State>)
     case options(VerificationOptions)
+    case configureOptions(@Sendable (inout VerificationOptions) -> Void)
 }
+
+// MARK: - Reusable Proof Groups
+
+/// A reusable collection of proof rules that can be composed inside any `machine.verify { ... }` block.
+public struct ProofGroup<M: StateMachine>: Sendable {
+    public let rules: [ProofRule<M>]
+
+    public init(@ProofBuilder<M> _ build: () -> [ProofRule<M>]) {
+        rules = build()
+    }
+}
+
+// MARK: - Fluent Action Builder (`allow(...)`)
+
+/// Fluent builder for declaring intents that Verity may fire during verification:
+/// ```swift
+/// allow(.refresh)
+///     .unless(\.phase == .loading)
+///     .upTo(2)
+/// ```
+public struct AllowedAction<M: StateMachine>: Sendable {
+    let declaredIntents: [M.Intent]
+    let intents: @Sendable (M.State) -> [M.Intent]
+    let condition: (@Sendable (M.State) -> Bool)?
+    let maxTimes: Int?
+
+    /// Restricts this intent to fire only when `predicate` holds (composable with additional `.when`/`.unless` calls).
+    public func when(_ predicate: StatePredicate<M.State>) -> Self {
+        combiningCondition(predicate.evaluate)
+    }
+
+    public func when(_ keyPath: KeyPath<M.State, Bool> & Sendable) -> Self {
+        combiningCondition { state in state[keyPath: keyPath] }
+    }
+
+    public func when(_ predicate: @escaping @Sendable (M.State) -> Bool) -> Self {
+        combiningCondition(predicate)
+    }
+
+    /// Prevents this intent from firing whenever `predicate` holds.
+    public func unless(_ predicate: StatePredicate<M.State>) -> Self {
+        combiningCondition { state in !predicate.evaluate(state) }
+    }
+
+    public func unless(_ keyPath: KeyPath<M.State, Bool> & Sendable) -> Self {
+        combiningCondition { state in !state[keyPath: keyPath] }
+    }
+
+    public func unless(_ predicate: @escaping @Sendable (M.State) -> Bool) -> Self {
+        combiningCondition { state in !predicate(state) }
+    }
+
+    /// Limits how many times this action rule can fire along any single execution path.
+    public func upTo(_ count: Int) -> Self {
+        Self(declaredIntents: declaredIntents, intents: intents, condition: condition, maxTimes: count)
+    }
+
+    var rule: ProofRule<M> {
+        .action(declaredIntents: declaredIntents, intents: intents, condition: condition, maxTimes: maxTimes)
+    }
+
+    private func combiningCondition(_ extra: @escaping @Sendable (M.State) -> Bool) -> Self {
+        let merged: @Sendable (M.State) -> Bool = if let existing = condition {
+            { state in existing(state) && extra(state) }
+        } else {
+            extra
+        }
+        return Self(declaredIntents: declaredIntents, intents: intents, condition: merged, maxTimes: maxTimes)
+    }
+}
+
+/// Declares a single `Intent` that Verity may fire (chain `.when(...)`, `.unless(...)`, `.upTo(...)`).
+public func allow<M: StateMachine>(_ intent: M.Intent) -> AllowedAction<M> {
+    AllowedAction(declaredIntents: [intent], intents: { _ in [intent] }, condition: nil, maxTimes: nil)
+}
+
+/// Declares multiple `Intent`s sharing optional preconditions and a combined `.upTo(...)` budget.
+public func allow<M: StateMachine>(anyOf intents: M.Intent...) -> AllowedAction<M> {
+    AllowedAction(declaredIntents: intents, intents: { _ in intents }, condition: nil, maxTimes: nil)
+}
+
+/// Declares an array of `Intent`s sharing optional preconditions and a combined `.upTo(...)` budget.
+public func allow<M: StateMachine>(anyOf intents: [M.Intent]) -> AllowedAction<M> {
+    AllowedAction(declaredIntents: intents, intents: { _ in intents }, condition: nil, maxTimes: nil)
+}
+
+/// Auto-expands every case of a `CaseIterable` enum into declared `Intent`s
+/// (e.g. `allow(each: Filter.self, via: Intent.selectFilter).upTo(2)`).
+public func allow<M: StateMachine, Value: CaseIterable>(
+    each _: Value.Type,
+    via makeIntent: (Value) -> M.Intent
+) -> AllowedAction<M> {
+    let intents = Value.allCases.map(makeIntent)
+    return AllowedAction(declaredIntents: intents, intents: { _ in intents }, condition: nil, maxTimes: nil)
+}
+
+/// Declares dynamic `Intent`s computed from the current state.
+public func allowIntents<M: StateMachine>(
+    _ provider: @escaping @Sendable (M.State) -> [M.Intent]
+) -> AllowedAction<M> {
+    AllowedAction(declaredIntents: [], intents: provider, condition: nil, maxTimes: nil)
+}
+
+// MARK: - Fluent Conditional Rules (`whenever(...)`)
+
+/// Fluent conditional rule root unifying safety implications (`.mustHold`, `.mustNotHold`)
+/// and liveness progress (`.mustEventually`) with zero nested closures:
+/// ```swift
+/// whenever(\.phase == .failed)
+///     .mustHold("no filter shown during failure", \.displayedFilter == nil)
+///
+/// whenever(\.phase == .loading)
+///     .mustEventually("loading settles", \.phase != .loading)
+/// ```
+public struct ConditionalRule<M: StateMachine>: Sendable {
+    let condition: StatePredicate<M.State>
+
+    /// Asserts that whenever the `whenever(...)` condition holds, `requirement` must also hold.
+    public func mustHold(
+        _ name: String,
+        _ requirement: StatePredicate<M.State>
+    ) -> ProofRule<M> {
+        let cond = condition
+        return .invariant(Invariant(name) { state in !cond.evaluate(state) || requirement.evaluate(state) })
+    }
+
+    public func mustHold(
+        _ requirement: StatePredicate<M.State>,
+        fileID: StaticString = #fileID,
+        line: UInt = #line
+    ) -> ProofRule<M> {
+        let label = defaultRuleLabel("whenever(\(condition.label)) -> \(requirement.label)", fileID: fileID, line: line)
+        return mustHold(label, requirement)
+    }
+
+    public func mustHold(
+        _ name: String,
+        _ keyPath: KeyPath<M.State, Bool> & Sendable
+    ) -> ProofRule<M> {
+        mustHold(name, StatePredicate(keyPath))
+    }
+
+    public func mustHold(
+        _ keyPath: KeyPath<M.State, Bool> & Sendable,
+        fileID: StaticString = #fileID,
+        line: UInt = #line
+    ) -> ProofRule<M> {
+        mustHold(StatePredicate(keyPath), fileID: fileID, line: line)
+    }
+
+    public func mustHold(
+        _ name: String,
+        _ requirement: @escaping @Sendable (M.State) -> Bool
+    ) -> ProofRule<M> {
+        let cond = condition
+        return .invariant(Invariant(name) { state in !cond.evaluate(state) || requirement(state) })
+    }
+
+    public func mustHold(
+        _ requirement: @escaping @Sendable (M.State) -> Bool,
+        fileID: StaticString = #fileID,
+        line: UInt = #line
+    ) -> ProofRule<M> {
+        mustHold(defaultRuleLabel("mustHold", fileID: fileID, line: line), requirement)
+    }
+
+    /// Asserts that whenever the `whenever(...)` condition holds, `forbidden` must NEVER hold.
+    public func mustNotHold(
+        _ name: String,
+        _ forbidden: StatePredicate<M.State>
+    ) -> ProofRule<M> {
+        let cond = condition
+        return .invariant(Invariant(name) { state in !cond.evaluate(state) || !forbidden.evaluate(state) })
+    }
+
+    public func mustNotHold(
+        _ forbidden: StatePredicate<M.State>,
+        fileID: StaticString = #fileID,
+        line: UInt = #line
+    ) -> ProofRule<M> {
+        let label = defaultRuleLabel(
+            "whenever(\(condition.label)) -> !(\(forbidden.label))",
+            fileID: fileID,
+            line: line
+        )
+        return mustNotHold(label, forbidden)
+    }
+
+    public func mustNotHold(
+        _ name: String,
+        _ keyPath: KeyPath<M.State, Bool> & Sendable
+    ) -> ProofRule<M> {
+        mustNotHold(name, StatePredicate(keyPath))
+    }
+
+    public func mustNotHold(
+        _ keyPath: KeyPath<M.State, Bool> & Sendable,
+        fileID: StaticString = #fileID,
+        line: UInt = #line
+    ) -> ProofRule<M> {
+        mustNotHold(StatePredicate(keyPath), fileID: fileID, line: line)
+    }
+
+    public func mustNotHold(
+        _ name: String,
+        _ forbidden: @escaping @Sendable (M.State) -> Bool
+    ) -> ProofRule<M> {
+        let cond = condition
+        return .invariant(Invariant(name) { state in !cond.evaluate(state) || !forbidden(state) })
+    }
+
+    public func mustNotHold(
+        _ forbidden: @escaping @Sendable (M.State) -> Bool,
+        fileID: StaticString = #fileID,
+        line: UInt = #line
+    ) -> ProofRule<M> {
+        mustNotHold(defaultRuleLabel("mustNotHold", fileID: fileID, line: line), forbidden)
+    }
+
+    /// Liveness (`P ~> Q`): whenever the `whenever(...)` condition holds, every fair execution
+    /// must eventually reach a state satisfying `target`.
+    public func mustEventually(
+        _ name: String,
+        _ target: StatePredicate<M.State>
+    ) -> ProofRule<M> {
+        let cond = condition
+        return .liveness(.leadsTo(name, from: cond.evaluate, to: target.evaluate))
+    }
+
+    public func mustEventually(
+        _ target: StatePredicate<M.State>,
+        fileID: StaticString = #fileID,
+        line: UInt = #line
+    ) -> ProofRule<M> {
+        let label = defaultRuleLabel("\(condition.label) ~> \(target.label)", fileID: fileID, line: line)
+        return mustEventually(label, target)
+    }
+
+    public func mustEventually(
+        _ name: String,
+        _ keyPath: KeyPath<M.State, Bool> & Sendable
+    ) -> ProofRule<M> {
+        mustEventually(name, StatePredicate(keyPath))
+    }
+
+    public func mustEventually(
+        _ keyPath: KeyPath<M.State, Bool> & Sendable,
+        fileID: StaticString = #fileID,
+        line: UInt = #line
+    ) -> ProofRule<M> {
+        mustEventually(StatePredicate(keyPath), fileID: fileID, line: line)
+    }
+
+    public func mustEventually(
+        _ name: String,
+        _ target: @escaping @Sendable (M.State) -> Bool
+    ) -> ProofRule<M> {
+        let cond = condition
+        return .liveness(.leadsTo(name, from: cond.evaluate, to: target))
+    }
+
+    public func mustEventually(
+        _ target: @escaping @Sendable (M.State) -> Bool,
+        fileID: StaticString = #fileID,
+        line: UInt = #line
+    ) -> ProofRule<M> {
+        mustEventually(defaultRuleLabel("mustEventually", fileID: fileID, line: line), target)
+    }
+}
+
+/// Starts a fluent conditional safety or liveness rule (`whenever(...).mustHold / .mustNotHold / .mustEventually`).
+public func whenever<M: StateMachine>(_ condition: StatePredicate<M.State>) -> ConditionalRule<M> {
+    ConditionalRule(condition: condition)
+}
+
+public func whenever<M: StateMachine>(_ keyPath: KeyPath<M.State, Bool> & Sendable) -> ConditionalRule<M> {
+    ConditionalRule(condition: StatePredicate(keyPath))
+}
+
+public func whenever<M: StateMachine>(
+    _ condition: @escaping @Sendable (M.State) -> Bool
+) -> ConditionalRule<M> {
+    ConditionalRule(condition: StatePredicate("condition", condition))
+}
+
+// MARK: - Unconditional Safety, Liveness, Transition & Reachability Rules
+
+/// Safety invariant (`[]P`): `predicate` must hold in every reachable state.
+public func always<M: StateMachine>(
+    _ name: String,
+    _ predicate: StatePredicate<M.State>
+) -> ProofRule<M> {
+    .invariant(Invariant(name, predicate.evaluate))
+}
+
+public func always<M: StateMachine>(
+    _ predicate: StatePredicate<M.State>,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    always(defaultRuleLabel(predicate.label, fileID: fileID, line: line), predicate)
+}
+
+public func always<M: StateMachine>(
+    _ name: String,
+    _ keyPath: KeyPath<M.State, Bool> & Sendable
+) -> ProofRule<M> {
+    always(name, StatePredicate(keyPath))
+}
+
+public func always<M: StateMachine>(
+    _ keyPath: KeyPath<M.State, Bool> & Sendable,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    always(StatePredicate(keyPath), fileID: fileID, line: line)
+}
+
+public func always<M: StateMachine>(
+    _ name: String,
+    _ predicate: @escaping @Sendable (M.State) -> Bool
+) -> ProofRule<M> {
+    .invariant(Invariant(name, predicate))
+}
+
+public func always<M: StateMachine>(
+    _ predicate: @escaping @Sendable (M.State) -> Bool,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    always(defaultRuleLabel("always", fileID: fileID, line: line), predicate)
+}
+
+/// Negated safety invariant (`[]~P`): `forbidden` must NEVER hold in any reachable state.
+public func never<M: StateMachine>(
+    _ name: String,
+    _ forbidden: StatePredicate<M.State>
+) -> ProofRule<M> {
+    .invariant(Invariant(name) { state in !forbidden.evaluate(state) })
+}
+
+public func never<M: StateMachine>(
+    _ forbidden: StatePredicate<M.State>,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    never(defaultRuleLabel("never(\(forbidden.label))", fileID: fileID, line: line), forbidden)
+}
+
+public func never<M: StateMachine>(
+    _ name: String,
+    _ keyPath: KeyPath<M.State, Bool> & Sendable
+) -> ProofRule<M> {
+    never(name, StatePredicate(keyPath))
+}
+
+public func never<M: StateMachine>(
+    _ keyPath: KeyPath<M.State, Bool> & Sendable,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    never(StatePredicate(keyPath), fileID: fileID, line: line)
+}
+
+public func never<M: StateMachine>(
+    _ name: String,
+    _ forbidden: @escaping @Sendable (M.State) -> Bool
+) -> ProofRule<M> {
+    .invariant(Invariant(name) { state in !forbidden(state) })
+}
+
+public func never<M: StateMachine>(
+    _ forbidden: @escaping @Sendable (M.State) -> Bool,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    never(defaultRuleLabel("never", fileID: fileID, line: line), forbidden)
+}
+
+/// Liveness (`<>P`): every fair execution eventually satisfies `predicate`.
+public func eventually<M: StateMachine>(
+    _ name: String,
+    _ predicate: StatePredicate<M.State>
+) -> ProofRule<M> {
+    .liveness(.eventually(name, predicate.evaluate))
+}
+
+public func eventually<M: StateMachine>(
+    _ predicate: StatePredicate<M.State>,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    eventually(defaultRuleLabel("eventually(\(predicate.label))", fileID: fileID, line: line), predicate)
+}
+
+public func eventually<M: StateMachine>(
+    _ name: String,
+    _ keyPath: KeyPath<M.State, Bool> & Sendable
+) -> ProofRule<M> {
+    eventually(name, StatePredicate(keyPath))
+}
+
+public func eventually<M: StateMachine>(
+    _ keyPath: KeyPath<M.State, Bool> & Sendable,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    eventually(StatePredicate(keyPath), fileID: fileID, line: line)
+}
+
+public func eventually<M: StateMachine>(
+    _ name: String,
+    _ predicate: @escaping @Sendable (M.State) -> Bool
+) -> ProofRule<M> {
+    .liveness(.eventually(name, predicate))
+}
+
+public func eventually<M: StateMachine>(
+    _ predicate: @escaping @Sendable (M.State) -> Bool,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    eventually(defaultRuleLabel("eventually", fileID: fileID, line: line), predicate)
+}
+
+/// Liveness shorthand: whenever `inProgress` becomes true, it must eventually become false
+/// (e.g. `eventuallyFinishes("filtering", \.isFiltering)` or `eventuallyFinishes("loading", \.phase == .loading)`).
+public func eventuallyFinishes<M: StateMachine>(
+    _ name: String,
+    _ inProgress: StatePredicate<M.State>
+) -> ProofRule<M> {
+    .liveness(.leadsTo(name, from: inProgress.evaluate, to: { state in !inProgress.evaluate(state) }))
+}
+
+public func eventuallyFinishes<M: StateMachine>(
+    _ inProgress: StatePredicate<M.State>,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    eventuallyFinishes(
+        defaultRuleLabel("eventuallyFinishes(\(inProgress.label))", fileID: fileID, line: line),
+        inProgress
+    )
+}
+
+public func eventuallyFinishes<M: StateMachine>(
+    _ name: String,
+    _ keyPath: KeyPath<M.State, Bool> & Sendable
+) -> ProofRule<M> {
+    eventuallyFinishes(name, StatePredicate(keyPath))
+}
+
+public func eventuallyFinishes<M: StateMachine>(
+    _ keyPath: KeyPath<M.State, Bool> & Sendable,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    eventuallyFinishes(StatePredicate(keyPath), fileID: fileID, line: line)
+}
+
+public func eventuallyFinishes<M: StateMachine>(
+    _ name: String,
+    _ inProgress: @escaping @Sendable (M.State) -> Bool
+) -> ProofRule<M> {
+    .liveness(.leadsTo(name, from: inProgress, to: { state in !inProgress(state) }))
+}
+
+public func eventuallyFinishes<M: StateMachine>(
+    _ inProgress: @escaping @Sendable (M.State) -> Bool,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    eventuallyFinishes(defaultRuleLabel("eventuallyFinishes", fileID: fileID, line: line), inProgress)
+}
+
+/// Liveness (`[]<>P`): every fair execution visits `predicate` infinitely often.
+public func alwaysEventually<M: StateMachine>(
+    _ name: String,
+    _ predicate: StatePredicate<M.State>
+) -> ProofRule<M> {
+    .liveness(.alwaysEventually(name, predicate.evaluate))
+}
+
+public func alwaysEventually<M: StateMachine>(
+    _ predicate: StatePredicate<M.State>,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    alwaysEventually(defaultRuleLabel("alwaysEventually(\(predicate.label))", fileID: fileID, line: line), predicate)
+}
+
+public func alwaysEventually<M: StateMachine>(
+    _ name: String,
+    _ keyPath: KeyPath<M.State, Bool> & Sendable
+) -> ProofRule<M> {
+    alwaysEventually(name, StatePredicate(keyPath))
+}
+
+public func alwaysEventually<M: StateMachine>(
+    _ keyPath: KeyPath<M.State, Bool> & Sendable,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    alwaysEventually(StatePredicate(keyPath), fileID: fileID, line: line)
+}
+
+public func alwaysEventually<M: StateMachine>(
+    _ name: String,
+    _ predicate: @escaping @Sendable (M.State) -> Bool
+) -> ProofRule<M> {
+    .liveness(.alwaysEventually(name, predicate))
+}
+
+public func alwaysEventually<M: StateMachine>(
+    _ predicate: @escaping @Sendable (M.State) -> Bool,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    alwaysEventually(defaultRuleLabel("alwaysEventually", fileID: fileID, line: line), predicate)
+}
+
+/// Two-state transition invariant asserting `keyPath` never decreases across any step (`after >= before`).
+public func neverDecreases<M: StateMachine>(
+    _ name: String,
+    _ keyPath: KeyPath<M.State, some Comparable & Sendable> & Sendable
+) -> ProofRule<M> {
+    .transitionInvariant(
+        TransitionInvariant(name) { before, _, after in
+            after[keyPath: keyPath] >= before[keyPath: keyPath]
+        }
+    )
+}
+
+public func neverDecreases<M: StateMachine>(
+    _ keyPath: KeyPath<M.State, some Comparable & Sendable> & Sendable,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    neverDecreases(defaultRuleLabel("neverDecreases(\(keyPath))", fileID: fileID, line: line), keyPath)
+}
+
+/// Two-state transition invariant asserting `keyPath` never increases across any step (`after <= before`).
+public func neverIncreases<M: StateMachine>(
+    _ name: String,
+    _ keyPath: KeyPath<M.State, some Comparable & Sendable> & Sendable
+) -> ProofRule<M> {
+    .transitionInvariant(
+        TransitionInvariant(name) { before, _, after in
+            after[keyPath: keyPath] <= before[keyPath: keyPath]
+        }
+    )
+}
+
+public func neverIncreases<M: StateMachine>(
+    _ keyPath: KeyPath<M.State, some Comparable & Sendable> & Sendable,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    neverIncreases(defaultRuleLabel("neverIncreases(\(keyPath))", fileID: fileID, line: line), keyPath)
+}
+
+/// Custom two-state transition invariant checked on every `(before, event, after)` edge.
+public func onEveryTransition<M: StateMachine>(
+    _ name: String,
+    _ check: @escaping @Sendable (_ before: M.State, _ event: VerificationEvent<M.Intent, M.Work>, _ after: M.State)
+        -> Bool
+) -> ProofRule<M> {
+    .transitionInvariant(TransitionInvariant(name, check: check))
+}
+
+public func onEveryTransition<M: StateMachine>(
+    _ check: @escaping @Sendable (_ before: M.State, _ event: VerificationEvent<M.Intent, M.Work>, _ after: M.State)
+        -> Bool,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    onEveryTransition(defaultRuleLabel("onEveryTransition", fileID: fileID, line: line), check)
+}
+
+/// Anti-vacuity reachability check: fails the proof if NO reachable state satisfies `predicate`.
+public func mustReach<M: StateMachine>(
+    _ name: String,
+    _ predicate: StatePredicate<M.State>
+) -> ProofRule<M> {
+    .reachability(ReachabilityExpectation(name, predicate: predicate.evaluate))
+}
+
+public func mustReach<M: StateMachine>(
+    _ predicate: StatePredicate<M.State>,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    mustReach(defaultRuleLabel("mustReach(\(predicate.label))", fileID: fileID, line: line), predicate)
+}
+
+public func mustReach<M: StateMachine>(
+    _ name: String,
+    _ keyPath: KeyPath<M.State, Bool> & Sendable
+) -> ProofRule<M> {
+    mustReach(name, StatePredicate(keyPath))
+}
+
+public func mustReach<M: StateMachine>(
+    _ keyPath: KeyPath<M.State, Bool> & Sendable,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    mustReach(StatePredicate(keyPath), fileID: fileID, line: line)
+}
+
+public func mustReach<M: StateMachine>(
+    _ name: String,
+    _ predicate: @escaping @Sendable (M.State) -> Bool
+) -> ProofRule<M> {
+    .reachability(ReachabilityExpectation(name, predicate: predicate))
+}
+
+public func mustReach<M: StateMachine>(
+    _ predicate: @escaping @Sendable (M.State) -> Bool,
+    fileID: StaticString = #fileID,
+    line: UInt = #line
+) -> ProofRule<M> {
+    mustReach(defaultRuleLabel("mustReach", fileID: fileID, line: line), predicate)
+}
+
+/// Overrides or supplements `StateMachine.outcomes(of:)` inside a proof block.
+public func onWork<M: StateMachine>(
+    _ handler: @escaping @Sendable (M.Work) -> [M.Intent]
+) -> ProofRule<M> {
+    .onWork(handler)
+}
+
+// MARK: - Composable Option Modifiers
+
+/// Explores non-cooperative background cancellation races where a late completion arrives right as cancel fires.
+public func simulateCancelRaces<M: StateMachine>(_ enabled: Bool = true) -> ProofRule<M> {
+    .configureOptions { options in options.allowCancelRaces = enabled }
+}
+
+/// Fails the proof if any declared `Intent` has 0 hits (catches dead preconditions / vacuous proofs).
+public func requireFullCoverage<M: StateMachine>(_ enabled: Bool = true) -> ProofRule<M> {
+    .configureOptions { options in options.requireFullCoverage = enabled }
+}
+
+/// Caps the maximum number of distinct reachable snapshots explored.
+public func maxStates<M: StateMachine>(_ limit: Int) -> ProofRule<M> {
+    .configureOptions { options in options.maxStates = limit }
+}
+
+/// Caps the maximum transition depth explored from `initialState`.
+public func maxDepth<M: StateMachine>(_ depth: Int) -> ProofRule<M> {
+    .configureOptions { options in options.maxDepth = depth }
+}
+
+/// Caps the maximum number of simultaneously in-flight async work items explored.
+public func maxInFlightWork<M: StateMachine>(_ limit: Int) -> ProofRule<M> {
+    .configureOptions { options in options.maxInFlightWork = limit }
+}
+
+/// Enables or disables deadlock checking.
+public func checkDeadlock<M: StateMachine>(_ enabled: Bool = true) -> ProofRule<M> {
+    .configureOptions { options in options.checkDeadlock = enabled }
+}
+
+/// Enables or disables liveness verification.
+public func checkLiveness<M: StateMachine>(_ enabled: Bool = true) -> ProofRule<M> {
+    .configureOptions { options in options.checkLiveness = enabled }
+}
+
+/// Chooses the graph exploration strategy (`.bfs` guarantees shortest counterexamples; `.dfs` uses less memory).
+public func searchStrategy<M: StateMachine>(_ strategy: SearchStrategy) -> ProofRule<M> {
+    .configureOptions { options in options.strategy = strategy }
+}
+
+// MARK: - Classic UpperCamelCase DSL (Preserved for Backwards Compatibility)
 
 // swiftlint:disable identifier_name
 // swift-format-ignore: AlwaysUseLowerCamelCase
 /// Declares a user action (or set of actions) that the verifier may fire, with an optional
-/// precondition (`when:`) and automatic invocation budget (`maxTimes:`) — keeping verification
-/// bounds completely out of your production `StateMachine`.
+/// precondition (`when:`) and automatic invocation budget (`maxTimes:`).
 public func Action<M: StateMachine>(
     _ intent: M.Intent,
     when condition: (@Sendable (M.State) -> Bool)? = nil,
@@ -73,7 +750,7 @@ public func Never<M: StateMachine>(
     _ name: String,
     _ forbidden: @escaping @Sendable (M.State) -> Bool
 ) -> ProofRule<M> {
-    .invariant(Invariant(name) { !forbidden($0) })
+    .invariant(Invariant(name) { state in !forbidden(state) })
 }
 
 // swift-format-ignore: AlwaysUseLowerCamelCase
@@ -96,13 +773,13 @@ public func LeadsTo<M: StateMachine>(
 }
 
 // swift-format-ignore: AlwaysUseLowerCamelCase
-/// KeyPath convenience for `LeadsTo` (e.g. `LeadsTo("hydrationSettles", from: \.isHydrating) { !$0.isHydrating }`).
+/// KeyPath convenience for `LeadsTo`.
 public func LeadsTo<M: StateMachine>(
     _ name: String,
     from keyPath: KeyPath<M.State, Bool> & Sendable,
     to: @escaping @Sendable (M.State) -> Bool
 ) -> ProofRule<M> {
-    .liveness(.leadsTo(name, from: { $0[keyPath: keyPath] }, to: to))
+    .liveness(.leadsTo(name, from: { state in state[keyPath: keyPath] }, to: to))
 }
 
 // swift-format-ignore: AlwaysUseLowerCamelCase
@@ -123,6 +800,7 @@ public func Options<M: StateMachine>(
     checkDeadlock: Bool = false,
     checkLiveness: Bool = true,
     allowCancelRaces: Bool = false,
+    requireFullCoverage: Bool = false,
     strategy: SearchStrategy = .bfs
 ) -> ProofRule<M> {
     .options(
@@ -133,19 +811,28 @@ public func Options<M: StateMachine>(
             checkDeadlock: checkDeadlock,
             checkLiveness: checkLiveness,
             allowCancelRaces: allowCancelRaces,
+            requireFullCoverage: requireFullCoverage,
             strategy: strategy
         )
     )
 }
 
-// MARK: - @ProofBuilder
-
 // swiftlint:enable identifier_name
+
+// MARK: - @ProofBuilder
 
 @resultBuilder
 public enum ProofBuilder<M: StateMachine> {
     public static func buildExpression(_ rule: ProofRule<M>) -> [ProofRule<M>] {
         [rule]
+    }
+
+    public static func buildExpression(_ action: AllowedAction<M>) -> [ProofRule<M>] {
+        [action.rule]
+    }
+
+    public static func buildExpression(_ group: ProofGroup<M>) -> [ProofRule<M>] {
+        group.rules
     }
 
     public static func buildBlock(_ parts: [ProofRule<M>]...) -> [ProofRule<M>] {
@@ -177,7 +864,9 @@ struct ProofPlan<M: StateMachine>: Sendable {
     var actionRules: [ActionRule] = []
     var outcomeOverride: (@Sendable (M.Work) -> [M.Intent])?
     var invariants: [Invariant<M.State>] = []
+    var transitionInvariants: [TransitionInvariant<M>] = []
     var liveness: [Liveness<M.State>] = []
+    var reachability: [ReachabilityExpectation<M.State>] = []
     var options = VerificationOptions()
 
     init(rules: [ProofRule<M>], baseInvariants: [Invariant<M.State>], baseLiveness: [Liveness<M.State>]) {
@@ -193,21 +882,30 @@ struct ProofPlan<M: StateMachine>: Sendable {
                 outcomeOverride = handler
             case .invariant(let inv):
                 invariants.append(inv)
+            case .transitionInvariant(let transInv):
+                transitionInvariants.append(transInv)
             case .liveness(let prop):
                 liveness.append(prop)
+            case .reachability(let req):
+                reachability.append(req)
             case .options(let opts):
                 options = opts
+            case .configureOptions(let mutate):
+                mutate(&options)
             }
         }
     }
+}
+
+private func defaultRuleLabel(_ summary: String, fileID: StaticString, line: UInt) -> String {
+    "\(summary) (\(fileID):\(line))"
 }
 
 // MARK: - Declarative `machine.verify { ... }` Entry Point
 
 public extension StateMachine {
     /// Exhaustively model-checks this `StateMachine` using a declarative `@ProofBuilder` block,
-    /// keeping verification rules, action budgets (`maxTimes`), and properties separate from
-    /// production code.
+    /// keeping verification rules, action budgets, and properties separate from production code.
     func verify(
         @ProofBuilder<Self> _ build: () -> [ProofRule<Self>]
     ) -> VerificationResult<Self> {

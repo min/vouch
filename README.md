@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6.0">
   <img src="https://img.shields.io/badge/Platforms-iOS%2017+%20%7C%20macOS%2014+%20%7C%20visionOS%201+-0F172A?style=flat-square" alt="Platforms">
   <img src="https://img.shields.io/badge/Dependencies-Zero-34D399?style=flat-square" alt="Zero Dependencies">
-  <img src="https://img.shields.io/badge/Coverage-95.9%25-6366F1?style=flat-square" alt="95.9% Coverage">
+  <img src="https://img.shields.io/badge/Coverage-96.1%25-6366F1?style=flat-square" alt="96.1% Coverage">
 </p>
 
 <p>
@@ -108,22 +108,32 @@ import VerityTesting
 @Test func verifyDashboard() {
     let result = DashboardMachine().verify {
         // Declared intents to explore (with preconditions & bounds)
-        Action(.refresh, when: { $0.phase != .loading }, maxTimes: 2)
-        Action(anyOf: [.selectFilter(.all), .selectFilter(.active)], maxTimes: 2)
+        allow(.refresh)
+            .unless(\.phase == .loading)
+            .upTo(2)
+
+        allow(each: DashboardMachine.Filter.self, via: DashboardMachine.Intent.selectFilter)
+            .upTo(2)
 
         // Rules that must ALWAYS hold (across every timing & order)
-        Always("settledFilterMatchesSelection") {
-            $0.isFiltering || $0.displayedFilter == nil || $0.displayedFilter == $0.filter
-        }
-        Never("displayedFilterDuringFailure") {
-            $0.phase == .failed && $0.displayedFilter != nil
-        }
+        whenever(!\.isFiltering && \.displayedFilter != nil)
+            .mustHold("settled filter matches selection", \.displayedFilter == \.filter)
+
+        whenever(\.phase == .failed)
+            .mustNotHold("no filter shown during failure", \.displayedFilter != nil)
+
+        neverDecreases("generation is monotonic", \.generation)
 
         // Rules that must EVENTUALLY happen (no stuck spinners)
-        LeadsTo("loadingAlwaysSettles", from: { $0.phase == .loading }, to: { $0.phase != .loading })
+        whenever(\.phase == .loading)
+            .mustEventually("loading settles", \.phase != .loading)
 
-        // Even simulate late responses racing with cancellation
-        Options(allowCancelRaces: true)
+        eventuallyFinishes("filtering settles", \.isFiltering)
+
+        // Anti-vacuity checks & background cancellation-race exploration
+        mustReach("loaded", \.phase == .loaded)
+        simulateCancelRaces()
+        requireFullCoverage()
     }
     #expect(result.passed, "\(result.report)")
 }
@@ -148,13 +158,13 @@ FAIL  BuggyFeedMachine
 Under the hood, Verity uses **explicit-state model checking** — the same technique behind TLA+/TLC, running natively in Swift without mocking timers or guessing schedules:
 
 1. **Models the exact runtime as a state graph** — Every node in the search graph is a snapshot of `(state, inFlightWork)`. Starting from `initialState`, Verity branches on every legal next step:
-   - dispatching any declared `Intent` whose precondition and `maxTimes` budget allow it,
+   - dispatching any declared `Intent` whose precondition (`.when` / `.unless`) and `.upTo` budget allow it,
    - completing **any** currently in-flight `Work` item in **any** order with **any** of its possible outcomes (e.g., `onSuccess` vs. `onFailure`), and
-   - cancelling an in-flight intent — including simulating a late background response racing with cancellation when `allowCancelRaces: true`.
-2. **Proves safety invariants via BFS** — Verity explores every distinct reachable snapshot (deduplicating via Swift `Hashable`) and evaluates every `Always` / `Never` invariant on every single one. Because breadth-first search explores by depth, any violation automatically yields the **shortest possible counterexample trace** with `Mirror` field-level diffs. Heavy runtime payloads wrapped in `@ProofIgnored` are excluded from `Equatable`/`Hashable` so real production types stay out of the state space.
-3. **Proves liveness via cycle detection (Tarjan SCC)** — Safety checks that *nothing bad ever happens*; liveness (`Eventually`, `LeadsTo`, `AlwaysEventually`) checks that *something good eventually happens* (such as a spinner always settling). Once the reachable graph is built, Verity runs Tarjan's strongly connected components algorithm under fairness constraints to find any dead-end state or infinite loop that never satisfies the property — producing a lasso trace showing the exact loop.
+   - cancelling an in-flight intent — including simulating a late background response racing with cancellation when `simulateCancelRaces()` is enabled.
+2. **Proves safety & transition invariants via BFS** — Verity explores every distinct reachable snapshot (deduplicating via Swift `Hashable`) and evaluates every `always` / `never` / `whenever(...).mustHold` state invariant on every node, plus every `neverDecreases` / `neverIncreases` / `onEveryTransition` invariant on every edge. Because breadth-first search explores by depth, any violation automatically yields the **shortest possible counterexample trace** with `Mirror` field-level diffs. Heavy runtime payloads wrapped in `@ProofIgnored` are excluded from `Equatable`/`Hashable` so real production types stay out of the state space.
+3. **Proves liveness via cycle detection (Tarjan SCC)** — Safety checks that *nothing bad ever happens*; liveness (`eventually`, `eventuallyFinishes`, `whenever(...).mustEventually`, `alwaysEventually`) checks that *something good eventually happens* (such as a spinner always settling). Once the reachable graph is built, Verity runs Tarjan's strongly connected components algorithm under fairness constraints to find any dead-end state or infinite loop that never satisfies the property — producing a lasso trace showing the exact loop.
 4. **Proves Swift `actor` reentrancy (`VerityTranspiler` + `VerityCore`)** — For standalone Swift `actor` specs, Verity parses each `async` method and automatically splits it at every `await` suspension point into atomic program-counter (`pc`) steps with persisted local variables, then exhaustively checks all concurrent task interleavings (`@Tasks(N)`) on its native TLA+ engine.
-5. **Verifies proof coverage** — Every run tracks how often each declared `Intent` and `Work` outcome was exercised and flags unreachable/dead actions so a proof never passes vacuously.
+5. **Prevents vacuous proofs (`mustReach` & `requireFullCoverage`)** — Every run tracks how often each declared `Intent` and `Work` outcome was exercised, flags unreachable/dead actions, and can fail the proof automatically if an expected state or declared intent was never reached.
 
 > **What a passing proof guarantees:** Within your declared `Intent` set, `Work` outcomes, and exploration bounds (`maxTimes`, `maxStates`), **no interleaving** can violate your invariants or get trapped in an unfair liveness cycle.
 
@@ -167,7 +177,7 @@ Verity is split into focused SwiftPM products — most apps only need **`Verity`
 | Product | Where to Use | Purpose | Dependencies |
 |---|---|---|---|
 | **`Verity`** | App target | `StateMachine`, `AsyncWork`, `Executor`, `@ProofIgnored`, `Compose`/`Scope`, `@Observable @MainActor ViewModel`, `ScopedViewModel`, `IntentHandle`, UIKit `observe`/`AsyncStream`, SwiftUI `binding` | None |
-| **`VerityTesting`** | Test target | `machine.verify { ... }` (`Action`, `Always`, `Never`, `Eventually`, `LeadsTo`, `OnWork`, `Options`), field-level diff traces, and action coverage reports | `Verity`, `VerityCore` |
+| **`VerityTesting`** | Test target | `machine.verify { ... }` zero-`$0` fluent proof DSL (`allow`, `whenever`, `always`/`never`, `eventuallyFinishes`, `neverDecreases`, `mustReach`, `ProofGroup`), field-level diff traces, and coverage enforcement | `Verity`, `VerityCore` |
 | **`VerityCore`** | Standalone engine | Pure-Swift TLA+ parser, evaluator, BFS/DFS model checker, liveness/fairness checker (`WF`/`SF`), and coverage reports | None |
 | **`VerityTranspiler`** | Standalone engine | Swift-to-TLA+ transpiler (`struct`, `enum`, `actor`, `choose`/`either`) with automatic `actor` `async`/`await` reentrancy splitting | `VerityCore` |
 | **`VerityChecker`** | Standalone engine | High-level verification API (`VerityCheck.checkSwift`, `checkTLA`, `transpileSwift`) + `EmbeddedModelChecker` | `VerityCore`, `VerityTranspiler` |
@@ -207,7 +217,7 @@ targets: [
 | Guide | Covers |
 |---|---|
 | [Architecture (`Verity`)](docs/Architecture.md) | `StateMachine`, `ViewModel`, `AsyncWork`, `@ProofIgnored`, composing features with `Compose` & `Scope` |
-| [Writing Proofs (`VerityTesting`)](docs/WritingProofs.md) | `@ProofBuilder`, `Action`, `Always`/`Never`/`LeadsTo`, cancel races, coverage reports |
+| [Writing Proofs (`VerityTesting`)](docs/WritingProofs.md) | Zero-`$0` fluent DSL (`allow`, `whenever`, `KeyPath` predicates), `neverDecreases`, `mustReach`, `ProofGroup`, cancel races, coverage |
 | [SwiftUI & UIKit Integration](docs/UIKitAndSwiftUI.md) | `@Observable`, `binding`, `UIViewController`/`UIView` `observe`, `ScopedViewModel` |
 | [CLI, Swift Actors & TLA+](docs/CLIAndTLA.md) | `verity` CLI, catching Swift `actor` `await` reentrancy bugs, raw `.tla`/`.cfg` specs |
 
@@ -216,7 +226,7 @@ targets: [
 ## CLI Quick Start
 
 ```bash
-# Run all test suites (57 tests, strict Swift 6)
+# Run all test suites (64 tests, strict Swift 6)
 swift test
 
 # Check a standalone Swift spec and emit a regression test on failure

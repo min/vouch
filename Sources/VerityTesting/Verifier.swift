@@ -186,25 +186,62 @@ public struct StateMachineCoverage: Sendable, Equatable {
     }
 }
 
+/// Distinct-value cardinality of a single `State` field observed across the explored state graph,
+/// used to diagnose state-space explosion when `maxStates` is reached.
+public struct FieldCardinality: Sendable, Equatable {
+    public let field: String
+    public let distinctValues: Int
+
+    public init(field: String, distinctValues: Int) {
+        self.field = field
+        self.distinctValues = distinctValues
+    }
+}
+
+/// Summary of state-space field cardinalities sorted descending by distinct values.
+public struct StateSpaceDiagnostics: Sendable, Equatable {
+    public let fieldCardinalities: [FieldCardinality]
+
+    public init(fieldCardinalities: [FieldCardinality] = []) {
+        self.fieldCardinalities = fieldCardinalities
+    }
+
+    /// Formatted advisory showing the highest-cardinality fields driving state growth.
+    public var report: String {
+        guard !fieldCardinalities.isEmpty else { return "" }
+        var lines = ["State-Space Field Cardinality (highest first):"]
+        let width = fieldCardinalities.map(\.field.count).max() ?? 10
+        for item in fieldCardinalities.prefix(8) {
+            let padded = item.field.padding(toLength: width, withPad: " ", startingAt: 0)
+            let hint = item.distinctValues >= 10 ? "  <-- high growth (consider @ProofIgnored or tighter .upTo)" : ""
+            lines.append("  \(padded)  \(item.distinctValues) distinct values\(hint)")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvertible {
     public let machineName: String
     public let passed: Bool
     public let counterexample: VerificationTrace<M>?
     public let statistics: ModelCheckStatistics
     public let coverage: StateMachineCoverage
+    public let stateSpaceDiagnostics: StateSpaceDiagnostics
 
     public init(
         machineName: String,
         passed: Bool,
         counterexample: VerificationTrace<M>?,
         statistics: ModelCheckStatistics,
-        coverage: StateMachineCoverage = StateMachineCoverage()
+        coverage: StateMachineCoverage = StateMachineCoverage(),
+        stateSpaceDiagnostics: StateSpaceDiagnostics = StateSpaceDiagnostics()
     ) {
         self.machineName = machineName
         self.passed = passed
         self.counterexample = counterexample
         self.statistics = statistics
         self.coverage = coverage
+        self.stateSpaceDiagnostics = stateSpaceDiagnostics
     }
 
     public var coverageReport: String {
@@ -227,6 +264,10 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
             )
             if statistics.hitStateLimit {
                 lines.append("      NOTE: Stopped early because maxStates limit was reached.")
+                if !stateSpaceDiagnostics.fieldCardinalities.isEmpty {
+                    lines.append("")
+                    lines.append(stateSpaceDiagnostics.report)
+                }
             }
             return lines.joined(separator: "\n")
         }
@@ -669,13 +710,43 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             )
         }
 
+        let diagnostics = analyzeStateSpace(snapshots: snapshots)
         return VerificationResult(
             machineName: name,
             passed: true,
             counterexample: nil,
             statistics: stats(transitions: transitionsExplored, maxDepth: maxDepthReached, hitLimit: hitLimit),
-            coverage: finalCoverage
+            coverage: finalCoverage,
+            stateSpaceDiagnostics: diagnostics
         )
+    }
+
+    private func analyzeStateSpace(snapshots: [Snapshot]) -> StateSpaceDiagnostics {
+        guard !snapshots.isEmpty else { return StateSpaceDiagnostics() }
+        var distinctByField: [String: Set<String>] = [:]
+        // Sample up to 2,000 snapshots so diagnostics stay O(ms) even on huge graphs.
+        let step = max(1, snapshots.count / 2000)
+        var idx = 0
+        while idx < snapshots.count {
+            let mirror = Mirror(reflecting: snapshots[idx].state)
+            if mirror.displayStyle == .struct {
+                for child in mirror.children {
+                    if child.value is ProofIgnoredProtocol { continue }
+                    guard let label = child.label else { continue }
+                    distinctByField[label, default: []].insert("\(child.value)")
+                }
+            }
+            idx += step
+        }
+        let sorted = distinctByField
+            .map { FieldCardinality(field: $0.key, distinctValues: $0.value.count) }
+            .sorted { lhs, rhs in
+                if lhs.distinctValues != rhs.distinctValues {
+                    return lhs.distinctValues > rhs.distinctValues
+                }
+                return lhs.field < rhs.field
+            }
+        return StateSpaceDiagnostics(fieldCardinalities: sorted)
     }
 
     private func cleanLabel(_ value: Any) -> String {

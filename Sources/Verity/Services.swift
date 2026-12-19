@@ -78,11 +78,49 @@ public enum VerityClockKey: ServiceKey {
     }
 }
 
+/// Injectable dismiss handler allowing child features to dismiss themselves via `@Service(\.dismiss)`
+/// without every parent wiring a custom delegate intent.
+public struct DismissEffect: Sendable {
+    private let handler: @Sendable () async -> Void
+
+    public init(_ handler: @escaping @Sendable () async -> Void = {}) {
+        self.handler = handler
+    }
+
+    public func callAsFunction() async {
+        await handler()
+    }
+}
+
+/// Built-in ``ServiceKey`` for ``DismissEffect``.
+public enum DismissServiceKey: ServiceKey {
+    public static var liveValue: DismissEffect {
+        DismissEffect()
+    }
+
+    public static var testValue: DismissEffect {
+        DismissEffect()
+    }
+}
+
 public extension ServiceValues {
     var clock: any VerityClock {
         get { self[VerityClockKey.self] }
         set { self[VerityClockKey.self] = newValue }
     }
+
+    var dismiss: DismissEffect {
+        get { self[DismissServiceKey.self] }
+        set { self[DismissServiceKey.self] = newValue }
+    }
+}
+
+/// Convenience helper binding a child dismiss closure into `@Service(\.dismiss)` for `operation`.
+public func withDismiss<R>(
+    _ handler: @escaping @Sendable () async -> Void,
+    operation: () throws -> R
+) rethrows -> R {
+    try withServices({ $0.dismiss = DismissEffect(handler) }, operation: operation)
 }
 
 /// Property wrapper reading a task-local dependency from ``ServiceValues/current``.

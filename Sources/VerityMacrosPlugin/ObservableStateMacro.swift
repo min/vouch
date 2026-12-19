@@ -1,0 +1,113 @@
+import SwiftSyntax
+import SwiftSyntaxBuilder
+import SwiftSyntaxMacros
+
+public enum ObservableStateMacroError: Error, CustomStringConvertible {
+    case onlyApplicableToStruct
+
+    public var description: String {
+        switch self {
+        case .onlyApplicableToStruct:
+            "@ObservableState can only be applied to a struct declaration."
+        }
+    }
+}
+
+/// Synthesizes `FieldObservableState` conformance comparing each stored `var` property so `ViewModel`
+/// emits fine-grained per-field `Observation` notifications.
+public struct ObservableStateMacro: ExtensionMacro {
+    public static func expansion(
+        of _: AttributeSyntax,
+        attachedTo declaration: some DeclGroupSyntax,
+        providingExtensionsOf type: some TypeSyntaxProtocol,
+        conformingTo _: [TypeSyntax],
+        in _: some MacroExpansionContext
+    ) throws -> [ExtensionDeclSyntax] {
+        guard let structDecl = declaration.as(StructDeclSyntax.self) else {
+            throw ObservableStateMacroError.onlyApplicableToStruct
+        }
+
+        let access = accessModifier(for: structDecl)
+        var storedProps: [String] = []
+
+        for member in structDecl.memberBlock.members {
+            guard let varDecl = member.decl.as(VariableDeclSyntax.self) else { continue }
+            // Skip static/class vars
+            if varDecl.modifiers.contains(where: { $0.name.text == "static" || $0.name.text == "class" }) {
+                continue
+            }
+            // Skip `@ProofIgnored` fields (may hold non-Equatable payloads)
+            let isProofIgnored = varDecl.attributes.contains { attr in
+                attr.as(AttributeSyntax.self)?.attributeName.trimmedDescription == "ProofIgnored"
+            }
+            if isProofIgnored { continue }
+
+            for binding in varDecl.bindings {
+                // Skip computed properties
+                if let accessor = binding.accessorBlock {
+                    switch accessor.accessors {
+                    case .getter:
+                        continue
+                    case .accessors(let list):
+                        let hasGet = list.contains { $0.accessorSpecifier.text == "get" }
+                        if hasGet { continue }
+                    }
+                }
+                guard let ident = binding.pattern.as(IdentifierPatternSyntax.self) else { continue }
+                storedProps.append(ident.identifier.text)
+            }
+        }
+
+        let changeDecls = storedProps.map { name in
+            "let changed_\(name) = old.\(name) != new.\(name)"
+        }.joined(separator: "\n")
+
+        let willSetCalls = storedProps.map { name in
+            "if changed_\(name) { registrar.willSet(subject, keyPath: statePath.appending(path: \\.\(name))) }"
+        }.joined(separator: "\n")
+
+        let didSetCalls = storedProps.map { name in
+            "if changed_\(name) { registrar.didSet(subject, keyPath: statePath.appending(path: \\.\(name))) }"
+        }.joined(separator: "\n")
+
+        let extDecl: DeclSyntax = """
+        extension \(type.trimmed): Verity.FieldObservableState {
+            @MainActor
+            \(raw: access)static func withChangedFieldNotifications<Subject: Observation.Observable>(
+                from old: Self,
+                to new: Self,
+                on subject: Subject,
+                statePath: KeyPath<Subject, Self>,
+                registrar: Observation.ObservationRegistrar,
+                mutate: () -> Void
+            ) {
+                \(raw: changeDecls)
+                registrar.willSet(subject, keyPath: statePath)
+                \(raw: willSetCalls)
+                mutate()
+                \(raw: didSetCalls)
+                registrar.didSet(subject, keyPath: statePath)
+            }
+        }
+        """
+
+        guard let extensionDecl = extDecl.as(ExtensionDeclSyntax.self) else {
+            return []
+        }
+        return [extensionDecl]
+    }
+
+    private static func accessModifier(for decl: StructDeclSyntax) -> String {
+        for modifier in decl.modifiers {
+            switch modifier.name.text {
+            case "public":
+                return "public "
+            case "package":
+                return "package "
+            default:
+                continue
+            }
+        }
+        return ""
+    }
+}

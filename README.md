@@ -176,9 +176,9 @@ Verity is split into focused SwiftPM products — most apps only need **`Verity`
 
 | Product | Where to Use | Purpose | Dependencies |
 |---|---|---|---|
-| **`Verity`** | App target | `StateMachine`, `AsyncWork` (`.run`/`.throwing`/`.branching`/`.stream`/`.debounced`), `VerityClock`/`TestClock`, `@ProofIgnored`, `Compose`/`Scope`/`IfPresent`/`IfCase`/`ForEachChild`/`ForEachStack`, `IdentifiedList`, `NavigationPathState`, `BindingUpdate`, `StateSlice`, `@Service` DI, `SharedBox`, `.printChanges`/`.signpost`, `@Observable @MainActor ViewModel` | None |
-| **`VerityTesting`** | Test target | `machine.verify { ... }` zero-`$0` fluent proof DSL (`allow`, `whenever`, `always`/`never`, `eventuallyFinishes`, `neverDecreases`, `mustReach`, `ProofGroup`), `TestDriver` scripted scenario runner, field-level diff traces, and coverage enforcement | `Verity`, `VerityCore` |
-| **`VerityMacros`** | Optional | `@CaseLenses` Swift macro synthesizing `CaseLens` static properties and `is<Case>` boolean KeyPaths | `Verity`, `swift-syntax` |
+| **`Verity`** | App target | `StateMachine`, `AsyncWork` (`.run`/`.throwing`/`.branching`/`.stream`/`.debounced`), `VerityClock`/`TestClock`, `@ProofIgnored`, `Compose`/`Scope`/`IfPresent`/`IfCase`/`ForEachChild`/`ForEachStack`, `IdentifiedList`, `NavigationPathState`, `AlertState`/`ConfirmationDialogState`, `BindingUpdate`, `StateSlice`, `@Service` (`\.clock`, `\.dismiss`), `SharedBox`/`@SharedValue`, `.printChanges`/`.signpost`, `ViewModel` | None |
+| **`VerityTesting`** | Test target | `machine.verify { ... }` zero-`$0` fluent proof DSL, state-space cardinality advisor, `TestDriver` (`receive(case:)`, `.full`/`.off` exhaustivity), field-level diff traces, and coverage enforcement | `Verity`, `VerityCore` |
+| **`VerityMacros`** | Optional | `@CaseLenses` (`CaseLens` + `is<Case>` predicates) and `@ObservableState` (per-field SwiftUI `Observation` tracking) | `Verity`, `swift-syntax` |
 | **`VerityCore`** | Standalone engine | Pure-Swift TLA+ parser, evaluator, BFS/DFS model checker, liveness/fairness checker (`WF`/`SF`), and coverage reports | None |
 | **`VerityTranspiler`** | Standalone engine | Swift-to-TLA+ transpiler (`struct`, `enum`, `actor`, `choose`/`either`) with automatic `actor` `async`/`await` reentrancy splitting | `VerityCore` |
 | **`VerityChecker`** | Standalone engine | High-level verification API (`VerityCheck.checkSwift`, `checkTLA`, `transpileSwift`) + `EmbeddedModelChecker` | `VerityCore`, `VerityTranspiler` |
@@ -227,7 +227,7 @@ targets: [
 ## CLI Quick Start
 
 ```bash
-# Run all test suites (81 tests, strict Swift 6)
+# Run all test suites (90 tests, strict Swift 6)
 swift test
 
 # Check a standalone Swift spec and emit a regression test on failure

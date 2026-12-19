@@ -1,8 +1,26 @@
 import Foundation
+import Observation
 
 #if canImport(SwiftUI)
     import SwiftUI
 #endif
+
+// MARK: - Per-Field Observation Protocol (Powered by Optional `@ObservableState` Macro)
+
+/// Conforming `State` structs (typically synthesized via `@ObservableState` from `VerityMacros`)
+/// notify `ViewModel`'s `ObservationRegistrar` **only** for fields whose value actually changed,
+/// giving SwiftUI views reading `viewModel.someField` automatic per-property invalidation.
+public protocol FieldObservableState {
+    @MainActor
+    static func withChangedFieldNotifications<Subject: Observable>(
+        from old: Self,
+        to new: Self,
+        on subject: Subject,
+        statePath: KeyPath<Subject, Self>,
+        registrar: ObservationRegistrar,
+        mutate: () -> Void
+    )
+}
 
 // MARK: - Type-Safe Sendable Value Box (Zero @unchecked Sendable)
 

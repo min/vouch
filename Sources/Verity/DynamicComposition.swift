@@ -32,6 +32,12 @@ public struct IfPresent<
             }
         }
 
+        let liftedLiveness: [Liveness<ParentState>] = liftOptionalLiveness(
+            child.liveness, prefix: prefix
+        ) { parentState in
+            parentState[keyPath: statePath]
+        }
+
         component = StateMachineComponent(
             reduce: { parentState, parentIntent in
                 guard let childIntent = intentLens.extract(parentIntent),
@@ -69,7 +75,7 @@ public struct IfPresent<
                 return child.outcomes(of: childWork).map(intentLens.embed)
             },
             invariants: liftedInvariants,
-            liveness: []
+            liveness: liftedLiveness
         )
     }
 
@@ -150,6 +156,12 @@ public struct IfCase<
             }
         }
 
+        let liftedLiveness: [Liveness<ParentState>] = liftOptionalLiveness(
+            child.liveness, prefix: prefix
+        ) { parentState in
+            stateLens.extract(parentState[keyPath: enumPath])
+        }
+
         component = StateMachineComponent(
             reduce: { parentState, parentIntent in
                 guard let childIntent = intentLens.extract(parentIntent),
@@ -186,7 +198,7 @@ public struct IfCase<
                 return child.outcomes(of: childWork).map(intentLens.embed)
             },
             invariants: liftedInvariants,
-            liveness: []
+            liveness: liftedLiveness
         )
     }
 
@@ -456,5 +468,44 @@ public extension StateMachineBuilder {
         _ child: ForEachStack<some StateMachine, State, Intent, Work>
     ) -> [StateMachineComponent<State, Intent, Work>] {
         [child.component]
+    }
+}
+
+// MARK: - Conditional Child Liveness Lifting Helper
+
+private func liftOptionalLiveness<ParentState: Sendable, ChildState: Sendable>(
+    _ childLiveness: [Liveness<ChildState>],
+    prefix: String,
+    extract: @escaping @Sendable (ParentState) -> ChildState?
+) -> [Liveness<ParentState>] {
+    childLiveness.map { prop in
+        switch prop {
+        case .eventually(let name, let target):
+            .leadsTo(
+                "\(prefix).\(name)",
+                from: { extract($0) != nil },
+                to: { parent in
+                    guard let child = extract(parent) else { return true }
+                    return target(child)
+                }
+            )
+        case .leadsTo(let name, let from, let to):
+            .leadsTo(
+                "\(prefix).\(name)",
+                from: { parent in
+                    guard let child = extract(parent) else { return false }
+                    return from(child)
+                },
+                to: { parent in
+                    guard let child = extract(parent) else { return true }
+                    return to(child)
+                }
+            )
+        case .alwaysEventually(let name, let target):
+            .alwaysEventually("\(prefix).\(name)") { parent in
+                guard let child = extract(parent) else { return true }
+                return target(child)
+            }
+        }
     }
 }

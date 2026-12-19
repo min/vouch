@@ -125,12 +125,22 @@ public struct IntentHandle: Hashable {
 /// `StateMachine.executor(for:)`).
 /// - Every `send(_:)` returns a cancellable `IntentHandle`, and `cancel(_:)` / `cancel(where:)`
 ///   allow cancelling active intents at any time.
-@Observable
 @MainActor
 @dynamicMemberLookup
-public final class ViewModel<M: StateMachine> {
-    public private(set) var state: M.State
-    public private(set) var inFlightWork: Set<M.Work> = []
+public final class ViewModel<M: StateMachine>: Observable {
+    private let observationRegistrar = ObservationRegistrar()
+    private var _state: M.State
+    private var _inFlightWork: Set<M.Work> = []
+
+    public var state: M.State {
+        observationRegistrar.access(self, keyPath: \.state)
+        return _state
+    }
+
+    public var inFlightWork: Set<M.Work> {
+        observationRegistrar.access(self, keyPath: \.inFlightWork)
+        return _inFlightWork
+    }
 
     private struct RunningTask {
         let intentID: UUID
@@ -139,37 +149,37 @@ public final class ViewModel<M: StateMachine> {
         let task: Task<Void, Never>
     }
 
-    @ObservationIgnored private let machine: M
+    private let machine: M
 
-    @ObservationIgnored private let workRunner: (@Sendable (M.Work, IntentSink<M.Intent>) async -> Void)?
+    private let workRunner: (@Sendable (M.Work, IntentSink<M.Intent>) async -> Void)?
 
-    @ObservationIgnored private let mainActorRunner: (@MainActor (M.Work, IntentSink<M.Intent>) async -> Void)?
+    private let mainActorRunner: (@MainActor (M.Work, IntentSink<M.Intent>) async -> Void)?
 
-    @ObservationIgnored private let onInvariantViolation: (@MainActor (String, M.State) -> Void)?
+    private let onInvariantViolation: (@MainActor (String, M.State) -> Void)?
 
-    @ObservationIgnored private let clock: any VerityClock
+    private let clock: any VerityClock
 
-    @ObservationIgnored private var runningTasks: [UUID: RunningTask] = [:]
+    private var runningTasks: [UUID: RunningTask] = [:]
 
-    @ObservationIgnored private var observers: [UUID: @MainActor (M.State) -> Void] = [:]
+    private var observers: [UUID: @MainActor (M.State) -> Void] = [:]
 
-    @ObservationIgnored private var streamContinuations: [UUID: AsyncStream<M.State>.Continuation] = [:]
+    private var streamContinuations: [UUID: AsyncStream<M.State>.Continuation] = [:]
 
-    @ObservationIgnored private var isDispatching = false
+    private var isDispatching = false
 
-    @ObservationIgnored private var pendingDispatches: [(intentID: UUID, intent: M.Intent)] = []
+    private var pendingDispatches: [(intentID: UUID, intent: M.Intent)] = []
 
     /// Creates a `ViewModel` with a single-result async work handler (runs off `@MainActor` via `Task.detached`).
     public init(
         _ machine: M,
-        clock: any VerityClock = LiveClock(),
+        clock: (any VerityClock)? = nil,
         onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
         onMainActor: (@MainActor (M.Work, IntentSink<M.Intent>) async -> Void)? = nil,
         perform workHandler: @escaping @Sendable (M.Work) async -> M.Intent?
     ) {
         self.machine = machine
-        self.state = machine.initialState
-        self.clock = clock
+        self._state = machine.initialState
+        self.clock = clock ?? ServiceValues.current.clock
         self.workRunner = { work, send in
             if let intent = await workHandler(work) {
                 await send(intent)
@@ -184,14 +194,14 @@ public final class ViewModel<M: StateMachine> {
     /// (such as progress updates or streamed chunks) from a background thread.
     public init(
         _ machine: M,
-        clock: any VerityClock = LiveClock(),
+        clock: (any VerityClock)? = nil,
         onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
         onMainActor: (@MainActor (M.Work, IntentSink<M.Intent>) async -> Void)? = nil,
         stream workHandler: @escaping @Sendable (M.Work, IntentSink<M.Intent>) async -> Void
     ) {
         self.machine = machine
-        self.state = machine.initialState
-        self.clock = clock
+        self._state = machine.initialState
+        self.clock = clock ?? ServiceValues.current.clock
         self.workRunner = workHandler
         self.mainActorRunner = onMainActor
         self.onInvariantViolation = onInvariantViolation
@@ -201,12 +211,12 @@ public final class ViewModel<M: StateMachine> {
     /// Creates a `ViewModel` for a synchronous `StateMachine` with no async work (`Work == Never`).
     public init(
         _ machine: M,
-        clock: any VerityClock = LiveClock(),
+        clock: (any VerityClock)? = nil,
         onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil
     ) where M.Work == Never {
         self.machine = machine
-        self.state = machine.initialState
-        self.clock = clock
+        self._state = machine.initialState
+        self.clock = clock ?? ServiceValues.current.clock
         self.workRunner = nil
         self.mainActorRunner = nil
         self.onInvariantViolation = onInvariantViolation
@@ -216,18 +226,18 @@ public final class ViewModel<M: StateMachine> {
     /// Creates a `ViewModel` for a `StateMachine` using self-describing `AsyncWork<Operation, Intent>`.
     /// Automatically dispatches `onSuccess` when `run(operation)` returns normally, `onFailure` when it throws,
     /// `onComplete` for `.run(...)` items, and routes `.stream(...)` items to `onStream` — eliminating `do / catch`
-    /// boilerplate. Supply `clock: TestClock()` for deterministic testing of `.debounced(...)` work.
+    /// boilerplate. Defaults `clock` to `@Service(\.clock)` (`ServiceValues.current.clock`).
     public init<Operation: Hashable & Sendable>(
         _ machine: M,
-        clock: any VerityClock = LiveClock(),
+        clock: (any VerityClock)? = nil,
         onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
         onMainActor: (@MainActor (Operation) async throws -> Void)? = nil,
         onStream: (@Sendable (Operation, IntentSink<M.Intent>) async -> Void)? = nil,
         run operationHandler: @escaping @Sendable (Operation) async throws -> Void
     ) where M.Work == AsyncWork<Operation, M.Intent> {
         self.machine = machine
-        self.state = machine.initialState
-        self.clock = clock
+        self._state = machine.initialState
+        self.clock = clock ?? ServiceValues.current.clock
         self.onInvariantViolation = onInvariantViolation
         self.workRunner = { work, send in
             switch work.kind {
@@ -308,8 +318,15 @@ public final class ViewModel<M: StateMachine> {
     }
 
     /// Direct read access to `state` properties (e.g. `viewModel.phase`).
+    /// When `M.State` conforms to ``FieldObservableState`` (via `@ObservableState`), SwiftUI tracks
+    /// this specific field key path so unrelated mutations do not invalidate the reading view.
     public subscript<Value>(dynamicMember keyPath: KeyPath<M.State, Value>) -> Value {
-        state[keyPath: keyPath]
+        if M.State.self is any FieldObservableState.Type {
+            observationRegistrar.access(self, keyPath: (\ViewModel<M>.state).appending(path: keyPath))
+        } else {
+            observationRegistrar.access(self, keyPath: \.state)
+        }
+        return _state[keyPath: keyPath]
     }
 
     // MARK: - Dispatch & Cancellation
@@ -353,10 +370,10 @@ public final class ViewModel<M: StateMachine> {
     }
 
     private func processDispatch(intentID: UUID, intent: M.Intent) {
-        let previousState = state
-        var nextState = state
+        let previousState = _state
+        var nextState = _state
         let spawnedWork = machine.reduce(&nextState, intent: intent)
-        state = nextState
+        commitState(from: previousState, to: nextState)
         checkRuntimeInvariants()
 
         // Cancel any in-flight tasks matching `shouldCancel` or `SelfDescribingWork.cancelsSameGroupOnSpawn`
@@ -433,7 +450,7 @@ public final class ViewModel<M: StateMachine> {
             entry.task.cancel()
         }
         runningTasks.removeAll()
-        inFlightWork.removeAll()
+        refreshInFlightSet()
     }
 
     /// Suspends until all currently in-flight work (and any work it chains) has finished.
@@ -664,8 +681,47 @@ public final class ViewModel<M: StateMachine> {
         refreshInFlightSet()
     }
 
+    private func commitState(from oldState: M.State, to nextState: M.State) {
+        if let fieldObs = M.State.self as? any FieldObservableState.Type {
+            commitFieldObservable(fieldObs, from: oldState, to: nextState)
+        } else {
+            observationRegistrar.withMutation(of: self, keyPath: \.state) {
+                _state = nextState
+            }
+        }
+    }
+
+    private func commitFieldObservable<T: FieldObservableState>(
+        _: T.Type,
+        from oldState: M.State,
+        to nextState: M.State
+    ) {
+        let rawStatePath: PartialKeyPath<ViewModel<M>> = \.state
+        guard let oldTyped = oldState as? T,
+              let newTyped = nextState as? T,
+              let statePath = rawStatePath as? KeyPath<ViewModel<M>, T> else {
+            observationRegistrar.withMutation(of: self, keyPath: \.state) {
+                _state = nextState
+            }
+            return
+        }
+        T.withChangedFieldNotifications(
+            from: oldTyped,
+            to: newTyped,
+            on: self,
+            statePath: statePath,
+            registrar: observationRegistrar
+        ) {
+            _state = nextState
+        }
+    }
+
     private func refreshInFlightSet() {
-        inFlightWork = Set(runningTasks.values.map(\.work))
+        let next = Set(runningTasks.values.map(\.work))
+        guard next != _inFlightWork else { return }
+        observationRegistrar.withMutation(of: self, keyPath: \.inFlightWork) {
+            _inFlightWork = next
+        }
     }
 
     private func checkRuntimeInvariants() {

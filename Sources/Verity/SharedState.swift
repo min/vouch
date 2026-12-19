@@ -181,3 +181,51 @@ public final class SharedBox<Value: Equatable & Sendable>: Sendable {
         }
     }
 }
+
+// MARK: - @SharedValue Property Wrapper for State Structs
+
+/// Property wrapper embedding shared state inside a `StateMachine.State` struct.
+///
+/// - When initialized with `wrappedValue:` (e.g., inside `initialState` for formal proofs), operates with
+///   pure value semantics so BFS branches never cross-contaminate one another.
+/// - When bound to a live ``SharedBox`` (`SharedValue(box:)`), reads and writes synchronize with the box
+///   and broadcast changes across all sharing features while preserving value-based `Hashable`/`Equatable`.
+@propertyWrapper
+public struct SharedValue<Value: Hashable & Sendable>: Hashable, Sendable, CustomStringConvertible {
+    private var snapshot: Value
+    private let box: SharedBox<Value>?
+
+    public init(wrappedValue: Value) {
+        snapshot = wrappedValue
+        box = nil
+    }
+
+    public init(box: SharedBox<Value>) {
+        snapshot = box.value
+        self.box = box
+    }
+
+    public var wrappedValue: Value {
+        get { box?.value ?? snapshot }
+        set {
+            snapshot = newValue
+            box?.value = newValue
+        }
+    }
+
+    public var projectedValue: SharedBox<Value>? {
+        box
+    }
+
+    public var description: String {
+        "\(wrappedValue)"
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.wrappedValue == rhs.wrappedValue
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(wrappedValue)
+    }
+}

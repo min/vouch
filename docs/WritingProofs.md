@@ -93,7 +93,7 @@ Any boolean or comparison expression over `State` KeyPaths builds a `Sendable` `
 
 ## Reading Counterexamples & Coverage Reports
 
-- **`result.report`**: Prints the minimal step-by-step trace using `Mirror` field-level diffs (`* phase: idle -> loading`) while omitting `@ProofIgnored` fields.
+- **`result.report`**: Prints the minimal step-by-step trace using `Mirror` field-level diffs (`* phase: idle -> loading`) while omitting `@ProofIgnored` fields. If `maxStates` is hit, automatically appends a **State-Space Field Cardinality** advisory highlighting which fields drove state growth (`result.stateSpaceDiagnostics`).
 - **`result.swiftTestSnippet`**: Generates a deterministic `@Test` regression skeleton reproducing the exact counterexample.
 - **`result.coverage` / `result.coverageReport`**: Lists hit counts for every declared `Intent`, `Work` outcome, and external cancellation, flagging unreachable `0`-hit actions (`<-- UNREACHABLE (0 hits)`). Add `requireFullCoverage()` inside `.verify { ... }` to fail the proof automatically if any declared intent is dead.
 
@@ -103,7 +103,7 @@ On real background threads, a task can finish and queue its result right as `can
 
 ## Scripted Scenario Testing (`TestDriver`)
 
-To complement exhaustive `.verify { ... }` proofs with step-by-step integration tests, use `TestDriver`:
+To complement exhaustive `.verify { ... }` proofs with step-by-step integration tests, use `TestDriver` (supports both `.full` strict mode and `.off` non-exhaustive mode, plus `CaseLens` matching via `receive(case:)`):
 
 ```swift
 let driver = TestDriver(ProfileMachine(), clock: TestClock()) { op in
@@ -112,7 +112,7 @@ let driver = TestDriver(ProfileMachine(), clock: TestClock()) { op in
 try await driver.send(.load) { state in
     state.isLoading = true
 }
-try await driver.receive(.loaded("Min")) { state in
+let loadedName = try await driver.receive(case: ProfileMachine.Intent.loadedLens) { state in
     state.isLoading = false
     state.name = "Min"
 }

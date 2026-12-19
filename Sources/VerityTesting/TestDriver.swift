@@ -14,6 +14,15 @@ public struct TestDriverFailure: Error, CustomStringConvertible, Sendable {
     }
 }
 
+/// Controls whether ``TestDriver`` enforces exhaustive assertions on every state mutation and received intent.
+public enum TestExhaustivity: Sendable, Equatable {
+    /// Default TCA-style strict mode: every state change must be asserted in `send`/`receive`,
+    /// and `finish()` fails if any unasserted intents remain.
+    case full
+    /// Non-exhaustive mode: only runs `assert` closures you provide, and `finish()` drains remaining intents.
+    case off
+}
+
 /// Deterministic, step-by-step scenario test harness complementing Verity's exhaustive `.verify { ... }` proofs.
 ///
 /// Mirrors TCA's `TestStore` ergonomics: assert exact state mutations on every `send(_:)` and
@@ -40,6 +49,7 @@ public final class TestDriver<M: StateMachine> {
 
     public private(set) var state: M.State
     public private(set) var receivedIntents: [M.Intent] = []
+    public var exhaustivity: TestExhaustivity
 
     private let machine: M
     private let clock: any VerityClock
@@ -50,11 +60,13 @@ public final class TestDriver<M: StateMachine> {
     public init(
         _ machine: M,
         clock: any VerityClock = ImmediateClock(),
+        exhaustivity: TestExhaustivity = .full,
         stream workRunner: (@Sendable (M.Work, IntentSink<M.Intent>) async -> Void)? = nil
     ) {
         self.machine = machine
         state = machine.initialState
         self.clock = clock
+        self.exhaustivity = exhaustivity
         self.workRunner = workRunner
     }
 
@@ -62,12 +74,14 @@ public final class TestDriver<M: StateMachine> {
     public init<Operation: Hashable & Sendable>(
         _ machine: M,
         clock: any VerityClock = ImmediateClock(),
+        exhaustivity: TestExhaustivity = .full,
         onStream: (@Sendable (Operation, IntentSink<M.Intent>) async -> Void)? = nil,
         run operationHandler: @escaping @Sendable (Operation) async throws -> Void
     ) where M.Work == AsyncWork<Operation, M.Intent> {
         self.machine = machine
         state = machine.initialState
         self.clock = clock
+        self.exhaustivity = exhaustivity
         workRunner = { work, sink in
             switch work.kind {
             case .run(let onComplete):
@@ -116,7 +130,7 @@ public final class TestDriver<M: StateMachine> {
         assertChanges?(&expected)
 
         let spawned = applyReduce(intent)
-        if state != expected {
+        if exhaustivity == .full || assertChanges != nil, state != expected {
             throw TestDriverFailure(
                 "State mismatch after send(\(intent)):\n\(formatDiff(expected: expected, actual: state))"
             )
@@ -142,12 +156,40 @@ public final class TestDriver<M: StateMachine> {
         assertChanges?(&expected)
 
         let spawned = applyReduce(actualIntent)
-        if state != expected {
+        if exhaustivity == .full || assertChanges != nil, state != expected {
             throw TestDriverFailure(
                 "State mismatch after receive(\(actualIntent)):\n\(formatDiff(expected: expected, actual: state))"
             )
         }
         launchAll(spawned)
+    }
+
+    /// Waits for the next async intent matching `lens` (e.g. from `@CaseLenses`), reduces it, asserts
+    /// state changes, and returns the extracted associated payload.
+    @discardableResult
+    public func receive<Payload>(
+        case lens: CaseLens<M.Intent, Payload>,
+        timeout: Duration = .seconds(2),
+        assert assertChanges: ((inout M.State) -> Void)? = nil
+    ) async throws -> Payload {
+        let actualIntent = try await popNextReceivedIntent(timeout: timeout)
+        guard let payload = lens.extract(actualIntent) else {
+            throw TestDriverFailure(
+                "Received intent did not match expected case lens:\n  actual: \(actualIntent)"
+            )
+        }
+
+        var expected = state
+        assertChanges?(&expected)
+
+        let spawned = applyReduce(actualIntent)
+        if exhaustivity == .full || assertChanges != nil, state != expected {
+            throw TestDriverFailure(
+                "State mismatch after receive(\(actualIntent)):\n\(formatDiff(expected: expected, actual: state))"
+            )
+        }
+        launchAll(spawned)
+        return payload
     }
 
     /// Skips remaining work by cancelling all in-flight tasks.
@@ -162,13 +204,22 @@ public final class TestDriver<M: StateMachine> {
         }
     }
 
-    /// Waits for active work to finish and asserts that NO unasserted intents or leaked tasks remain.
+    /// Waits for active work to finish and asserts that NO unasserted intents or leaked tasks remain
+    /// (in `.off` exhaustivity mode, drains any remaining intents without failing).
     public func finish(timeout: Duration = .seconds(2)) async throws {
         let deadline = ContinuousClock.now + timeout
         while !running.isEmpty, ContinuousClock.now < deadline {
-            if !receivedIntents.isEmpty { break }
+            if exhaustivity == .full, !receivedIntents.isEmpty { break }
             await Task.yield()
             try? await Task.sleep(for: .milliseconds(2))
+        }
+        if exhaustivity == .off {
+            while !receivedIntents.isEmpty {
+                let next = receivedIntents.removeFirst()
+                let spawned = applyReduce(next)
+                launchAll(spawned)
+            }
+            return
         }
         if !receivedIntents.isEmpty {
             let pending = receivedIntents.map { "\($0)" }.joined(separator: ", ")

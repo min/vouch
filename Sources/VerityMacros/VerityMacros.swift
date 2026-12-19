@@ -22,3 +22,20 @@ public macro CaseLenses() = #externalMacro(
     module: "VerityMacrosPlugin",
     type: "CaseLensesMacro"
 )
+
+/// Synthesizes ``Verity/FieldObservableState`` conformance on a `State` struct so SwiftUI views
+/// reading `viewModel.someField` only re-evaluate when `someField` actually changes (`!=`),
+/// skipping unrelated state mutations while keeping `State` a pure `Hashable & Sendable` value type.
+///
+/// ```swift
+/// @ObservableState
+/// struct State: Hashable, Sendable {
+///     var title = ""
+///     var count = 0
+/// }
+/// ```
+@attached(extension, conformances: FieldObservableState, names: named(withChangedFieldNotifications))
+public macro ObservableState() = #externalMacro(
+    module: "VerityMacrosPlugin",
+    type: "ObservableStateMacro"
+)

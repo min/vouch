@@ -5,5 +5,6 @@ import SwiftSyntaxMacros
 struct VerityMacrosPlugin: CompilerPlugin {
     let providingMacros: [Macro.Type] = [
         CaseLensesMacro.self,
+        ObservableStateMacro.self,
     ]
 }

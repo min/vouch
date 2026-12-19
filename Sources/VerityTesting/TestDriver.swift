@@ -216,9 +216,9 @@ public final class TestDriver<M: StateMachine> {
             let activeClock = clock
             let sink = IntentSink<M.Intent> { [weak self] intent in
                 await MainActor.run { [weak self] in
-                    guard let self, running[taskID] != nil else { return }
-                    receivedIntents.append(intent)
-                    wakeWaiters()
+                    guard let driver = self, driver.running[taskID] != nil else { return }
+                    driver.receivedIntents.append(intent)
+                    driver.wakeWaiters()
                 }
             }
             let task = Task {

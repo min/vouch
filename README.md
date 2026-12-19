@@ -19,6 +19,7 @@
   <a href="#what-is-verity">What</a> ·
   <a href="#why-verity">Why</a> ·
   <a href="#how-it-works">How It Works</a> ·
+  <a href="#how-verity-proves-your-code">Under the Hood</a> ·
   <a href="#modules">Modules</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#documentation">Docs</a> ·
@@ -139,6 +140,23 @@ FAIL  BuggyFeedMachine
       3. [User] tapLogout     * isLoggedIn = false, * phase = idle
       4. [Work] fetchDone     * hasItems = true    <-- late response resurrected stale data!
 ```
+
+---
+
+## How Verity Proves Your Code
+
+Under the hood, Verity uses **explicit-state model checking** — the same technique behind TLA+/TLC, running natively in Swift without mocking timers or guessing schedules:
+
+1. **Models the exact runtime as a state graph** — Every node in the search graph is a snapshot of `(state, inFlightWork)`. Starting from `initialState`, Verity branches on every legal next step:
+   - dispatching any declared `Intent` whose precondition and `maxTimes` budget allow it,
+   - completing **any** currently in-flight `Work` item in **any** order with **any** of its possible outcomes (e.g., `onSuccess` vs. `onFailure`), and
+   - cancelling an in-flight intent — including simulating a late background response racing with cancellation when `allowCancelRaces: true`.
+2. **Proves safety invariants via BFS** — Verity explores every distinct reachable snapshot (deduplicating via Swift `Hashable`) and evaluates every `Always` / `Never` invariant on every single one. Because breadth-first search explores by depth, any violation automatically yields the **shortest possible counterexample trace** with `Mirror` field-level diffs. Heavy runtime payloads wrapped in `@ProofIgnored` are excluded from `Equatable`/`Hashable` so real production types stay out of the state space.
+3. **Proves liveness via cycle detection (Tarjan SCC)** — Safety checks that *nothing bad ever happens*; liveness (`Eventually`, `LeadsTo`, `AlwaysEventually`) checks that *something good eventually happens* (such as a spinner always settling). Once the reachable graph is built, Verity runs Tarjan's strongly connected components algorithm under fairness constraints to find any dead-end state or infinite loop that never satisfies the property — producing a lasso trace showing the exact loop.
+4. **Proves Swift `actor` reentrancy (`VerityTranspiler` + `VerityCore`)** — For standalone Swift `actor` specs, Verity parses each `async` method and automatically splits it at every `await` suspension point into atomic program-counter (`pc`) steps with persisted local variables, then exhaustively checks all concurrent task interleavings (`@Tasks(N)`) on its native TLA+ engine.
+5. **Verifies proof coverage** — Every run tracks how often each declared `Intent` and `Work` outcome was exercised and flags unreachable/dead actions so a proof never passes vacuously.
+
+> **What a passing proof guarantees:** Within your declared `Intent` set, `Work` outcomes, and exploration bounds (`maxTimes`, `maxStates`), **no interleaving** can violate your invariants or get trapped in an unfair liveness cycle.
 
 ---
 

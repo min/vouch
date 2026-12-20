@@ -1,0 +1,193 @@
+import Foundation
+import Testing
+import Verity
+
+@Suite("PresentationDiff Fast-Path & Cache Soundness")
+struct PresentationDiffSoundnessTests {
+    private struct LeafItem: Equatable, Hashable, Sendable {
+        let id: Int
+        let title: String
+        let createdAt: Date
+    }
+
+    private struct WrappedPayload: Equatable, Hashable, Sendable {
+        @ProofIgnored var detail: String
+    }
+
+    private enum ModeWithIgnored: Equatable, Hashable, Sendable {
+        case idle
+        case active(ProofIgnored<String>)
+    }
+
+    private struct DeferredOptionalMachine: StateMachine {
+        struct State: Hashable, Sendable {
+            var item: WrappedPayload?
+        }
+
+        enum Intent: Hashable, Sendable {
+            case noop
+            case set(ProofIgnored<String>)
+        }
+
+        let initialState = State()
+
+        func reduce(_ state: inout State, intent: Intent) -> [Never] {
+            switch intent {
+            case .noop: break
+            case .set(let text): state.item = WrappedPayload(detail: text.wrappedValue)
+            }
+            return []
+        }
+    }
+
+    private struct DeferredArrayMachine: StateMachine {
+        struct State: Hashable, Sendable {
+            var items: [WrappedPayload] = []
+        }
+
+        enum Intent: Hashable, Sendable {
+            case noop
+            case push(ProofIgnored<String>)
+            case mutateFirst(ProofIgnored<String>)
+        }
+
+        let initialState = State()
+
+        func reduce(_ state: inout State, intent: Intent) -> [Never] {
+            switch intent {
+            case .noop: break
+            case .push(let text): state.items.append(WrappedPayload(detail: text.wrappedValue))
+            case .mutateFirst(let text): state.items[0] = WrappedPayload(detail: text.wrappedValue)
+            }
+            return []
+        }
+    }
+
+    private struct EnumPayloadMachine: StateMachine {
+        struct State: Hashable, Sendable {
+            var mode: ModeWithIgnored = .idle
+        }
+
+        enum Intent: Hashable, Sendable {
+            case noop
+            case activate(ProofIgnored<String>)
+        }
+
+        let initialState = State()
+
+        func reduce(_ state: inout State, intent: Intent) -> [Never] {
+            switch intent {
+            case .noop: break
+            case .activate(let text): state.mode = .active(text)
+            }
+            return []
+        }
+    }
+
+    private struct SharedBoxMachine: StateMachine {
+        struct State: Hashable, Sendable {
+            var leaves: [LeafItem]
+            @SharedValue var counter: Int
+
+            init(leaves: [LeafItem], box: SharedBox<Int>) {
+                self.leaves = leaves
+                _counter = SharedValue(box: box)
+            }
+        }
+
+        enum Intent: Hashable, Sendable {
+            case noop
+        }
+
+        let initialState: State
+
+        init(box: SharedBox<Int>) {
+            initialState = State(
+                leaves: (0..<20).map { LeafItem(id: $0, title: "L\($0)", createdAt: Date(timeIntervalSince1970: 0)) },
+                box: box
+            )
+        }
+
+        func reduce(_ state: inout State, intent: Intent) -> [Never] {
+            []
+        }
+    }
+
+    @Test("Nil optional becoming populated with ProofIgnored is never skipped by wrapper-free cache")
+    @MainActor
+    func deferredOptionalWithProofIgnored() {
+        let vm = ViewModel(DeferredOptionalMachine())
+        var observed: [String?] = []
+        let token = vm.observe(\.item) { observed.append($0?.detail) }
+        defer { token.cancel() }
+
+        // First dispatch while `item == nil` (must stay indeterminate, NOT cache State as wrapper-free).
+        vm.send(.noop)
+        vm.send(.set("first"))
+        vm.send(.set("second"))
+
+        #expect(observed == [nil, "first", "second"])
+    }
+
+    @Test("Empty array later populated with ProofIgnored elements still notifies on in-place ProofIgnored edits")
+    @MainActor
+    func deferredArrayWithProofIgnored() {
+        let vm = ViewModel(DeferredArrayMachine())
+        var observed: [[String]] = []
+        let token = vm.observe(\.items) { observed.append($0.map(\.detail)) }
+        defer { token.cancel() }
+
+        // Dispatch while `items == []` (must NOT poison cache).
+        vm.send(.noop)
+        vm.send(.push("v1"))
+        vm.send(.mutateFirst("v2"))
+        vm.send(.mutateFirst("v2")) // unchanged -> deduplicated
+        vm.send(.mutateFirst("v3"))
+
+        #expect(observed == [[], ["v1"], ["v2"], ["v3"]])
+    }
+
+    @Test("Enum starting in payload-free case still detects ProofIgnored changes in payload case")
+    @MainActor
+    func enumPayloadWithProofIgnored() {
+        let vm = ViewModel(EnumPayloadMachine())
+        var observed: [String] = []
+        let token = vm.observe(\.mode) { mode in
+            switch mode {
+            case .idle: observed.append("idle")
+            case .active(let text): observed.append(text.wrappedValue)
+            }
+        }
+        defer { token.cancel() }
+
+        vm.send(.noop)
+        vm.send(.activate("alpha"))
+        vm.send(.activate("beta"))
+        vm.send(.activate("beta")) // unchanged -> deduplicated
+        vm.send(.activate("gamma"))
+
+        #expect(observed == ["idle", "alpha", "beta", "gamma"])
+    }
+
+    @Test("External SharedBox mutation still notifies observers alongside cached wrapper-free leaf arrays")
+    @MainActor
+    func sharedBoxAlongsideWrapperFreeArray() async {
+        let box = SharedBox(wrappedValue: 0)
+        let vm = ViewModel(SharedBoxMachine(box: box))
+        var seen: [Int] = []
+        let token = vm.observe { state in seen.append(state.counter) }
+        defer { token.cancel() }
+
+        vm.send(.noop)
+        box.value = 1
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(20))
+        box.value = 2
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(20))
+
+        #expect(seen.contains(0))
+        #expect(seen.contains(1))
+        #expect(seen.contains(2))
+    }
+}

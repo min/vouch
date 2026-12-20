@@ -488,7 +488,21 @@ public final class ViewModel<M: StateMachine>: Observable {
     @discardableResult
     public func send(_ intent: M.Intent) -> IntentHandle {
         let intentID = UUID()
-        let handle = IntentHandle(
+        if !isDispatching {
+            isDispatching = true
+            let spawnedAny = processDispatch(intentID: intentID, intent: intent)
+            while !pendingDispatches.isEmpty {
+                let next = pendingDispatches.removeFirst()
+                _ = processDispatch(intentID: next.intentID, intent: next.intent)
+            }
+            isDispatching = false
+            if !spawnedAny {
+                return IntentHandle(id: intentID, cancel: {}, isRunning: { false }, wait: {})
+            }
+        } else {
+            pendingDispatches.append((intentID: intentID, intent: intent))
+        }
+        return IntentHandle(
             id: intentID,
             cancel: { [weak self] in
                 self?.cancelIntent(id: intentID, originIntent: intent)
@@ -502,25 +516,10 @@ public final class ViewModel<M: StateMachine>: Observable {
                 await self?.waitForIntent(id: intentID)
             }
         )
-
-        pendingDispatches.append((intentID: intentID, intent: intent))
-        if !isDispatching {
-            drainPendingDispatches()
-        }
-        return handle
     }
 
-    private func drainPendingDispatches() {
-        isDispatching = true
-        defer { isDispatching = false }
-
-        while !pendingDispatches.isEmpty {
-            let next = pendingDispatches.removeFirst()
-            processDispatch(intentID: next.intentID, intent: next.intent)
-        }
-    }
-
-    private func processDispatch(intentID: UUID, intent: M.Intent) {
+    @discardableResult
+    private func processDispatch(intentID: UUID, intent: M.Intent) -> Bool {
         let previousState = _state
         var nextState = _state
         let spawnedWork = machine.reduce(&nextState, intent: intent)
@@ -538,36 +537,44 @@ public final class ViewModel<M: StateMachine>: Observable {
 
         // Cancel any in-flight tasks matching `shouldCancel` or a superseding cancellation group
         // (`WorkMetadata.cancelsPreviousInGroup`) before launching newly spawned work or notifying observers.
-        // Metadata comes from the machine, so it survives composition into a parent `Work` enum.
-        let cancelGroupsToSupersede: Set<String> = Set(
-            spawnedWork.compactMap { item in
+        if !runningTasks.isEmpty {
+            var cancelGroupsToSupersede: Set<String> = []
+            for item in spawnedWork {
                 let metadata = machine.workMetadata(for: item)
-                return metadata.cancelsPreviousInGroup ? metadata.cancelGroup : nil
+                if metadata.cancelsPreviousInGroup, let group = metadata.cancelGroup {
+                    cancelGroupsToSupersede.insert(group)
+                }
             }
-        )
-        let idsToCancel = runningTasks.compactMap { id, entry -> UUID? in
-            if machine.shouldCancel(entry.work, on: intent, state: _state) { return id }
-            if !cancelGroupsToSupersede.isEmpty,
-               let grp = machine.workMetadata(for: entry.work).cancelGroup,
-               cancelGroupsToSupersede.contains(grp) {
-                return id
+            var idsToCancel: [UUID] = []
+            for (id, entry) in runningTasks {
+                if machine.shouldCancel(entry.work, on: intent, state: _state) {
+                    idsToCancel.append(id)
+                } else if !cancelGroupsToSupersede.isEmpty,
+                          let grp = machine.workMetadata(for: entry.work).cancelGroup,
+                          cancelGroupsToSupersede.contains(grp) {
+                    idsToCancel.append(id)
+                }
             }
-            return nil
+            if !idsToCancel.isEmpty {
+                for id in idsToCancel {
+                    runningTasks.removeValue(forKey: id)?.task.cancel()
+                }
+                refreshInFlightSet()
+            }
         }
-        for id in idsToCancel {
-            runningTasks.removeValue(forKey: id)?.task.cancel()
-        }
-        refreshInFlightSet()
 
         // Launch newly spawned work tied to this `intentID` before notifying observers so
         // `inFlightWork` is consistent and any reentrant dispatch sees and can cancel it cleanly.
-        for item in spawnedWork {
-            launch(item, intentID: intentID, originIntent: intent)
+        if !spawnedWork.isEmpty {
+            for item in spawnedWork {
+                launch(item, intentID: intentID, originIntent: intent)
+            }
         }
 
-        if didChange {
+        if didChange, !observers.isEmpty || !streamContinuations.isEmpty {
             notifyObservers(nextState, changedBoxes: changedBoxes)
         }
+        return !spawnedWork.isEmpty
     }
 
     /// Consumes pending ``SharedBox`` change notifications, returning them when one is embedded in `state`.
@@ -936,23 +943,34 @@ public final class ViewModel<M: StateMachine>: Observable {
     }
 
     private func commitState(from oldState: M.State, to nextState: M.State, changedBoxes: Set<ObjectIdentifier>) {
-        let outerChangedBoxes = PresentationContext.changedBoxes
-        PresentationContext.changedBoxes = changedBoxes
-        let changedDynamic = dynamicObservedKeyPaths.values.filter { tracker in
-            tracker.evaluateChange(nextState)
+        let changedDynamic: [DynamicKeyPathTracker]
+        if dynamicObservedKeyPaths.isEmpty {
+            changedDynamic = []
+        } else {
+            let outerChangedBoxes = PresentationContext.changedBoxes
+            PresentationContext.changedBoxes = changedBoxes
+            changedDynamic = dynamicObservedKeyPaths.values.filter { tracker in
+                tracker.evaluateChange(nextState)
+            }
+            PresentationContext.changedBoxes = outerChangedBoxes
         }
-        PresentationContext.changedBoxes = outerChangedBoxes
 
-        let applyMutation: () -> Void = {
-            for tracker in changedDynamic {
-                tracker.willSet(self)
+        let applyMutation: () -> Void = if changedDynamic.isEmpty {
+            {
+                self._state = nextState
             }
-            self._state = nextState
-            for tracker in changedDynamic {
-                tracker.commitSnapshot(nextState)
-            }
-            for tracker in changedDynamic {
-                tracker.didSet(self)
+        } else {
+            {
+                for tracker in changedDynamic {
+                    tracker.willSet(self)
+                }
+                self._state = nextState
+                for tracker in changedDynamic {
+                    tracker.commitSnapshot(nextState)
+                }
+                for tracker in changedDynamic {
+                    tracker.didSet(self)
+                }
             }
         }
 

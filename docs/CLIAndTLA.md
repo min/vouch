@@ -90,3 +90,21 @@ An `await` anywhere else (in a condition, as an operand or argument) is rejected
 
 - As in TLC, invariants are checked on initial and successor states even when a `CONSTRAINT` excludes them from further exploration.
 - Emitted modules are meant for `VerityCore`. They have not been validated against Java TLC, and `nil` is emitted as the string `"__nil__"`, which TLC will not compare against integers.
+
+## Conformance with TLC
+
+Verity's TLA+ engine is a reimplementation, so it is checked against the reference implementation, [TLC](https://github.com/tlaplus/tlaplus).
+
+- `Tests/TLCConformance/specs` holds hand-written TLA+ specs covering safety, deadlock, action properties, weak and strong fairness, liveness, and the value semantics where reimplementations usually drift (sequences as functions, records as functions, negative `%` and `\div`, set equality).
+- `Tests/TLCConformance/transpiled` holds the TLA+ that the Swift transpiler generates for the actor examples in `Examples/`. A test pins these files to the transpiler's current output.
+- `Scripts/tlc-conformance.py` runs TLC (pinned version, checksum verified) on every spec and writes `Tests/TLCConformance/expected.json`.
+- `TLCConformanceTests` requires Verity's engine to match that file for each spec: the same verdict, the same violated property, the same number of distinct states on a pass, and the same counterexample length for safety violations.
+- CI re-runs TLC and fails if `expected.json` is out of date, so the expectations cannot drift from what TLC says.
+
+The Swift tests need no Java. To regenerate after adding a spec or changing the transpiler (needs Java 11+):
+
+```bash
+Scripts/tlc-conformance.py --transpile
+```
+
+What this does not establish: agreement is shown for the specs in the corpus, not for TLA+ in general. Features the engine does not support (`RECURSIVE` operators, operators taking operators as arguments) are listed in `TLCConformanceTests.unsupported`; the test requires the engine to refuse those specs with an error and never return a verdict.

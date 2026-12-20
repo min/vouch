@@ -48,6 +48,7 @@
                         .buttonStyle(.borderedProminent)
                 }
                 .padding()
+                .presentationDetents([.medium])
             }
         }
 

@@ -166,6 +166,13 @@ public struct TLAEvaluator: Sendable {
 
         case .primed(let name):
             if let v = env.nextState[name] { return v }
+            // `Op'` for a defined operator is its body evaluated in the next state.
+            if env.state[name] == nil, let def = env.definitions[name], def.params.isEmpty {
+                var next = env
+                next.state = env.nextState
+                next.nextState = [:]
+                return try eval(def.body, in: next)
+            }
             throw TLAEvalError("Unbound primed variable '\(name)''")
 
         case .unary(let op, let operand):

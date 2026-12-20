@@ -237,7 +237,7 @@ The standalone engine works the same way one level down: for a Swift `actor` spe
 
 ## Modules
 
-Verity is split into focused SwiftPM products — most apps only need **`Verity`** (in the app target) and **`VerityTesting`** (in tests). The lower-level TLA+ and Swift `actor` verification engine is also available standalone and is experimental.
+Verity is split into focused SwiftPM products — most apps only need **`Verity`** (in the app target) and **`VerityTesting`** (in tests). The lower-level TLA+ and Swift `actor` verification engine is also available standalone and is experimental. Its answers are compared with the reference TLC model checker on a corpus of specs in CI ([how](docs/CLIAndTLA.md#conformance-with-tlc)).
 
 | Product | Where to Use | Purpose | Dependencies |
 |---|---|---|---|

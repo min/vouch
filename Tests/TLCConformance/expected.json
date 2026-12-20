@@ -1,0 +1,159 @@
+{
+  "specs/ActionProp": {
+    "outcome": "actionProperty",
+    "property": "Monotonic",
+    "traceLength": 5
+  },
+  "specs/AlwaysProp": {
+    "outcome": "invariant",
+    "property": "Small",
+    "traceLength": 4
+  },
+  "specs/Bank": {
+    "distinctStates": 1040,
+    "outcome": "pass"
+  },
+  "specs/BrokenMutex": {
+    "outcome": "invariant",
+    "property": "Mutex",
+    "traceLength": 5
+  },
+  "specs/Constraint": {
+    "distinctStates": 21,
+    "outcome": "pass"
+  },
+  "specs/Counter": {
+    "distinctStates": 7,
+    "outcome": "pass"
+  },
+  "specs/Deadlock": {
+    "outcome": "deadlock",
+    "traceLength": 5
+  },
+  "specs/DeadlockAllowed": {
+    "distinctStates": 5,
+    "outcome": "pass"
+  },
+  "specs/DieHard": {
+    "outcome": "invariant",
+    "property": "NotSolved",
+    "traceLength": 7
+  },
+  "specs/Enabled": {
+    "distinctStates": 6,
+    "outcome": "pass"
+  },
+  "specs/EventuallyAlways": {
+    "distinctStates": 4,
+    "outcome": "pass"
+  },
+  "specs/EventuallyAlwaysFails": {
+    "outcome": "temporal"
+  },
+  "specs/Functions": {
+    "distinctStates": 9,
+    "outcome": "pass"
+  },
+  "specs/HigherOrder": {
+    "distinctStates": 4,
+    "outcome": "pass"
+  },
+  "specs/InitViolation": {
+    "outcome": "invariant",
+    "property": "NotTwo",
+    "traceLength": 1
+  },
+  "specs/LiveDeadlock": {
+    "outcome": "deadlock",
+    "traceLength": 3
+  },
+  "specs/ManyInit": {
+    "distinctStates": 29,
+    "outcome": "pass"
+  },
+  "specs/Mutex": {
+    "distinctStates": 12,
+    "outcome": "pass"
+  },
+  "specs/NeedsStrong": {
+    "outcome": "temporal"
+  },
+  "specs/NoFairness": {
+    "outcome": "temporal"
+  },
+  "specs/Operators": {
+    "distinctStates": 20,
+    "outcome": "pass"
+  },
+  "specs/Peterson": {
+    "distinctStates": 20,
+    "outcome": "pass"
+  },
+  "specs/Philosophers": {
+    "outcome": "deadlock",
+    "traceLength": 4
+  },
+  "specs/Queue": {
+    "distinctStates": 9,
+    "outcome": "pass"
+  },
+  "specs/Records": {
+    "outcome": "invariant",
+    "property": "NeverRich",
+    "traceLength": 2
+  },
+  "specs/Recursive": {
+    "distinctStates": 5,
+    "outcome": "pass"
+  },
+  "specs/River": {
+    "outcome": "invariant",
+    "property": "NotSolved",
+    "traceLength": 8
+  },
+  "specs/SetOps": {
+    "distinctStates": 16,
+    "outcome": "pass"
+  },
+  "specs/StrongFair": {
+    "distinctStates": 3,
+    "outcome": "pass"
+  },
+  "specs/TokenRing": {
+    "distinctStates": 24,
+    "outcome": "pass"
+  },
+  "specs/TokenRingWeak": {
+    "outcome": "temporal"
+  },
+  "specs/TwoPhase": {
+    "distinctStates": 288,
+    "outcome": "pass"
+  },
+  "specs/ValueEquality": {
+    "distinctStates": 3,
+    "outcome": "pass"
+  },
+  "specs/WeakFair": {
+    "distinctStates": 4,
+    "outcome": "pass"
+  },
+  "transpiled/BankTransfer": {
+    "distinctStates": 7,
+    "outcome": "pass"
+  },
+  "transpiled/Counter": {
+    "outcome": "invariant",
+    "property": "small",
+    "traceLength": 4
+  },
+  "transpiled/TokenManager": {
+    "outcome": "invariant",
+    "property": "singleRefresh",
+    "traceLength": 3
+  },
+  "transpiled/TokenManagerFixed": {
+    "distinctStates": 4,
+    "outcome": "pass"
+  }
+}

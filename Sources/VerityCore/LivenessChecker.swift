@@ -117,6 +117,25 @@ public struct TLALivenessChecker: Sendable {
                 propertyName: propertyName, pred: p, env: env, fairnessInfos: fairnessInfos
             )
 
+        // [][A]_v  (action property: every step satisfies A or leaves v unchanged)
+        case .unary(.always, .stutterAction):
+            guard case .unary(.always, let step) = expr else { return nil }
+            for id in graph.states.indices {
+                for edge in graph.edges[id] {
+                    var e = env
+                    e.state = graph.states[id].values
+                    e.nextState = graph.states[edge.target].values
+                    if try !evaluator.evalBool(step, in: e) {
+                        var steps = graph.reconstructTrace(to: id)
+                        steps.append(
+                            TraceStep(stepIndex: steps.count, action: edge.action, state: graph.states[edge.target])
+                        )
+                        return Counterexample(kind: .transition, propertyName: propertyName, steps: steps)
+                    }
+                }
+            }
+            return nil
+
         // []P  (always P — safety, or [](A => <>B) == A ~> B)
         case .unary(.always, let inner):
             let expanded = expandNamedTemporal(inner)
@@ -127,8 +146,9 @@ public struct TLALivenessChecker: Sendable {
             for id in graph.states.indices {
                 var e = env; e.state = graph.states[id].values
                 if try !evaluator.evalBool(expanded, in: e) {
+                    // `[]P` for a state predicate is an invariant, and TLC reports it as one.
                     return Counterexample(
-                        kind: .liveness, propertyName: propertyName, steps: graph.reconstructTrace(to: id)
+                        kind: .invariant, propertyName: propertyName, steps: graph.reconstructTrace(to: id)
                     )
                 }
             }

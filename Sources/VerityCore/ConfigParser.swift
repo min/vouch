@@ -64,10 +64,10 @@ public struct TLAConfigParser: Sendable {
                 config.nextName = rest
             case "INVARIANT", "INVARIANTS":
                 section = .invariants
-                if !rest.isEmpty { config.invariants.append(rest) }
+                config.invariants.append(contentsOf: names(in: rest))
             case "PROPERTY", "PROPERTIES":
                 section = .properties
-                if !rest.isEmpty { config.properties.append(rest) }
+                config.properties.append(contentsOf: names(in: rest))
             case "CONSTANT", "CONSTANTS":
                 section = .constants
                 if !rest.isEmpty {
@@ -76,7 +76,7 @@ public struct TLAConfigParser: Sendable {
                 }
             case "CONSTRAINT", "CONSTRAINTS":
                 section = .constraints
-                if !rest.isEmpty { config.constraints.append(rest) }
+                config.constraints.append(contentsOf: names(in: rest))
             case "CHECK_DEADLOCK":
                 section = .none
                 let upper = rest.uppercased()
@@ -90,11 +90,11 @@ public struct TLAConfigParser: Sendable {
             default:
                 switch section {
                 case .invariants:
-                    config.invariants.append(line)
+                    config.invariants.append(contentsOf: names(in: line))
                 case .properties:
-                    config.properties.append(line)
+                    config.properties.append(contentsOf: names(in: line))
                 case .constraints:
-                    config.constraints.append(line)
+                    config.constraints.append(contentsOf: names(in: line))
                 case .constants:
                     let (k, v) = try parseConstantAssignment(line, line: lineNum)
                     config.constants[k] = v
@@ -105,6 +105,12 @@ public struct TLAConfigParser: Sendable {
         }
 
         return config
+    }
+
+    /// The names on one line of an INVARIANT / PROPERTY / CONSTRAINT section. TLC's config format is
+    /// token-based, so several names may share a line, separated by spaces or commas.
+    private static func names(in text: String) -> [String] {
+        text.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
     }
 
     private static func parseConstantAssignment(_ text: String, line: Int) throws -> (String, TLAConstantValue) {

@@ -41,3 +41,17 @@ Authorize, optionally pass a bank challenge, capture. The user can cancel while 
 ## Runtime tests
 
 `RuntimeTests` drives the real view models with fake services: fast typing sends one request, pages load once, a slow response for an old query is dropped, a cancelled payment attempt is never captured. The proofs cover every ordering of the state logic; these check the wiring to real async work.
+
+## Running the screens (`Demo`)
+
+`Demo` is a small iOS app that hosts all four screens with in-memory services, plus UI tests that type, scroll and tap through them in the simulator. The Xcode project is generated with [XcodeGen](https://github.com/yonaskolb/XcodeGen):
+
+```bash
+cd Examples/Apps/Demo
+xcodegen generate
+open VerityExamplesDemo.xcodeproj        # run the Demo scheme, or:
+xcodebuild test -project VerityExamplesDemo.xcodeproj -scheme Demo \
+  -destination 'platform=iOS Simulator,name=iPhone 17'
+```
+
+The UI tests cover, for both the SwiftUI and the UIKit screen: searching, scrolling through three pages, and an empty result; a payment that needs a bank challenge; cancelling an authorization and paying again; and a declined card. Set `DEMO_PAYMENT` to `challenge`, `declined` or `slow` in the scheme's environment to try those paths by hand. These tests are not part of CI.

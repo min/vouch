@@ -74,3 +74,16 @@ jobs:
       - name: Build examples for iOS (UIKit screens)
         working-directory: Examples/Apps
         run: xcodebuild -scheme VerityExamples -destination 'generic/platform=iOS Simulator' build -quiet
+
+  tlc-conformance:
+    # Runs the real TLC model checker over the conformance corpus and fails if its answers differ
+    # from Tests/TLCConformance/expected.json, which the Swift tests hold Verity's engine to.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Check expected.json against TLC
+        run: python3 Scripts/tlc-conformance.py --check

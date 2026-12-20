@@ -176,3 +176,17 @@ Both custom `ProofKey` projections (`func proofKey(for state: State) -> ProofKey
 
 - **Best option:** put formal proofs in a SwiftPM `.testTarget` (or a non-hosted unit test target). Proofs are pure Swift and run in milliseconds without booting a simulator.
 - **If proofs live in a hosted unit test bundle:** link `VerityTesting` on the app target rather than separately on the test bundle (do **not** link `Verity` in the app and `VerityTesting` in the test bundle, or Xcode will embed two copies of `Verity` across the host and test binaries). With dead-code stripping enabled (`-dead_strip`), unreferenced `VerityTesting` / `VerityCore` symbols are stripped from Release builds.
+
+## Work without declared outcomes
+
+`AsyncWork` normally declares every intent it can deliver, which is what lets a proof explore each completion and lets the runtime report a handler that delivers anything else. Three kinds opt out:
+
+| Kind | Delivers | In a proof |
+|---|---|---|
+| `.fireAndForget(op)` | Nothing | Modelled exactly: the work runs, can be cancelled or supersede its cancel group, and finishes with no intent |
+| `.dynamic(op)` | Whatever `execute:` / `onBranch:` returns | Fails verification unless the proof supplies outcomes with `sliceWork`, `ignoreWork` or `onWork` |
+| `.dynamicStream(op)` | Whatever the stream sends | Same as `.dynamic` |
+
+When a proof supplies outcomes for dynamic work, the result carries `.dynamicWorkOutcomesAssumed` in `boundsHit`, `isExhaustive` is `false`, and the report says so. The runtime cannot check dynamic work against anything, so such a pass covers only the outcomes the proof assumed. Prefer declared outcomes for anything a proof is meant to cover.
+
+`.dynamic` work needs something that can return an intent: the `execute:` initializer or an `onBranch:` handler. Run with only a `run:` handler it delivers nothing, and the runtime reports an issue.

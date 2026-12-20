@@ -82,14 +82,19 @@ public enum ExplorationBound: Sendable, Hashable, CustomStringConvertible {
     /// `sliceWork`, `sliceTerminalWork` or `ignoreWork` replaced the machine's declared outcomes for
     /// some work, so this is a proof of the sliced model only.
     case workOutcomesSliced
+    /// The proof supplied the outcomes of `.dynamic` / `.dynamicStream` work (via `onWork`, `sliceWork` or
+    /// `ignoreWork`). Such work declares none, and the runtime delivers whatever its handler returns, so
+    /// this is a proof of the outcomes the proof assumed.
+    case dynamicWorkOutcomesAssumed
 
     /// `true` when hitting this bound leaves reachable behaviour unchecked in a way that voids the proof.
-    /// `maxStreamEmissions`, `externalCancellationsExcluded` and `workOutcomesSliced` are declared
-    /// modelling choices, so they are reported but do not fail the run.
+    /// `maxStreamEmissions`, `externalCancellationsExcluded`, `workOutcomesSliced` and
+    /// `dynamicWorkOutcomesAssumed` are declared modelling choices, so they are reported but do not fail the run.
     public var truncatesProof: Bool {
         switch self {
         case .maxStates, .maxDepth, .maxInFlightWork: true
-        case .maxStreamEmissions, .externalCancellationsExcluded, .workOutcomesSliced: false
+        case .maxStreamEmissions, .externalCancellationsExcluded, .workOutcomesSliced,
+             .dynamicWorkOutcomesAssumed: false
         }
     }
 
@@ -101,6 +106,7 @@ public enum ExplorationBound: Sendable, Hashable, CustomStringConvertible {
         case .maxStreamEmissions(let limit): "maxStreamEmissions limit (\(limit)) reached"
         case .externalCancellationsExcluded: "external cancellations (cancellationIntent) were excluded"
         case .workOutcomesSliced: "work outcomes were sliced (sliceWork / ignoreWork)"
+        case .dynamicWorkOutcomesAssumed: "outcomes of dynamic work were supplied by the proof"
         }
     }
 }
@@ -429,6 +435,12 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
                     lines.append(
                         "      NOTE: work outcomes were overridden by sliceWork / ignoreWork; completions the "
                             + "machine declares for that work were NOT all explored. This proves the slice only."
+                    )
+                case .dynamicWorkOutcomesAssumed:
+                    lines.append(
+                        "      NOTE: this proof supplied the outcomes of .dynamic / .dynamicStream work. That work "
+                            + "declares none and the runtime does not check what it delivers, so any other "
+                            + "completion was NOT explored."
                     )
                 }
             }
@@ -844,6 +856,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         /// First unverified `.dynamic` / `.dynamicStream` work item encountered without a `sliceWork` / `ignoreWork`
         /// override.
         var unverifiedWork: M.Work?
+        /// At least one `.dynamic` / `.dynamicStream` work item took its outcomes from the proof.
+        var assumedDynamicOutcomes = false
     }
 
     let machine: M
@@ -952,6 +966,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var inFlightCapHit = false
         var streamCapHit = false
         var externalCancellationSkipped = false
+        var dynamicOutcomesAssumed = false
         // Unexpanded nodes sitting at the depth cap that still have outgoing transitions.
         var depthCutNodes: Set<Int> = []
         let needEdges = options.checkLiveness && !liveness.isEmpty
@@ -1037,6 +1052,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 if expansion.droppedByInFlightCap { inFlightCapHit = true }
                 if expansion.streamCapReached { streamCapHit = true }
                 if expansion.skippedExternalCancellation { externalCancellationSkipped = true }
+                if expansion.assumedDynamicOutcomes { dynamicOutcomesAssumed = true }
             }
 
             // A state whose only remaining behaviour was cut by a bound is not a real deadlock.
@@ -1143,6 +1159,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         if streamCapHit { boundsHit.append(.maxStreamEmissions(options.maxStreamEmissions)) }
         if externalCancellationSkipped { boundsHit.append(.externalCancellationsExcluded) }
         if options.workOutcomesSliced { boundsHit.append(.workOutcomesSliced) }
+        if dynamicOutcomesAssumed { boundsHit.append(.dynamicWorkOutcomesAssumed) }
         let truncated = boundsHit.contains(where: \.truncatesProof)
         let livenessChecked = !(needEdges && truncated)
 
@@ -1450,10 +1467,12 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
 
         // 3. Any in-flight async effect completing (or streaming work emitting / finishing) in ANY order
         for entry in snap.entries.distinctEntries {
-            if machine.workMetadata(for: entry.work).hasUnverifiedOutcomes,
-               !(hasOutcomeOverride?(entry.work) ?? false) {
-                result.unverifiedWork = entry.work
-                return result
+            if machine.workMetadata(for: entry.work).hasUnverifiedOutcomes {
+                guard hasOutcomeOverride?(entry.work) ?? false else {
+                    result.unverifiedWork = entry.work
+                    return result
+                }
+                result.assumedDynamicOutcomes = true
             }
             // A late result after cancellation is a single delivery, even for a stream.
             let isStream = isStreaming(entry.work) && !entry.lateAfterCancel

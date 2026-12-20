@@ -71,6 +71,13 @@ public enum AsyncWorkRunner {
                     }
                 } else {
                     try? await handler(work.operation)
+                    if !Task.isCancelled {
+                        reportIssue(
+                            "Dynamic work \(work.operation) ran with a run: handler and no onBranch: handler, so it "
+                                + "cannot deliver a completion intent; no outcome was delivered. Use onBranch:, "
+                                + "the execute: initializer, or .fireAndForget if no intent is intended."
+                        )
+                    }
                 }
             case .finiteStream(_, let completion):
                 if let onStream {

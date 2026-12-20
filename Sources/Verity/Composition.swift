@@ -947,6 +947,11 @@ public extension ExecutableStateMachine {
 
     /// Evaluates this child's `shouldCancel` for a parent `AsyncWork` item whose `operation` belongs
     /// to this child, stripping `cancelGroupPrefix` if present.
+    ///
+    /// The child receives its operation, executor, cancel group and debounce. It does not receive the
+    /// work's declared outcomes, because parent intents cannot be mapped back: the work's `kind` is
+    /// `.fireAndForget`, `.dynamic` or `.dynamicStream`. A child `shouldCancel` must therefore decide
+    /// from the operation and cancel group, not from `kind` or `autoOutcomes`.
     func shouldCancelMapped(
         _ parentWork: AsyncWork<some Hashable & Sendable, some Hashable & Sendable>,
         childOperation: Operation,
@@ -959,7 +964,13 @@ public extension ExecutableStateMachine {
         } else {
             parentWork.cancelGroup
         }
-        let childKind: AsyncWork<Operation, Intent>.Kind = parentWork.isStreaming ? .dynamicStream : .dynamic
+        let childKind: AsyncWork<Operation, Intent>.Kind = if case .fireAndForget = parentWork.kind {
+            .fireAndForget
+        } else if parentWork.isStreaming {
+            .dynamicStream
+        } else {
+            .dynamic
+        }
         let reconstructed = AsyncWork<Operation, Intent>(
             operation: childOperation,
             kind: childKind,

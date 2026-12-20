@@ -127,6 +127,57 @@ private struct InfallibleReplyMachine: StateMachine {
     }
 }
 
+/// Work that declares no outcomes: the runtime delivers whatever its handler returns.
+private struct DynamicLoadMachine: StateMachine {
+    struct State: Hashable, Sendable {
+        var loading = false
+        var corrupt = false
+    }
+
+    enum Intent: Hashable, Sendable { case load, loaded, corrupted }
+    enum Operation: Hashable, Sendable { case fetch }
+    typealias Work = AsyncWork<Operation, Intent>
+
+    let initialState = State()
+
+    func reduce(_ state: inout State, intent: Intent) -> [Work] {
+        switch intent {
+        case .load:
+            guard !state.loading else { return [] }
+            state.loading = true
+            return [.dynamic(.fetch)]
+        case .loaded:
+            state.loading = false
+            return []
+        case .corrupted:
+            state.corrupt = true
+            return []
+        }
+    }
+}
+
+/// A child whose `shouldCancel` reads the kind of the work it is asked about.
+private struct KindReadingChild: ExecutableStateMachine {
+    struct State: Hashable, Sendable {}
+    enum Intent: Hashable, Sendable { case stop }
+    enum Operation: Hashable, Sendable { case log }
+
+    let initialState = State()
+
+    func reduce(_: inout State, intent _: Intent) -> [AsyncWork<Operation, Intent>] {
+        []
+    }
+
+    func shouldCancel(_ work: AsyncWork<Operation, Intent>, on _: Intent, state _: State) -> Bool {
+        if case .fireAndForget = work.kind { return true }
+        return false
+    }
+
+    func execute(_: Operation) async -> Intent? {
+        nil
+    }
+}
+
 @MainActor
 private func collectingIssues<R>(_ build: () -> R) -> (R, OSAllocatedUnfairLock<[String]>) {
     let issues = OSAllocatedUnfairLock(initialState: [String]())
@@ -282,5 +333,66 @@ struct ProofReportingGapTests {
         try await driver.send(.load)
         try await driver.finish()
         #expect(issues.withLock { $0 }.contains { $0.contains("not one of its declared") })
+    }
+
+    @Test("A proof that supplies the outcomes of dynamic work is marked, whichever rule supplies them")
+    func assumedDynamicOutcomesAreMarked() {
+        let viaOnWork = DynamicLoadMachine().verify {
+            allow(.load).upTo(1)
+            onWork { _ in [.loaded] }
+            never("corrupt") { $0.corrupt }
+        }
+        #expect(viaOnWork.passed)
+        #expect(viaOnWork.boundsHit.contains(.dynamicWorkOutcomesAssumed))
+        #expect(!viaOnWork.isExhaustive)
+        #expect(viaOnWork.truncatingBounds.isEmpty)
+        #expect(viaOnWork.report.contains(".dynamic / .dynamicStream"))
+
+        let viaSlice = DynamicLoadMachine().verify {
+            allow(.load).upTo(1)
+            sliceWork { (_: DynamicLoadMachine.Operation) -> [DynamicLoadMachine.Intent]? in [.loaded] }
+        }
+        #expect(viaSlice.boundsHit.contains(.dynamicWorkOutcomesAssumed))
+
+        // Work with declared outcomes is unaffected by the new marker.
+        let declared = CorruptingLoadMachine().verify {
+            allow(.load)
+            onWork { _ in [.loaded] }
+        }
+        #expect(!declared.boundsHit.contains(.dynamicWorkOutcomesAssumed))
+    }
+
+    @Test("Dynamic work run with a run: handler and no onBranch: reports an issue")
+    @MainActor
+    func dynamicWorkWithoutAnOutcomeSourceReports() async throws {
+        let (viewModel, issues) = collectingIssues {
+            ViewModel(DynamicLoadMachine(), run: { _ in })
+        }
+        await viewModel.send(.load).wait()
+        #expect(viewModel.state.loading)
+        #expect(issues.withLock { $0 }.contains { $0.contains("no onBranch: handler") })
+
+        let (branching, quiet) = collectingIssues {
+            ViewModel(DynamicLoadMachine(), onBranch: { _ in .loaded }, run: { _ in })
+        }
+        await branching.send(.load).wait()
+        #expect(!branching.state.loading)
+        #expect(quiet.withLock { $0 }.isEmpty)
+
+        let (driver, driverIssues) = collectingIssues {
+            TestDriver(DynamicLoadMachine(), exhaustivity: .off, run: { _ in })
+        }
+        try await driver.send(.load)
+        try await driver.finish()
+        #expect(driverIssues.withLock { $0 }.contains { $0.contains("no onBranch: handler") })
+    }
+
+    @Test("shouldCancelMapped keeps fire-and-forget work fire-and-forget for the child")
+    func shouldCancelMappedKeepsFireAndForget() {
+        let child = KindReadingChild()
+        let fireAndForget = AsyncWork<String, String>.fireAndForget("log")
+        let single = AsyncWork<String, String>.run("log", onComplete: "done")
+        #expect(child.shouldCancelMapped(fireAndForget, childOperation: .log, on: .stop, state: .init()))
+        #expect(!child.shouldCancelMapped(single, childOperation: .log, on: .stop, state: .init()))
     }
 }

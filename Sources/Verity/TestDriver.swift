@@ -88,6 +88,7 @@ public final class TestDriver<M: StateMachine> {
         self.clock = clock ?? ServiceValues.current.clock
         baseServices = ServiceValues.current
         self.exhaustivity = exhaustivity
+        let reportIssue = ServiceValues.current.runtimeIssue
         mainActorRunner = nil
         workRunner = { work, sink in
             switch work.kind {
@@ -135,6 +136,12 @@ public final class TestDriver<M: StateMachine> {
                     }
                 } else {
                     try? await operationHandler(work.operation)
+                    if !Task.isCancelled {
+                        reportIssue(
+                            "Dynamic work \(work.operation) ran with a run: handler and no onBranch: handler, so it "
+                                + "cannot deliver a completion intent; no outcome was delivered."
+                        )
+                    }
                 }
             case .finiteStream(_, let completion):
                 if let onStream {

@@ -6,6 +6,12 @@
 /// - `var is<CaseName>: Bool` computed properties for every case (enabling zero-`$0` KeyPath predicates
 ///   like `\.destination.isEditor` in `VerityTesting` proofs).
 ///
+/// Requirements and naming:
+/// - Payload types must be `Sendable` (``Verity/CaseLens`` requires it), which holds for any `Sendable`
+///   enum — the intended use for `Intent`, `Work`, and destination `State` enums.
+/// - Case names must be distinct. Cases that differ only by argument labels (`case load(id: Int)` /
+///   `case load(name: String)`) are diagnosed, because Swift cannot pattern-match them.
+///
 /// ```swift
 /// @CaseLenses
 /// enum Destination: Hashable, Sendable {
@@ -34,7 +40,14 @@ public macro CaseLenses() = #externalMacro(
 ///     var count = 0
 /// }
 /// ```
-@attached(extension, conformances: FieldObservableState, names: named(withChangedFieldNotifications))
+///
+/// Computed properties and `@ProofIgnored` / `@SharedValue` fields are observed through the whole state
+/// (they re-evaluate on every dispatch), because their value cannot be compared field by field.
+@attached(
+    extension,
+    conformances: FieldObservableState,
+    names: named(withChangedFieldNotifications), named(observableFieldKeyPaths)
+)
 public macro ObservableState() = #externalMacro(
     module: "VerityMacrosPlugin",
     type: "ObservableStateMacro"

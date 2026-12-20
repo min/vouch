@@ -315,7 +315,11 @@ struct RemainingGapsTests {
             maxStates(30)
         }
 
-        #expect(result.passed)
+        // A run cut short by `maxStates` is not a proof and must not report `passed`.
+        #expect(!result.passed)
+        #expect(result.counterexample == nil)
+        #expect(result.truncatingBounds == [.maxStates(30)])
+        #expect(result.report.contains("EXPLORATION TRUNCATED"))
         #expect(result.statistics.hitStateLimit)
         #expect(result.stateSpaceDiagnostics.fieldCardinalities.first?.field == "counter")
         #expect((result.stateSpaceDiagnostics.fieldCardinalities.first?.distinctValues ?? 0) >= 10)

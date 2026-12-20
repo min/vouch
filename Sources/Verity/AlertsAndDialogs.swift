@@ -124,6 +124,24 @@ public struct ConfirmationDialogState<Intent: Hashable & Sendable>: Hashable, Se
         }
     }
 
+    /// `isPresented` binding for an optional presentation value.
+    ///
+    /// Dismissal clears only the value that was on screen when the binding was made. If a button's action
+    /// has already replaced it with a new alert or dialog, SwiftUI's follow-up `isPresented = false` for
+    /// the old one must not wipe out the new one.
+    @MainActor
+    package func dismissalBinding(for item: Binding<(some Equatable & Sendable)?>) -> Binding<Bool> {
+        let presented = item.wrappedValue
+        return Binding<Bool>(
+            get: { item.wrappedValue != nil },
+            set: { newValue in
+                if !newValue, item.wrappedValue == presented {
+                    item.wrappedValue = nil
+                }
+            }
+        )
+    }
+
     public extension View {
         /// Presents a SwiftUI `alert` driven by a `Binding<AlertState<Action>?>`, automatically
         /// dispatching button actions and clearing the binding on dismissal.
@@ -131,14 +149,7 @@ public struct ConfirmationDialogState<Intent: Hashable & Sendable>: Hashable, Se
             _ alert: Binding<AlertState<Action>?>,
             onAction: @escaping @MainActor (Action) -> Void
         ) -> some View {
-            let isPresented = Binding<Bool>(
-                get: { alert.wrappedValue != nil },
-                set: { newValue in
-                    if !newValue {
-                        alert.wrappedValue = nil
-                    }
-                }
-            )
+            let isPresented = dismissalBinding(for: alert)
             let current = alert.wrappedValue
             return self.alert(
                 current?.title ?? "",
@@ -164,14 +175,7 @@ public struct ConfirmationDialogState<Intent: Hashable & Sendable>: Hashable, Se
             _ dialog: Binding<ConfirmationDialogState<Action>?>,
             onAction: @escaping @MainActor (Action) -> Void
         ) -> some View {
-            let isPresented = Binding<Bool>(
-                get: { dialog.wrappedValue != nil },
-                set: { newValue in
-                    if !newValue {
-                        dialog.wrappedValue = nil
-                    }
-                }
-            )
+            let isPresented = dismissalBinding(for: dialog)
             let current = dialog.wrappedValue
             return confirmationDialog(
                 current?.title ?? "",

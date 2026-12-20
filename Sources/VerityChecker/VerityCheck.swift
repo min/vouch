@@ -58,6 +58,9 @@ public enum VerityCheck {
     }
 
     /// Parses and model-checks a `.tla` file on disk (auto-loading a sibling `.cfg` file if present).
+    ///
+    /// Throws `VerityCheckError.configNotFound` when an explicit `configPath` does not exist: silently falling back to
+    /// an empty config would check no invariants at all and still report a pass.
     public static func checkTLA(
         filePath: String,
         configPath: String? = nil,
@@ -65,12 +68,34 @@ public enum VerityCheck {
     ) throws -> (result: ModelCheckResult, module: TLAModule) {
         let url = URL(fileURLWithPath: filePath)
         let source = try String(contentsOf: url, encoding: .utf8)
-        let cfgPath = configPath ?? url.deletingPathExtension().appendingPathExtension("cfg").path
-        let cfgSource: String? = if FileManager.default.fileExists(atPath: cfgPath) {
-            try String(contentsOfFile: cfgPath, encoding: .utf8)
-        } else {
-            nil
+        let cfgSource = try resolveConfigPath(forTLA: filePath, explicit: configPath).map { path in
+            try String(contentsOfFile: path, encoding: .utf8)
         }
         return try checkTLA(source: source, configSource: cfgSource, options: options)
+    }
+
+    /// Resolves which `.cfg` file applies to a `.tla` file: the explicit path (which must exist), otherwise the
+    /// sibling `<name>.cfg` if present, otherwise `nil` (no invariants or properties will be checked).
+    public static func resolveConfigPath(forTLA filePath: String, explicit: String?) throws -> String? {
+        if let explicit {
+            guard FileManager.default.fileExists(atPath: explicit) else {
+                throw VerityCheckError.configNotFound(explicit)
+            }
+            return explicit
+        }
+        let sibling = URL(fileURLWithPath: filePath).deletingPathExtension().appendingPathExtension("cfg").path
+        return FileManager.default.fileExists(atPath: sibling) ? sibling : nil
+    }
+}
+
+public enum VerityCheckError: Error, CustomStringConvertible, Sendable, Equatable {
+    /// An explicitly requested `.cfg` file does not exist.
+    case configNotFound(String)
+
+    public var description: String {
+        switch self {
+        case .configNotFound(let path):
+            "Config file not found: \(path)"
+        }
     }
 }

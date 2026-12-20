@@ -76,6 +76,7 @@ public final class TestDriver<M: StateMachine> {
         clock: any VerityClock = ImmediateClock(),
         exhaustivity: TestExhaustivity = .full,
         onStream: (@Sendable (Operation, IntentSink<M.Intent>) async -> Void)? = nil,
+        onBranch: (@Sendable (Operation) async -> M.Intent?)? = nil,
         run operationHandler: @escaping @Sendable (Operation) async throws -> Void
     ) where M.Work == AsyncWork<Operation, M.Intent> {
         self.machine = machine
@@ -101,9 +102,17 @@ public final class TestDriver<M: StateMachine> {
                     }
                 }
             case .branching(let outcomes):
-                try? await operationHandler(work.operation)
-                if !Task.isCancelled, let first = outcomes.first {
-                    await sink(first)
+                // Mirrors `ViewModel`: `onBranch` chooses the outcome; without it only single-outcome
+                // work can deliver, because there is nothing to choose between.
+                if let onBranch {
+                    if let chosen = await onBranch(work.operation), outcomes.contains(chosen), !Task.isCancelled {
+                        await sink(chosen)
+                    }
+                } else {
+                    try? await operationHandler(work.operation)
+                    if !Task.isCancelled, outcomes.count == 1, let only = outcomes.first {
+                        await sink(only)
+                    }
                 }
             case .stream:
                 if let onStream {
@@ -249,13 +258,10 @@ public final class TestDriver<M: StateMachine> {
     }
 
     private func shouldCancelByGroup(existing: M.Work, spawned: [M.Work]) -> Bool {
-        guard let existingSelf = existing as? any SelfDescribingWork,
-              let group = existingSelf.autoCancelGroup else {
-            return false
-        }
+        guard let group = machine.workMetadata(for: existing).cancelGroup else { return false }
         return spawned.contains { newWork in
-            guard let newSelf = newWork as? any SelfDescribingWork else { return false }
-            return newSelf.cancelsSameGroupOnSpawn && newSelf.autoCancelGroup == group
+            let metadata = machine.workMetadata(for: newWork)
+            return metadata.cancelsPreviousInGroup && metadata.cancelGroup == group
         }
     }
 
@@ -263,7 +269,7 @@ public final class TestDriver<M: StateMachine> {
         guard let runner = workRunner else { return }
         for work in works {
             let taskID = UUID()
-            let debounce = (work as? any SelfDescribingWork)?.debounceDuration
+            let debounce = machine.workMetadata(for: work).debounce
             let activeClock = clock
             let sink = IntentSink<M.Intent> { [weak self] intent in
                 await MainActor.run { [weak self] in

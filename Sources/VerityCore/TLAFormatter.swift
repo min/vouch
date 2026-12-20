@@ -108,7 +108,7 @@ public struct TLAFormatter: Sendable {
             }
 
         case .binary(let op, let l, let r):
-            return "(\(formatExpr(l, indent: indent)) \(op.rawValue) \(formatExpr(r, indent: indent)))"
+            return "(\(formatOperand(l, indent: indent)) \(op.rawValue) \(formatOperand(r, indent: indent)))"
 
         case .conj(let items):
             if items.isEmpty { return "TRUE" }
@@ -192,6 +192,9 @@ public struct TLAFormatter: Sendable {
             return "CASE " + parts.joined(separator: " [] ")
 
         case .letIn(let defs, let body):
+            if defs.isEmpty {
+                return "(\(formatExpr(body, indent: 0)))"
+            }
             let defStrs = defs.map { d -> String in
                 let p = d.params.isEmpty ? "" : "(\(d.params.joined(separator: ", ")))"
                 return "\(d.name)\(p) == \(formatExpr(d.body, indent: 0))"
@@ -227,6 +230,20 @@ public struct TLAFormatter: Sendable {
 
         case .strongFairness(let vars, let action):
             return "SF_\(formatExpr(vars, indent: 0))(\(formatExpr(action, indent: 0)))"
+        }
+    }
+
+    /// `IF`/`CASE`/`LET` extend as far to the right as possible, so as an operand they must be parenthesised:
+    /// `(IF c THEN 1 ELSE 2) + 3` is not `IF c THEN 1 ELSE 2 + 3`.
+    private static func formatOperand(_ expr: TLAExpr, indent: Int) -> String {
+        let text = formatExpr(expr, indent: indent)
+        switch expr {
+        case .ifThenElse, .case:
+            return "(\(text))"
+        case .letIn(let defs, _) where !defs.isEmpty:
+            return "(\(text))"
+        default:
+            return text
         }
     }
 

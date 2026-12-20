@@ -364,6 +364,11 @@ public struct TLAParser: Sendable {
             defer { bulletColumns.removeLast() }
             let expr = try parseExpr()
             try expect(.rparen)
+            // `(A \X B) \X C` is a set of pairs-with-a-pair, unlike the flat n-ary `A \X B \X C`. Keep the grouping
+            // visible to the evaluator with an empty LET wrapper (formatted back as plain parentheses).
+            if case .binary(.cartesian, _, _) = expr {
+                return .letIn(definitions: [], body: expr)
+            }
             return expr
         case .lbrace:
             return try parseSetExpr()

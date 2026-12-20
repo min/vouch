@@ -8,6 +8,10 @@ public enum Executor: Sendable, Hashable {
     /// keeping expensive CPU or I/O work from blocking SwiftUI / UIKit rendering.
     case background(priority: TaskPriority? = nil)
     /// Runs on `@MainActor` (for lightweight UI-bound work such as focus, haptics, or animations).
+    ///
+    /// Requires the `ViewModel` to be created with an `onMainActor:` handler: only a `@MainActor`
+    /// closure can actually run there. Without one the runtime reports a ``RuntimeIssueReporter`` issue
+    /// and falls back to the background handler.
     case mainActor
 
     public func hash(into hasher: inout Hasher) {
@@ -18,6 +22,58 @@ public enum Executor: Sendable, Hashable {
         case .mainActor:
             hasher.combine(1)
         }
+    }
+}
+
+/// Scheduling metadata `ViewModel` (and the verifier) need about a `Work` item: its cancellation group,
+/// whether spawning it supersedes earlier work in that group, an optional debounce delay, and whether it
+/// is a long-lived stream.
+///
+/// Self-describing ``AsyncWork`` supplies this automatically, and `Scope` / `IfPresent` / `IfCase` /
+/// `ForEachChild` / `ForEachStack` lift it through their work lens, so a child's `.debounced(...)` or
+/// `cancelsPrevious` keeps working after its work is wrapped in a parent `Work` enum.
+public struct WorkMetadata: Hashable, Sendable {
+    public var cancelGroup: String?
+    public var cancelsPreviousInGroup: Bool
+    public var debounce: Duration?
+    public var isStreaming: Bool
+
+    public init(
+        cancelGroup: String? = nil,
+        cancelsPreviousInGroup: Bool = false,
+        debounce: Duration? = nil,
+        isStreaming: Bool = false
+    ) {
+        self.cancelGroup = cancelGroup
+        self.cancelsPreviousInGroup = cancelsPreviousInGroup
+        self.debounce = debounce
+        self.isStreaming = isStreaming
+    }
+
+    /// Metadata for work that declares none.
+    public static let none = Self()
+
+    /// Reads metadata from `work` when it is ``SelfDescribingWork``; otherwise returns ``none``.
+    public init(describing work: some Any) {
+        if let described = work as? any SelfDescribingWork {
+            self.init(
+                cancelGroup: described.autoCancelGroup,
+                cancelsPreviousInGroup: described.cancelsSameGroupOnSpawn,
+                debounce: described.debounceDuration,
+                isStreaming: described.isStreaming
+            )
+        } else {
+            self.init()
+        }
+    }
+
+    /// Returns this metadata with its cancellation group qualified by `namespace`, so identically named
+    /// groups in different composed children (or different list elements) never cancel each other.
+    public func namespaced(_ namespace: String) -> Self {
+        guard let cancelGroup else { return self }
+        var copy = self
+        copy.cancelGroup = "\(namespace)/\(cancelGroup)"
+        return copy
     }
 }
 
@@ -46,13 +102,21 @@ public protocol StateMachine: Sendable {
     /// expensive work always runs off `@MainActor`.
     func executor(for work: Work) -> Executor
 
+    /// Cancellation-group, debounce, and streaming metadata for `work`. Defaults to what the work item
+    /// describes about itself (``WorkMetadata/init(describing:)``); composition operators lift it from
+    /// child machines automatically.
+    func workMetadata(for work: Work) -> WorkMetadata
+
+    /// Possible completion intents that an in-flight `work` item may deliver asynchronously.
+    ///
+    /// Required for a custom `Work` type (the verifier explores exactly these completions). It is
+    /// provided automatically when `Work` is ``AsyncWork`` (or any ``SelfDescribingWork``) or `Never`.
+    func outcomes(of work: Work) -> [Intent]
+
     // MARK: Optional Verification Hooks (or declare rules in `machine.verify { ... }` in tests)
 
     /// User-initiated intents that may occur from `state` during exhaustive verification.
     func userIntents(in state: State) -> [Intent]
-
-    /// Possible completion intents that an in-flight `work` item may deliver asynchronously.
-    func outcomes(of work: Work) -> [Intent]
 
     /// Safety invariants that must hold in every reachable state.
     var invariants: [Invariant<State>] { get }
@@ -72,6 +136,10 @@ public extension StateMachine {
 
     func executor(for work: Work) -> Executor {
         .background(priority: nil)
+    }
+
+    func workMetadata(for work: Work) -> WorkMetadata {
+        WorkMetadata(describing: work)
     }
 
     func userIntents(in state: State) -> [Intent] {

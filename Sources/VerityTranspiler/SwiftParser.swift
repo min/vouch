@@ -445,12 +445,23 @@ public struct SwiftParser: Sendable {
             if case .ident("either") = current.kind, peek(1).kind == .lparen {
                 return try parseEitherStmt()
             }
+            if let controlFlow = try parseUnmodelledControlFlow() {
+                return controlFlow
+            }
 
             let lhs = try parseExpr()
             switch current.kind {
             case .eq:
                 advance()
-                return try .assign(target: lhs, op: .assign, value: parseExpr())
+                let value = try parseExpr()
+                // `_ = expr` discards the value: keep only the evaluation (`_ = await f()` is a plain suspension).
+                if case .identifier("_") = lhs {
+                    if case .awaitExpr(let inner) = value {
+                        return .awaitStmt(label: describeAwaitExpr(inner), expr: inner)
+                    }
+                    return .expr(value)
+                }
+                return .assign(target: lhs, op: .assign, value: value)
             case .plusEq:
                 advance()
                 return try .assign(target: lhs, op: .addAssign, value: parseExpr())
@@ -467,6 +478,58 @@ public struct SwiftParser: Sendable {
                 return .expr(lhs)
             }
         }
+    }
+
+    /// Handles control-flow keywords that are not part of the lexer's keyword set.
+    ///
+    /// `throw` ends the current call exactly like `return` (state mutated so far is kept). Everything else here has
+    /// no sound translation, so it is rejected with a location instead of being parsed as a no-op identifier.
+    private mutating func parseUnmodelledControlFlow() throws -> SwiftStmt? {
+        guard case .ident(let word) = current.kind else { return nil }
+        let loc = current.location
+        let next = peek(1)
+        switch word {
+        case "throw" where !next.precededByNewline && next.kind != .rbrace && next.kind != .eof:
+            advance()
+            let thrown = try parseExpr()
+            if SwiftASTWalk.containsAwait(thrown) {
+                throw SwiftParseError(message: "'await' inside a 'throw' expression is not supported", location: loc)
+            }
+            return .return(nil)
+        case "break", "continue", "fallthrough":
+            guard next.precededByNewline || next.kind == .rbrace || next.kind == .semicolon || next.kind == .eof else { return nil }
+            throw SwiftParseError(
+                message: "'\(word)' is not supported by the verification subset "
+                    + "(only a trailing 'break' at the end of a switch case is accepted)",
+                location: loc
+            )
+        case "do", "defer", "repeat":
+            guard next.kind == .lbrace else { return nil }
+            throw SwiftParseError(
+                message: "'\(word) { ... }' blocks are not supported by the verification subset; "
+                    + "inline the statements (use 'try' without do/catch, and model error paths with 'either')",
+                location: loc
+            )
+        default:
+            return nil
+        }
+    }
+
+    /// Parses the statements of one `case`/`default` body, accepting (and dropping) a trailing `break`.
+    private mutating func parseSwitchCaseBody() throws -> [SwiftStmt] {
+        var body: [SwiftStmt] = []
+        while current.kind != .kwCase, current.kind != .kwDefault, current.kind != .rbrace, current.kind != .eof {
+            if current.kind == .semicolon { advance(); continue }
+            if case .ident("break") = current.kind {
+                let next = peek(1).kind
+                if next == .kwCase || next == .kwDefault || next == .rbrace {
+                    advance()
+                    continue
+                }
+            }
+            try body.append(parseStmt())
+        }
+        return body
     }
 
     private mutating func parseEitherStmt() throws -> SwiftStmt {
@@ -535,20 +598,12 @@ public struct SwiftParser: Sendable {
                     try patterns.append(parseExpr())
                 }
                 try expect(.colon)
-                var body: [SwiftStmt] = []
-                while current.kind != .kwCase, current.kind != .kwDefault, current.kind != .rbrace,
-                      current.kind != .eof {
-                    try body.append(parseStmt())
-                }
+                let body = try parseSwitchCaseBody()
                 cases.append(SwiftSwitchCase(patterns: patterns, isDefault: false, body: body))
             } else if current.kind == .kwDefault {
                 advance()
                 try expect(.colon)
-                var body: [SwiftStmt] = []
-                while current.kind != .kwCase, current.kind != .kwDefault, current.kind != .rbrace,
-                      current.kind != .eof {
-                    try body.append(parseStmt())
-                }
+                let body = try parseSwitchCaseBody()
                 cases.append(SwiftSwitchCase(patterns: [], isDefault: true, body: body))
             } else {
                 throw SwiftParseError(message: "Expected 'case' or 'default' in switch", location: current.location)

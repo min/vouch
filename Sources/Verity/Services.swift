@@ -52,6 +52,14 @@ public struct ServiceValues: Sendable {
         }
     }
 
+    /// Returns `self` with every override from `other` layered on top (`other` wins on conflicts).
+    func merging(_ other: Self) -> Self {
+        var merged = self
+        merged.overrides.merge(other.overrides) { _, newer in newer }
+        merged.useTestValues = other.useTestValues
+        return merged
+    }
+
     public static var isRunningUnderTests: Bool {
         let info = ProcessInfo.processInfo
         let env = info.environment
@@ -68,12 +76,12 @@ public struct ServiceValues: Sendable {
 
 /// Built-in ``ServiceKey`` for ``VerityClock`` (defaults to ``LiveClock`` in production and
 /// ``ImmediateClock`` under tests).
-public enum VerityClockKey: ServiceKey {
-    public static var liveValue: any VerityClock {
+enum VerityClockKey: ServiceKey {
+    static var liveValue: any VerityClock {
         LiveClock()
     }
 
-    public static var testValue: any VerityClock {
+    static var testValue: any VerityClock {
         ImmediateClock()
     }
 }
@@ -93,17 +101,51 @@ public struct DismissEffect: Sendable {
 }
 
 /// Built-in ``ServiceKey`` for ``DismissEffect``.
-public enum DismissServiceKey: ServiceKey {
-    public static var liveValue: DismissEffect {
+enum DismissServiceKey: ServiceKey {
+    static var liveValue: DismissEffect {
         DismissEffect()
     }
 
-    public static var testValue: DismissEffect {
+    static var testValue: DismissEffect {
         DismissEffect()
     }
 }
 
+/// Reports a misconfiguration the runtime detected (for example `.mainActor` work with no `onMainActor:`
+/// handler). The default writes the message to standard error; override `\.runtimeIssue` with
+/// ``withServices(_:operation:)`` to fail tests or route it into your own logging.
+public struct RuntimeIssueReporter: Sendable {
+    private let handler: @Sendable (String) -> Void
+
+    public init(_ handler: @escaping @Sendable (String) -> Void) {
+        self.handler = handler
+    }
+
+    public func callAsFunction(_ message: String) {
+        handler(message)
+    }
+
+    /// Default reporter: prints `Verity runtime issue: <message>` to standard error.
+    public static var standardError: Self {
+        Self { message in
+            FileHandle.standardError.write(Data("Verity runtime issue: \(message)\n".utf8))
+        }
+    }
+}
+
+/// Built-in ``ServiceKey`` for ``RuntimeIssueReporter``.
+public enum RuntimeIssueReporterKey: ServiceKey {
+    public static var liveValue: RuntimeIssueReporter {
+        .standardError
+    }
+}
+
 public extension ServiceValues {
+    var runtimeIssue: RuntimeIssueReporter {
+        get { self[RuntimeIssueReporterKey.self] }
+        set { self[RuntimeIssueReporterKey.self] = newValue }
+    }
+
     var clock: any VerityClock {
         get { self[VerityClockKey.self] }
         set { self[VerityClockKey.self] = newValue }

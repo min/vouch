@@ -507,6 +507,8 @@ struct VerityEdgeCaseCoverageTests {
                     break
                 }
             },
+            // `.branching` work never guesses its outcome: the handler chooses one of the declared outcomes.
+            onBranch: { op in op == .bg ? .done : .uiDone },
             run: { op in
                 if case .bg = op {
                     try await Task.sleep(for: .milliseconds(30))
@@ -544,11 +546,18 @@ struct VerityEdgeCaseCoverageTests {
         vm.cancelAllWork()
         #expect(vm.inFlightWork.isEmpty)
 
-        // Also test mainActor fallback when onMainActor is omitted
-        let fallbackVM = ViewModel(AsyncWorkTestMachine(), run: { _ in })
+        // `.mainActor` work with no `onMainActor:` handler still completes via the background handler,
+        // but the misconfiguration is reported instead of passing silently.
+        let issues = OSAllocatedUnfairLock(initialState: [String]())
+        let fallbackVM = withServices { services in
+            services.runtimeIssue = RuntimeIssueReporter { message in issues.withLock { $0.append(message) } }
+        } operation: {
+            ViewModel(AsyncWorkTestMachine(), run: { _ in })
+        }
         let hf = fallbackVM.send(.runMainActorSimple)
         await hf.wait()
         #expect(fallbackVM.uiRuns == 1)
+        #expect(issues.withLock { $0 }.contains { $0.contains("onMainActor") })
     }
 
     @Test(
@@ -582,7 +591,7 @@ struct VerityEdgeCaseCoverageTests {
             }
             Options(maxStates: 2000, maxDepth: 20, allowCancelRaces: true, strategy: .dfs)
         }
-        #expect(dslResult.passed)
+        #expect(dslResult.passed, "\(dslResult.report)")
         #expect(dslResult.description.contains("PASS"))
 
         // 2. Initial state invariant violation
@@ -603,7 +612,9 @@ struct VerityEdgeCaseCoverageTests {
         let limited = InfiniteGrowthMachine().verify(
             options: VerificationOptions(maxStates: 5, checkLiveness: false)
         )
-        #expect(limited.passed)
+        // A run cut short by `maxStates` is not a proof and must not report `passed`.
+        #expect(!limited.passed)
+        #expect(!limited.isExhaustive)
         #expect(limited.statistics.hitStateLimit)
         #expect(limited.report.contains("maxStates limit"))
 

@@ -4,8 +4,13 @@ import Foundation
 /// with O(1) lookup, update, and removal by `Element.ID`.
 ///
 /// Designed for dynamic `ForEachChild` composition and compact, deterministic state hashing in Verity proofs.
+///
+/// IDs are unique, so the list is deliberately **not** a `MutableCollection`: the standard in-place
+/// algorithms swap elements through a temporarily duplicated slot, which a unique-ID collection cannot
+/// represent. Reorder with ``sort(by:)``, ``reverse()``, ``swapAt(_:_:)``, ``shuffle()``,
+/// ``partition(by:)``, and ``move(fromOffsets:toOffset:)`` instead.
 public struct IdentifiedList<Element: Identifiable & Hashable & Sendable>:
-    RandomAccessCollection, MutableCollection, ExpressibleByArrayLiteral, Hashable, Sendable
+    RandomAccessCollection, ExpressibleByArrayLiteral, Hashable, Sendable
     where Element.ID: Hashable & Sendable {
     public private(set) var ids: [Element.ID] = []
     private var storage: [Element.ID: Element] = [:]
@@ -22,7 +27,7 @@ public struct IdentifiedList<Element: Identifiable & Hashable & Sendable>:
         self.init(elements)
     }
 
-    // MARK: - RandomAccessCollection & MutableCollection
+    // MARK: - RandomAccessCollection
 
     public var startIndex: Int {
         ids.startIndex
@@ -40,6 +45,10 @@ public struct IdentifiedList<Element: Identifiable & Hashable & Sendable>:
         ids.isEmpty
     }
 
+    /// Reads or replaces the element at `position`.
+    ///
+    /// Assigning an element whose ID already lives at another position moves it here and removes the
+    /// other occurrence, so IDs stay unique (the list becomes one element shorter).
     public subscript(position: Int) -> Element {
         get {
             let id = ids[position]
@@ -54,10 +63,11 @@ public struct IdentifiedList<Element: Identifiable & Hashable & Sendable>:
                 storage[oldID] = newValue
             } else {
                 storage.removeValue(forKey: oldID)
-                if storage[newValue.id] != nil {
-                    ids.removeAll { $0 == newValue.id }
-                }
                 ids[position] = newValue.id
+                if storage[newValue.id] != nil,
+                   let duplicate = ids.indices.first(where: { $0 != position && ids[$0] == newValue.id }) {
+                    ids.remove(at: duplicate)
+                }
                 storage[newValue.id] = newValue
             }
         }
@@ -126,6 +136,56 @@ public struct IdentifiedList<Element: Identifiable & Hashable & Sendable>:
             }
         }
         ids = keptIDs
+    }
+
+    // MARK: - Reordering
+
+    /// Exchanges the elements at positions `first` and `second`.
+    public mutating func swapAt(_ first: Int, _ second: Int) {
+        ids.swapAt(first, second)
+    }
+
+    /// Reverses the order of the elements in place.
+    public mutating func reverse() {
+        ids.reverse()
+    }
+
+    /// Sorts the elements in place (stable) using `areInIncreasingOrder`.
+    public mutating func sort(by areInIncreasingOrder: (Element, Element) throws -> Bool) rethrows {
+        ids = try Array(self).sorted(by: areInIncreasingOrder).map(\.id)
+    }
+
+    /// Shuffles the elements in place using the system random number generator.
+    public mutating func shuffle() {
+        ids.shuffle()
+    }
+
+    /// Shuffles the elements in place using `generator`.
+    public mutating func shuffle(using generator: inout some RandomNumberGenerator) {
+        ids.shuffle(using: &generator)
+    }
+
+    /// Reorders the elements so that all those matching `belongsInSecondPartition` come after all those
+    /// that do not, returning the index of the first element in the second partition.
+    @discardableResult
+    public mutating func partition(by belongsInSecondPartition: (Element) throws -> Bool) rethrows -> Int {
+        var elements = Array(self)
+        let pivot = try elements.partition(by: belongsInSecondPartition)
+        ids = elements.map(\.id)
+        return pivot
+    }
+
+    /// Moves the elements at `source` so they start at `destination` (an offset in the list *before*
+    /// the move), matching the semantics of SwiftUI's `onMove` / `move(fromOffsets:toOffset:)`.
+    public mutating func move(fromOffsets source: IndexSet, toOffset destination: Int) {
+        let moving = source.map { ids[$0] }
+        let insertionIndex = destination - source.count(in: 0..<destination)
+        var remaining = ids
+        for index in source.reversed() {
+            remaining.remove(at: index)
+        }
+        remaining.insert(contentsOf: moving, at: insertionIndex)
+        ids = remaining
     }
 
     // MARK: - Deterministic Equatable & Hashable

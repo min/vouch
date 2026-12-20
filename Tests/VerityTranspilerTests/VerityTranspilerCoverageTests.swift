@@ -89,7 +89,12 @@ struct VerityTranspilerCoverageTests {
             options: ModelCheckOptions(maxStates: 500, checkDeadlock: false)
         )
         let res = try checker.check()
-        #expect(res.passed)
+        // `items` grows without bound, so 500 states cannot exhaust the space: a truncated run is INCOMPLETE,
+        // never a pass (this expectation used to be `res.passed`, which only held because truncation was silent).
+        #expect(!res.passed)
+        #expect(res.outcome == .incomplete)
+        #expect(res.statistics.hitStateLimit)
+        #expect(res.counterexample == nil)
 
         // Exercise remaining parser constructs: static, nested enum, typed params, closures, try, parens-free trailing
         // closure
@@ -213,7 +218,11 @@ struct VerityTranspilerCoverageTests {
             config: out.config,
             options: ModelCheckOptions(maxStates: 300, checkDeadlock: false)
         ).check()
-        #expect(res.passed)
+        // `count` is unbounded when `resetStrong` is never scheduled, so this run is truncated: INCOMPLETE, not a
+        // pass (the old `res.passed` expectation only held because truncation was reported as success).
+        #expect(res.outcome == .incomplete)
+        #expect(res.statistics.hitStateLimit)
+        #expect(res.counterexample == nil)
 
         // Direct ActorSplitter helper checks (nested switch / either / return await detection)
         _ = ActorSplitter()

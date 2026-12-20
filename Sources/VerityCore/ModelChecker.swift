@@ -73,21 +73,42 @@ public struct ModelCheckStatistics: Sendable, Equatable {
     public let transitionsExplored: Int
     public let maxDepthReached: Int
     public let durationSeconds: Double
+    /// `true` when exploration stopped because `maxStates` was reached (the state space was NOT fully explored).
     public let hitStateLimit: Bool
+    /// `true` when at least one state at `maxDepth` was left unexpanded (the state space was NOT fully explored).
+    public let hitDepthLimit: Bool
 
     public init(
         distinctStates: Int,
         transitionsExplored: Int,
         maxDepthReached: Int,
         durationSeconds: Double,
-        hitStateLimit: Bool
+        hitStateLimit: Bool,
+        hitDepthLimit: Bool = false
     ) {
         self.distinctStates = distinctStates
         self.transitionsExplored = transitionsExplored
         self.maxDepthReached = maxDepthReached
         self.durationSeconds = durationSeconds
         self.hitStateLimit = hitStateLimit
+        self.hitDepthLimit = hitDepthLimit
     }
+
+    /// `false` when any exploration bound cut the search short, so nothing was proved about the unexplored part.
+    public var isComplete: Bool {
+        !hitStateLimit && !hitDepthLimit
+    }
+}
+
+/// Three-way verdict of a model-checking run. A truncated run is never a pass.
+public enum ModelCheckOutcome: String, Sendable, Equatable, Codable {
+    /// Every reachable state was explored and no property was violated.
+    case passed
+    /// A property was violated (see `counterexample`).
+    case failed
+    /// Exploration was cut short by `maxStates` / `maxDepth` before any violation was found. Nothing is proved,
+    /// and temporal properties were not checked.
+    case incomplete
 }
 
 public struct ActionCoverageEntry: Sendable, Equatable {
@@ -139,6 +160,17 @@ public struct ModelCheckResult: Sendable, Equatable {
         self.counterexample = counterexample
         self.statistics = statistics
         self.coverage = coverage
+    }
+
+    /// `false` when an exploration bound (`maxStates` / `maxDepth`) truncated the search.
+    public var isComplete: Bool {
+        statistics.isComplete
+    }
+
+    public var outcome: ModelCheckOutcome {
+        if counterexample != nil { return .failed }
+        if !isComplete { return .incomplete }
+        return passed ? .passed : .failed
     }
 }
 
@@ -262,6 +294,20 @@ public struct TLAModelChecker: Sendable {
 
         for initState in initialStates {
             guard try satisfiesConstraints(initState, constraints: constraints, evaluator: evaluator) else {
+                // Like TLC, an initial state outside the CONSTRAINT is not explored, but invariants are
+                // still checked on it.
+                if let violated = try checkInvariants(initState, invariants: invariants, evaluator: evaluator) {
+                    return ModelCheckResult(
+                        passed: false,
+                        counterexample: Counterexample(
+                            kind: .invariant, propertyName: violated,
+                            steps: [TraceStep(stepIndex: 0, action: "Init", state: initState)]
+                        ),
+                        statistics: makeStats(
+                            graph: graph, transitions: 0, maxDepth: 0, start: startTime, hitLimit: false
+                        )
+                    )
+                }
                 continue
             }
             let (id, inserted) = graph.intern(initState, depth: 0)
@@ -285,6 +331,12 @@ public struct TLAModelChecker: Sendable {
         var transitionsExplored = 0
         var maxDepthReached = 0
         var hitLimit = false
+        // States left unexpanded because they sit at `maxDepth` (non-empty => the run is incomplete).
+        var depthCutIds: Set<Int> = []
+        // Only DFS can first reach a state by a non-shortest path; with a depth bound such states must be
+        // re-expanded when a shorter path is found, otherwise states within the bound are silently skipped.
+        let trackMinDepth = options.strategy == .dfs && options.maxDepth != nil
+        var expandedIds: Set<Int> = []
         let needFullGraph = options.checkLiveness && !config.properties.isEmpty
         var actionHits: [String: Int] = [:]
         // Seed known top-level action names from `Next` disjuncts so dead (0-hit) actions are detected
@@ -304,8 +356,12 @@ public struct TLAModelChecker: Sendable {
             let curDepth = graph.depth[currentId]
             if curDepth > maxDepthReached { maxDepthReached = curDepth }
             if let limitDepth = options.maxDepth, curDepth >= limitDepth {
+                depthCutIds.insert(currentId)
                 continue
             }
+            depthCutIds.remove(currentId)
+            // A re-expansion (DFS found a shorter path) only propagates depths; it must not double-count.
+            let isReexpansion = trackMinDepth && !expandedIds.insert(currentId).inserted
 
             let currentState = graph.states[currentId]
             let transitions = try evaluator.enumerateTransitions(actionExpr: resolved.nextExpr, from: currentState)
@@ -325,7 +381,37 @@ public struct TLAModelChecker: Sendable {
 
             for t in transitions {
                 guard try satisfiesConstraints(t.nextState, constraints: constraints, evaluator: evaluator) else {
+                    // Like TLC, a successor that violates a state CONSTRAINT is not explored further, but invariants
+                    // are still checked on it: the constraint bounds the search, it does not excuse a violation.
+                    if !isReexpansion, graph.stateToId[t.nextState] == nil,
+                       let violated = try checkInvariants(t.nextState, invariants: invariants, evaluator: evaluator) {
+                        var trace = graph.reconstructTrace(to: currentId)
+                        trace.append(TraceStep(stepIndex: trace.count, action: t.action, state: t.nextState))
+                        return ModelCheckResult(
+                            passed: false,
+                            counterexample: Counterexample(kind: .invariant, propertyName: violated, steps: trace),
+                            statistics: makeStats(
+                                graph: graph, transitions: transitionsExplored,
+                                maxDepth: max(maxDepthReached, curDepth + 1), start: startTime, hitLimit: false
+                            ),
+                            coverage: makeCoverage(actionHits: actionHits, totalTransitions: transitionsExplored)
+                        )
+                    }
                     continue
+                }
+                if isReexpansion {
+                    if let knownId = graph.stateToId[t.nextState], curDepth + 1 < graph.depth[knownId] {
+                        graph.depth[knownId] = curDepth + 1
+                        graph.parent[knownId] = (from: currentId, action: t.action)
+                        frontier.append(knownId)
+                    }
+                    continue
+                }
+                // Stop only when a state BEYOND the limit would be added, so a space of exactly `maxStates` states
+                // is still reported as fully explored.
+                if graph.stateToId[t.nextState] == nil, graph.states.count >= options.maxStates {
+                    hitLimit = true
+                    break
                 }
                 transitionsExplored += 1
                 actionHits[t.action, default: 0] += 1
@@ -343,6 +429,12 @@ public struct TLAModelChecker: Sendable {
                 if needFullGraph {
                     graph.edges[currentId].append((action: t.action, target: nextId))
                 }
+                if trackMinDepth, !inserted, curDepth + 1 < graph.depth[nextId] {
+                    // Shorter path to an already-known state: record it and (re-)expand from the smaller depth.
+                    graph.depth[nextId] = curDepth + 1
+                    graph.parent[nextId] = (from: currentId, action: t.action)
+                    frontier.append(nextId)
+                }
 
                 if inserted {
                     if let violated = try checkInvariants(t.nextState, invariants: invariants, evaluator: evaluator) {
@@ -358,10 +450,6 @@ public struct TLAModelChecker: Sendable {
                         )
                     }
 
-                    if graph.states.count >= options.maxStates {
-                        hitLimit = true
-                        break
-                    }
                     frontier.append(nextId)
                 }
             }
@@ -369,8 +457,11 @@ public struct TLAModelChecker: Sendable {
             if hitLimit { break }
         }
 
-        // Liveness & temporal property checking on the completed state graph
-        if needFullGraph, !hitLimit {
+        let hitDepthLimit = !depthCutIds.isEmpty
+
+        // Liveness & temporal property checking needs the COMPLETE state graph: on a truncated graph a cut-off state
+        // looks terminal and unexplored cycles are invisible, so both false passes and false alarms are possible.
+        if needFullGraph, !hitLimit, !hitDepthLimit {
             let livenessChecker = TLALivenessChecker(
                 module: module,
                 evaluator: evaluator,
@@ -395,12 +486,13 @@ public struct TLAModelChecker: Sendable {
             }
         }
 
+        // A truncated search proves nothing about the unexplored states: report it as incomplete, never as a pass.
         return ModelCheckResult(
-            passed: true,
+            passed: !hitLimit && !hitDepthLimit,
             counterexample: nil,
             statistics: makeStats(
                 graph: graph, transitions: transitionsExplored, maxDepth: maxDepthReached, start: startTime,
-                hitLimit: hitLimit
+                hitLimit: hitLimit, hitDepthLimit: hitDepthLimit
             ),
             coverage: makeCoverage(actionHits: actionHits, totalTransitions: transitionsExplored)
         )
@@ -436,14 +528,16 @@ public struct TLAModelChecker: Sendable {
         transitions: Int,
         maxDepth: Int,
         start: Date,
-        hitLimit: Bool
+        hitLimit: Bool,
+        hitDepthLimit: Bool = false
     ) -> ModelCheckStatistics {
         ModelCheckStatistics(
             distinctStates: graph.states.count,
             transitionsExplored: transitions,
             maxDepthReached: maxDepth,
             durationSeconds: Date().timeIntervalSince(start),
-            hitStateLimit: hitLimit
+            hitStateLimit: hitLimit,
+            hitDepthLimit: hitDepthLimit
         )
     }
 

@@ -144,7 +144,10 @@ struct VerityCheckerCoverageTests {
             model: GrowingModel(),
             options: ModelCheckOptions(maxStates: 4, checkDeadlock: false, checkLiveness: false)
         ).check()
-        #expect(limitRes.passed)
+        // A run cut short by `maxStates` is not a proof and must not report `passed`.
+        #expect(!limitRes.passed)
+        #expect(limitRes.counterexample == nil)
+        #expect(limitRes.boundsHit == [.maxStates(4)])
         #expect(limitRes.statistics.hitStateLimit)
 
         struct CycleModel: TLAModel {

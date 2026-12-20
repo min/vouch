@@ -1,6 +1,5 @@
 import Foundation
 import Observation
-import os
 
 #if canImport(SwiftUI)
     import SwiftUI
@@ -10,9 +9,19 @@ import os
 /// (e.g., progress updates, streaming chunks, completion) back onto the `ViewModel`'s `@MainActor`.
 public struct IntentSink<Intent: Sendable>: Sendable {
     private let _send: @Sendable (Intent) async -> Void
+    private let _finish: (@Sendable (Intent) async -> Void)?
 
     public init(_ send: @escaping @Sendable (Intent) async -> Void) {
         _send = send
+        _finish = nil
+    }
+
+    init(
+        send: @escaping @Sendable (Intent) async -> Void,
+        finish: @escaping @Sendable (Intent) async -> Void
+    ) {
+        _send = send
+        _finish = finish
     }
 
     /// Delivers `intent` to the `ViewModel` on `@MainActor` unless the calling `Task` was cancelled.
@@ -20,13 +29,23 @@ public struct IntentSink<Intent: Sendable>: Sendable {
         guard !Task.isCancelled else { return }
         await _send(intent)
     }
+
+    /// Delivers `intent` as this work item's **final** outcome.
+    ///
+    /// The work is marked finished in the same `@MainActor` turn that dispatches `intent`, so once the
+    /// outcome has been applied a later `cancel(_:)` can no longer find the work or dispatch its
+    /// `cancellationIntent`. Anything sent through this sink afterwards is dropped.
+    public func finish(with intent: Intent) async {
+        guard !Task.isCancelled else { return }
+        await (_finish ?? _send)(intent)
+    }
 }
 
 /// Auto-cancelling subscription token returned by `ViewModel.observe(...)` and `ScopedViewModel.observe(...)`.
 /// Ideal for `UIViewController` and `UIView`: cancels automatically when deallocated or when `.cancel()` is called.
 public final class ObservationToken: Hashable, Sendable {
     public let id = UUID()
-    private let cancelled = OSAllocatedUnfairLock(initialState: false)
+    private let cancelled = Locked(false)
     private let onCancel: @Sendable () -> Void
 
     init(onCancel: @escaping @Sendable () -> Void) {
@@ -159,9 +178,23 @@ public final class ViewModel<M: StateMachine>: Observable {
 
     private let clock: any VerityClock
 
+    /// Services captured when the `ViewModel` was created; re-established inside every work task
+    /// (layered under whatever `withServices` overrides are active at `send` time).
+    private let baseServices: ServiceValues
+
+    /// Key paths `@ObservableState` tracks per field. Every other key path (computed properties,
+    /// `@ProofIgnored` / `@SharedValue` fields) falls back to whole-state observation.
+    private let trackedFieldPaths: Set<AnyKeyPath>
+
     private var runningTasks: [UUID: RunningTask] = [:]
 
     private var observers: [UUID: @MainActor (M.State) -> Void] = [:]
+
+    /// Invoked when the `ViewModel` is deallocated so derived `AsyncStream`s can finish.
+    private var finishHandlers: [UUID: @Sendable () -> Void] = [:]
+
+    private let sharedBoxInbox = SharedBoxInbox()
+    private let sharedBoxRegistration = Locked<UUID?>(nil)
 
     private var streamContinuations: [UUID: AsyncStream<M.State>.Continuation] = [:]
 
@@ -180,14 +213,16 @@ public final class ViewModel<M: StateMachine>: Observable {
         self.machine = machine
         self._state = machine.initialState
         self.clock = clock ?? ServiceValues.current.clock
+        self.baseServices = ServiceValues.current
+        self.trackedFieldPaths = Self.trackedFieldPaths()
         self.workRunner = { work, send in
             if let intent = await workHandler(work) {
-                await send(intent)
+                await send.finish(with: intent)
             }
         }
         self.mainActorRunner = onMainActor
         self.onInvariantViolation = onInvariantViolation
-        self.checkRuntimeInvariants()
+        self.finishInit()
     }
 
     /// Creates a `ViewModel` with a streaming work handler capable of emitting multiple intents
@@ -202,10 +237,12 @@ public final class ViewModel<M: StateMachine>: Observable {
         self.machine = machine
         self._state = machine.initialState
         self.clock = clock ?? ServiceValues.current.clock
+        self.baseServices = ServiceValues.current
+        self.trackedFieldPaths = Self.trackedFieldPaths()
         self.workRunner = workHandler
         self.mainActorRunner = onMainActor
         self.onInvariantViolation = onInvariantViolation
-        self.checkRuntimeInvariants()
+        self.finishInit()
     }
 
     /// Creates a `ViewModel` for a synchronous `StateMachine` with no async work (`Work == Never`).
@@ -217,51 +254,78 @@ public final class ViewModel<M: StateMachine>: Observable {
         self.machine = machine
         self._state = machine.initialState
         self.clock = clock ?? ServiceValues.current.clock
+        self.baseServices = ServiceValues.current
+        self.trackedFieldPaths = Self.trackedFieldPaths()
         self.workRunner = nil
         self.mainActorRunner = nil
         self.onInvariantViolation = onInvariantViolation
-        self.checkRuntimeInvariants()
+        self.finishInit()
     }
 
     /// Creates a `ViewModel` for a `StateMachine` using self-describing `AsyncWork<Operation, Intent>`.
     /// Automatically dispatches `onSuccess` when `run(operation)` returns normally, `onFailure` when it throws,
     /// `onComplete` for `.run(...)` items, and routes `.stream(...)` items to `onStream` — eliminating `do / catch`
     /// boilerplate. Defaults `clock` to `@Service(\.clock)` (`ServiceValues.current.clock`).
+    ///
+    /// - Parameters:
+    ///   - onMainActor: Runs work whose executor is `.mainActor`. Required when the machine uses
+    ///     `.mainActor` work: without it the runtime reports an issue and uses `run` off the main actor.
+    ///   - onBranch: Chooses the outcome of `.branching(...)` work. It performs the operation and returns
+    ///     which of the declared outcomes happened (or `nil` to deliver nothing). Required whenever a
+    ///     `.branching` item declares more than one outcome — the runtime never guesses.
     public init<Operation: Hashable & Sendable>(
         _ machine: M,
         clock: (any VerityClock)? = nil,
         onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
         onMainActor: (@MainActor (Operation) async throws -> Void)? = nil,
         onStream: (@Sendable (Operation, IntentSink<M.Intent>) async -> Void)? = nil,
+        onBranch: (@Sendable (Operation) async -> M.Intent?)? = nil,
         run operationHandler: @escaping @Sendable (Operation) async throws -> Void
     ) where M.Work == AsyncWork<Operation, M.Intent> {
         self.machine = machine
         self._state = machine.initialState
         self.clock = clock ?? ServiceValues.current.clock
+        self.baseServices = ServiceValues.current
+        self.trackedFieldPaths = Self.trackedFieldPaths()
         self.onInvariantViolation = onInvariantViolation
+        let reportIssue = ServiceValues.current.runtimeIssue
+        typealias BranchDelivery = @Sendable (M.Work, [M.Intent], IntentSink<M.Intent>) async -> Void
+        let deliverBranch: BranchDelivery = { work, outcomes, send in
+            if let onBranch {
+                guard let chosen = await onBranch(work.operation) else { return }
+                if !outcomes.contains(chosen) {
+                    reportIssue(
+                        "onBranch returned \(chosen) for \(work.operation), which is not one of its declared "
+                            + "outcomes \(outcomes); proofs did not explore this completion."
+                    )
+                }
+                await send.finish(with: chosen)
+            } else if outcomes.count == 1 {
+                await send.finish(with: outcomes[0])
+            } else {
+                reportIssue(
+                    "Branching work \(work.operation) declares \(outcomes.count) outcomes but the ViewModel "
+                        + "has no onBranch: handler to choose one; no outcome was delivered."
+                )
+            }
+        }
         self.workRunner = { work, send in
             switch work.kind {
             case .run(let onComplete):
                 try? await operationHandler(work.operation)
-                if !Task.isCancelled {
-                    await send(onComplete)
-                }
+                await send.finish(with: onComplete)
             case .throwing(let onSuccess, let onFailure):
                 do {
                     try await operationHandler(work.operation)
-                    if !Task.isCancelled {
-                        await send(onSuccess)
-                    }
+                    await send.finish(with: onSuccess)
                 } catch {
-                    if !Task.isCancelled {
-                        await send(onFailure)
-                    }
+                    await send.finish(with: onFailure)
                 }
             case .branching(let outcomes):
-                try? await operationHandler(work.operation)
-                if !Task.isCancelled, let first = outcomes.first {
-                    await send(first)
+                if onBranch == nil {
+                    try? await operationHandler(work.operation)
                 }
+                await deliverBranch(work, outcomes, send)
             case .stream:
                 if let onStream {
                     await onStream(work.operation, send)
@@ -275,25 +339,19 @@ public final class ViewModel<M: StateMachine>: Observable {
                 switch work.kind {
                 case .run(let onComplete):
                     try? await onMainActor(work.operation)
-                    if !Task.isCancelled {
-                        await send(onComplete)
-                    }
+                    await send.finish(with: onComplete)
                 case .throwing(let onSuccess, let onFailure):
                     do {
                         try await onMainActor(work.operation)
-                        if !Task.isCancelled {
-                            await send(onSuccess)
-                        }
+                        await send.finish(with: onSuccess)
                     } catch {
-                        if !Task.isCancelled {
-                            await send(onFailure)
-                        }
+                        await send.finish(with: onFailure)
                     }
                 case .branching(let outcomes):
-                    try? await onMainActor(work.operation)
-                    if !Task.isCancelled, let first = outcomes.first {
-                        await send(first)
+                    if onBranch == nil {
+                        try? await onMainActor(work.operation)
                     }
+                    await deliverBranch(work, outcomes, send)
                 case .stream:
                     if let onStream {
                         await onStream(work.operation, send)
@@ -305,7 +363,7 @@ public final class ViewModel<M: StateMachine>: Observable {
         } else {
             self.mainActorRunner = nil
         }
-        self.checkRuntimeInvariants()
+        self.finishInit()
     }
 
     deinit {
@@ -315,13 +373,21 @@ public final class ViewModel<M: StateMachine>: Observable {
         for cont in streamContinuations.values {
             cont.finish()
         }
+        for finish in finishHandlers.values {
+            finish()
+        }
+        if let registration = sharedBoxRegistration.withLock({ $0 }) {
+            SharedBoxChangeCenter.unregister(registration)
+        }
     }
 
     /// Direct read access to `state` properties (e.g. `viewModel.phase`).
     /// When `M.State` conforms to ``FieldObservableState`` (via `@ObservableState`), SwiftUI tracks
     /// this specific field key path so unrelated mutations do not invalidate the reading view.
+    /// Key paths the macro does not track per field — computed properties and `@ProofIgnored` /
+    /// `@SharedValue` fields — are observed through the whole state, so they never go stale.
     public subscript<Value>(dynamicMember keyPath: KeyPath<M.State, Value>) -> Value {
-        if M.State.self is any FieldObservableState.Type {
+        if trackedFieldPaths.contains(keyPath) {
             observationRegistrar.access(self, keyPath: (\ViewModel<M>.state).appending(path: keyPath))
         } else {
             observationRegistrar.access(self, keyPath: \.state)
@@ -374,21 +440,23 @@ public final class ViewModel<M: StateMachine>: Observable {
         var nextState = _state
         let spawnedWork = machine.reduce(&nextState, intent: intent)
         commitState(from: previousState, to: nextState)
+        // Drain box notifications now: every write up to this point is already visible in `nextState`.
+        let changedBoxes = sharedBoxChanges(in: nextState)
         checkRuntimeInvariants()
 
-        // Cancel any in-flight tasks matching `shouldCancel` or `SelfDescribingWork.cancelsSameGroupOnSpawn`
-        // before launching newly spawned work or notifying observers.
+        // Cancel any in-flight tasks matching `shouldCancel` or a superseding cancellation group
+        // (`WorkMetadata.cancelsPreviousInGroup`) before launching newly spawned work or notifying observers.
+        // Metadata comes from the machine, so it survives composition into a parent `Work` enum.
         let cancelGroupsToSupersede: Set<String> = Set(
             spawnedWork.compactMap { item in
-                guard let sd = item as? any SelfDescribingWork, sd.cancelsSameGroupOnSpawn else { return nil }
-                return sd.autoCancelGroup
+                let metadata = machine.workMetadata(for: item)
+                return metadata.cancelsPreviousInGroup ? metadata.cancelGroup : nil
             }
         )
         let idsToCancel = runningTasks.compactMap { id, entry -> UUID? in
-            if machine.shouldCancel(entry.work, on: intent, state: state) { return id }
+            if machine.shouldCancel(entry.work, on: intent, state: _state) { return id }
             if !cancelGroupsToSupersede.isEmpty,
-               let sd = entry.work as? any SelfDescribingWork,
-               let grp = sd.autoCancelGroup,
+               let grp = machine.workMetadata(for: entry.work).cancelGroup,
                cancelGroupsToSupersede.contains(grp) {
                 return id
             }
@@ -405,9 +473,29 @@ public final class ViewModel<M: StateMachine>: Observable {
             launch(item, intentID: intentID, originIntent: intent)
         }
 
-        if nextState != previousState {
-            notifyObservers(nextState)
+        // `==` is proof identity: `@ProofIgnored` payloads and box-backed `@SharedValue`s are invisible
+        // to it, so also check what observers would actually render differently.
+        if nextState != previousState
+            || !changedBoxes.isEmpty
+            || PresentationDiff.differs(previousState, nextState) {
+            notifyObservers(nextState, changedBoxes: changedBoxes)
         }
+    }
+
+    /// Consumes pending ``SharedBox`` change notifications, returning them when one is embedded in `state`.
+    private func sharedBoxChanges(in state: M.State) -> Set<ObjectIdentifier> {
+        let changed = sharedBoxInbox.take()
+        guard !changed.isEmpty, PresentationDiff.containsSharedBox(state, in: changed) else { return [] }
+        return changed
+    }
+
+    /// Called (on `@MainActor`) after a ``SharedBox`` was written outside this `ViewModel`'s own dispatch.
+    private func drainSharedBoxChanges() {
+        let changedBoxes = sharedBoxChanges(in: _state)
+        guard !changedBoxes.isEmpty else { return }
+        // Box-backed fields read through to the box, so the state is already current: re-announce it.
+        observationRegistrar.withMutation(of: self, keyPath: \.state) {}
+        notifyObservers(_state, changedBoxes: changedBoxes)
     }
 
     /// Cancels all in-flight work spawned by the dispatch corresponding to `handle`.
@@ -472,15 +560,29 @@ public final class ViewModel<M: StateMachine>: Observable {
         deliverInitial: Bool = true,
         _ handler: @escaping @MainActor (M.State) -> Void
     ) -> ObservationToken {
+        observe(deliverInitial: deliverInitial, onFinish: nil, handler)
+    }
+
+    /// Core observation primitive. `onFinish` runs when this `ViewModel` is deallocated, letting
+    /// derived `AsyncStream`s (such as `ScopedViewModel.states`) terminate instead of hanging.
+    func observe(
+        deliverInitial: Bool,
+        onFinish: (@Sendable () -> Void)?,
+        _ handler: @escaping @MainActor (M.State) -> Void
+    ) -> ObservationToken {
         let observerID = UUID()
         let token = ObservationToken { [weak self] in
             Task { @MainActor [weak self] in
                 self?.observers.removeValue(forKey: observerID)
+                self?.finishHandlers.removeValue(forKey: observerID)
             }
         }
         observers[observerID] = { [weak token] newState in
             guard let token, !token.isCancelled else { return }
             handler(newState)
+        }
+        if let onFinish {
+            finishHandlers[observerID] = onFinish
         }
         if deliverInitial {
             handler(state)
@@ -496,13 +598,22 @@ public final class ViewModel<M: StateMachine>: Observable {
         deliverInitial: Bool = true,
         _ handler: @escaping @MainActor (Slice) -> Void
     ) -> ObservationToken {
+        observe(keyPath, deliverInitial: deliverInitial, onFinish: nil, handler)
+    }
+
+    func observe<Slice: Equatable>(
+        _ keyPath: KeyPath<M.State, Slice>,
+        deliverInitial: Bool,
+        onFinish: (@Sendable () -> Void)?,
+        _ handler: @escaping @MainActor (Slice) -> Void
+    ) -> ObservationToken {
         var lastValue: Slice?
         if !deliverInitial {
             lastValue = state[keyPath: keyPath]
         }
-        return observe(deliverInitial: deliverInitial) { newState in
+        return observe(deliverInitial: deliverInitial, onFinish: onFinish) { newState in
             let nextSlice = newState[keyPath: keyPath]
-            if lastValue != nextSlice {
+            if !PresentationContext.isUnchanged(lastValue, nextSlice) {
                 lastValue = nextSlice
                 handler(nextSlice)
             }
@@ -541,16 +652,20 @@ public final class ViewModel<M: StateMachine>: Observable {
     /// Creates a focused child projection for a SwiftUI subview, `UIView`, or child `UIViewController`.
     /// Reads track the parent `ViewModel`'s `@Observable` state with zero state duplication,
     /// and `send` / `cancel` / `observe` / `states` forward seamlessly to the parent.
+    ///
+    /// The projection holds the parent weakly. If the parent is deallocated first, reads return the last
+    /// state the projection saw, `send` / `cancel` become no-ops, and `states` finishes.
     public func scope<ChildState: Hashable & Sendable, ChildIntent: Hashable & Sendable>(
         state statePath: KeyPath<M.State, ChildState>,
         intent embedIntent: @escaping @Sendable (ChildIntent) -> M.Intent
     ) -> ScopedViewModel<ChildState, ChildIntent> {
-        ScopedViewModel(
+        let cache = StateCache(_state[keyPath: statePath])
+        return ScopedViewModel(
             getState: { [weak self] in
-                guard let self else {
-                    fatalError("Parent ViewModel was deallocated while ScopedViewModel was accessed")
+                if let self {
+                    cache.last = self.state[keyPath: statePath]
                 }
-                return self.state[keyPath: statePath]
+                return cache.last
             },
             send: { [weak self] childIntent in
                 guard let self else {
@@ -561,16 +676,27 @@ public final class ViewModel<M: StateMachine>: Observable {
             cancel: { [weak self] childIntent in
                 self?.cancel(embedIntent(childIntent))
             },
-            observe: { [weak self] deliverInitial, handler in
-                guard let self else { return ObservationToken {} }
-                return self.observe(statePath, deliverInitial: deliverInitial, handler)
+            observe: { [weak self] deliverInitial, onFinish, handler in
+                guard let self else {
+                    if deliverInitial { handler(cache.last) }
+                    onFinish?()
+                    return ObservationToken {}
+                }
+                return self.observe(statePath, deliverInitial: deliverInitial, onFinish: onFinish) { child in
+                    cache.last = child
+                    handler(child)
+                }
             }
         )
     }
 
     // MARK: - Internal Helpers
 
-    private func notifyObservers(_ newState: M.State) {
+    private func notifyObservers(_ newState: M.State, changedBoxes: Set<ObjectIdentifier>) {
+        // Slice observers consult this to avoid deduplicating a slice whose shared box just changed.
+        let outerChangedBoxes = PresentationContext.changedBoxes
+        PresentationContext.changedBoxes = changedBoxes
+        defer { PresentationContext.changedBoxes = outerChangedBoxes }
         let activeObservers = Array(observers.values)
         for notify in activeObservers {
             notify(newState)
@@ -581,14 +707,16 @@ public final class ViewModel<M: StateMachine>: Observable {
     }
 
     private func cancelIntent(id intentID: UUID, originIntent: M.Intent) {
-        let removedPending = pendingDispatches.contains { $0.intentID == intentID }
-        if removedPending {
+        // An intent still queued behind a reentrant dispatch was never reduced: drop it without a
+        // `cancellationIntent`, because there is no state change or work to roll back.
+        if pendingDispatches.contains(where: { $0.intentID == intentID }) {
             pendingDispatches.removeAll { $0.intentID == intentID }
+            return
         }
         let idsToCancel = runningTasks.compactMap { taskID, entry -> UUID? in
             entry.intentID == intentID ? taskID : nil
         }
-        guard removedPending || !idsToCancel.isEmpty else { return }
+        guard !idsToCancel.isEmpty else { return }
 
         for taskID in idsToCancel {
             runningTasks.removeValue(forKey: taskID)?.task.cancel()
@@ -615,12 +743,23 @@ public final class ViewModel<M: StateMachine>: Observable {
         let taskID = UUID()
         let executor = machine.executor(for: work)
 
-        let sink = IntentSink<M.Intent> { [weak self] intent in
-            await MainActor.run { [weak self] in
-                guard let self, self.runningTasks[taskID] != nil else { return }
-                self.send(intent)
+        let sink = IntentSink<M.Intent>(
+            send: { [weak self] intent in
+                await MainActor.run { [weak self] in
+                    guard let self, self.runningTasks[taskID] != nil else { return }
+                    self.send(intent)
+                }
+            },
+            finish: { [weak self] intent in
+                await MainActor.run { [weak self] in
+                    // Deregister and deliver in one `@MainActor` turn: once the outcome is applied,
+                    // `cancel(_:)` can no longer find this work or dispatch its `cancellationIntent`.
+                    guard let self, self.runningTasks.removeValue(forKey: taskID) != nil else { return }
+                    self.refreshInFlightSet()
+                    self.send(intent)
+                }
             }
-        }
+        )
 
         let finish: @Sendable () async -> Void = { [weak self] in
             await MainActor.run { [weak self] in
@@ -631,41 +770,51 @@ public final class ViewModel<M: StateMachine>: Observable {
         }
 
         let task: Task<Void, Never>
-        let debounce = (work as? any SelfDescribingWork)?.debounceDuration
+        let debounce = machine.workMetadata(for: work).debounce
         let activeClock = clock
+        // `Task.detached` drops task-locals, so carry `withServices` overrides into the work task.
+        let services = baseServices.merging(ServiceValues.current)
         switch executor {
         case .background(let priority):
             // Detached task guarantees execution OFF @MainActor even under Swift 6.2 approachable concurrency.
             task = Task.detached(priority: priority) {
-                if let debounce, debounce > .zero {
-                    do {
-                        try await activeClock.sleep(for: debounce)
-                    } catch {
-                        await finish()
-                        return
+                await ServiceValues.$current.withValue(services) {
+                    if let debounce, debounce > .zero {
+                        do {
+                            try await activeClock.sleep(for: debounce)
+                        } catch {
+                            return
+                        }
                     }
-                }
-                if !Task.isCancelled {
-                    await runner(work, sink)
+                    if !Task.isCancelled {
+                        await runner(work, sink)
+                    }
                 }
                 await finish()
             }
         case .mainActor:
             let uiRunner = mainActorRunner
+            if uiRunner == nil {
+                services.runtimeIssue(
+                    "Work \(work) asks for the .mainActor executor, but the ViewModel has no onMainActor: "
+                        + "handler; it ran on the background handler instead."
+                )
+            }
             task = Task { @MainActor in
-                if let debounce, debounce > .zero {
-                    do {
-                        try await activeClock.sleep(for: debounce)
-                    } catch {
-                        await finish()
-                        return
+                await ServiceValues.$current.withValue(services) {
+                    if let debounce, debounce > .zero {
+                        do {
+                            try await activeClock.sleep(for: debounce)
+                        } catch {
+                            return
+                        }
                     }
-                }
-                if !Task.isCancelled {
-                    if let uiRunner {
-                        await uiRunner(work, sink)
-                    } else {
-                        await runner(work, sink)
+                    if !Task.isCancelled {
+                        if let uiRunner {
+                            await uiRunner(work, sink)
+                        } else {
+                            await runner(work, sink)
+                        }
                     }
                 }
                 await finish()
@@ -724,6 +873,25 @@ public final class ViewModel<M: StateMachine>: Observable {
         }
     }
 
+    private static func trackedFieldPaths() -> Set<AnyKeyPath> {
+        guard let fieldObservable = M.State.self as? any FieldObservableState.Type else { return [] }
+        return fieldObservable.erasedObservableFieldKeyPaths
+    }
+
+    /// Shared tail of every initializer: validates the initial state and starts listening for
+    /// ``SharedBox`` writes made outside this `ViewModel`'s own dispatches.
+    private func finishInit() {
+        checkRuntimeInvariants()
+        let inbox = sharedBoxInbox
+        let registration = SharedBoxChangeCenter.register { [weak self] box in
+            guard inbox.add(box) else { return }
+            Task { @MainActor [weak self] in
+                self?.drainSharedBoxChanges()
+            }
+        }
+        sharedBoxRegistration.withLock { $0 = registration }
+    }
+
     private func checkRuntimeInvariants() {
         guard let onInvariantViolation else { return }
         for inv in machine.invariants where !inv.check(state) {
@@ -732,22 +900,70 @@ public final class ViewModel<M: StateMachine>: Observable {
     }
 }
 
+/// Last value a projection saw, so reads stay safe after its source disappears.
+@MainActor
+final class StateCache<Value> {
+    var last: Value
+    init(_ value: Value) {
+        last = value
+    }
+}
+
+/// Coalesces ``SharedBox`` change notifications arriving from any thread for one `ViewModel`.
+final class SharedBoxInbox: Sendable {
+    private struct Storage: Sendable {
+        var pending: Set<ObjectIdentifier> = []
+        var isDrainScheduled = false
+    }
+
+    private let storage = Locked(Storage())
+
+    /// Records a changed box. Returns `true` when the caller must schedule a drain.
+    func add(_ box: ObjectIdentifier) -> Bool {
+        storage.withLock { storage in
+            storage.pending.insert(box)
+            if storage.isDrainScheduled { return false }
+            storage.isDrainScheduled = true
+            return true
+        }
+    }
+
+    /// Removes and returns every pending box identity.
+    func take() -> Set<ObjectIdentifier> {
+        storage.withLock { storage in
+            let pending = storage.pending
+            storage.pending = []
+            storage.isDrainScheduled = false
+            return pending
+        }
+    }
+}
+
 /// Focused `@MainActor` projection of a parent `ViewModel` for child SwiftUI views, `UIView`s,
 /// or child `UIViewController`s. Supports recursive `.scope(...)`, `@dynamicMemberLookup`,
 /// `send(_:)`, `cancel(_:)`, `observe(...)`, `states`, and SwiftUI `binding(...)`.
+///
+/// A projection holds its root `ViewModel` weakly. Once the root is gone, reads return the last state
+/// the projection saw, `send` / `cancel` do nothing, and `states` finishes.
 @MainActor
 @dynamicMemberLookup
 public final class ScopedViewModel<State: Hashable & Sendable, Intent: Hashable & Sendable> {
+    typealias ObserveCore = @MainActor (
+        _ deliverInitial: Bool,
+        _ onFinish: (@Sendable () -> Void)?,
+        _ handler: @escaping @MainActor (State) -> Void
+    ) -> ObservationToken
+
     private let _getState: @MainActor () -> State
     private let _send: @MainActor (Intent) -> IntentHandle
     private let _cancel: @MainActor (Intent) -> Void
-    private let _observe: @MainActor (Bool, @escaping @MainActor (State) -> Void) -> ObservationToken
+    private let _observe: ObserveCore
 
     init(
         getState: @escaping @MainActor () -> State,
         send: @escaping @MainActor (Intent) -> IntentHandle,
         cancel: @escaping @MainActor (Intent) -> Void,
-        observe: @escaping @MainActor (Bool, @escaping @MainActor (State) -> Void) -> ObservationToken
+        observe: @escaping ObserveCore
     ) {
         self._getState = getState
         self._send = send
@@ -778,7 +994,7 @@ public final class ScopedViewModel<State: Hashable & Sendable, Intent: Hashable 
         deliverInitial: Bool = true,
         _ handler: @escaping @MainActor (State) -> Void
     ) -> ObservationToken {
-        _observe(deliverInitial, handler)
+        _observe(deliverInitial, nil, handler)
     }
 
     /// Observes a nested `Equatable` property of this child state slice on `@MainActor` (deduplicated).
@@ -790,19 +1006,18 @@ public final class ScopedViewModel<State: Hashable & Sendable, Intent: Hashable 
         var lastValue: Slice? = deliverInitial ? nil : state[keyPath: keyPath]
         return observe(deliverInitial: deliverInitial) { newState in
             let nextSlice = newState[keyPath: keyPath]
-            if lastValue != nextSlice {
+            if !PresentationContext.isUnchanged(lastValue, nextSlice) {
                 lastValue = nextSlice
                 handler(nextSlice)
             }
         }
     }
 
-    /// `AsyncStream` yielding this child slice immediately and whenever it changes.
+    /// `AsyncStream` yielding this child slice immediately and whenever it changes. Finishes when the
+    /// root `ViewModel` is deallocated.
     public var states: AsyncStream<State> {
         AsyncStream { continuation in
-            let token = self.observe(deliverInitial: true) { slice in
-                continuation.yield(slice)
-            }
+            let token = self._observe(true, { continuation.finish() }, { slice in continuation.yield(slice) })
             continuation.onTermination = { _ in
                 token.cancel()
             }
@@ -823,27 +1038,31 @@ public final class ScopedViewModel<State: Hashable & Sendable, Intent: Hashable 
     #endif
 
     /// Recursively scopes further down into a nested child feature.
+    ///
+    /// The grandchild is built from this projection's own accessors rather than from the projection
+    /// object, so it keeps working even when nothing retains the intermediate `ScopedViewModel`
+    /// (as in `viewModel.scope(...).scope(...)`).
     public func scope<GrandchildState: Hashable & Sendable, GrandchildIntent: Hashable & Sendable>(
         state statePath: KeyPath<State, GrandchildState>,
         intent embedIntent: @escaping @Sendable (GrandchildIntent) -> Intent
     ) -> ScopedViewModel<GrandchildState, GrandchildIntent> {
-        ScopedViewModel<GrandchildState, GrandchildIntent>(
-            getState: { [weak self] in
-                guard let self else { fatalError("Parent ScopedViewModel was deallocated") }
-                return self.state[keyPath: statePath]
-            },
-            send: { [weak self] grandchildIntent in
-                guard let self else {
-                    return IntentHandle(id: UUID(), cancel: {}, isRunning: { false }, wait: {})
+        let getParentState = _getState
+        let sendToParent = _send
+        let cancelInParent = _cancel
+        let observeParent = _observe
+        return ScopedViewModel<GrandchildState, GrandchildIntent>(
+            getState: { getParentState()[keyPath: statePath] },
+            send: { grandchildIntent in sendToParent(embedIntent(grandchildIntent)) },
+            cancel: { grandchildIntent in cancelInParent(embedIntent(grandchildIntent)) },
+            observe: { deliverInitial, onFinish, handler in
+                var lastValue: GrandchildState? = deliverInitial ? nil : getParentState()[keyPath: statePath]
+                return observeParent(deliverInitial, onFinish) { parentState in
+                    let next = parentState[keyPath: statePath]
+                    if !PresentationContext.isUnchanged(lastValue, next) {
+                        lastValue = next
+                        handler(next)
+                    }
                 }
-                return self.send(embedIntent(grandchildIntent))
-            },
-            cancel: { [weak self] grandchildIntent in
-                self?.cancel(embedIntent(grandchildIntent))
-            },
-            observe: { [weak self] deliverInitial, handler in
-                guard let self else { return ObservationToken {} }
-                return self.observe(statePath, deliverInitial: deliverInitial, handler)
             }
         )
     }

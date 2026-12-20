@@ -88,14 +88,15 @@ Any boolean or comparison expression over `State` KeyPaths builds a `Sendable` `
 
 ### Composing Proofs & Options
 - **`ProofGroup<Machine> { ... }`**: Extract shared safety invariants or action sets and drop them directly into multiple `machine.verify { ... }` blocks.
-- **Composable modifiers**: `simulateCancelRaces()`, `requireFullCoverage()`, `maxStates(n)`, `maxDepth(n)`, `maxInFlightWork(n)`, `checkDeadlock()`, `checkLiveness()`, `searchStrategy(.bfs / .dfs)`.
+- **Composable modifiers**: `simulateCancelRaces()`, `simulateSilentCancellation()`, `requireFullCoverage()`, `maxStates(n)`, `maxDepth(n)`, `maxInFlightWork(n)`, `maxStreamEmissions(n)`, `allowBoundedExploration()`, `checkDeadlock()`, `checkLiveness()`, `searchStrategy(.bfs / .dfs)`.
 - **Classic UpperCamelCase aliases**: `Action`, `Always`, `Never`, `Eventually`, `LeadsTo`, `AlwaysEventually`, `UserIntents`, `OnWork`, and `Options` remain fully supported for backwards compatibility.
 
 ## Reading Counterexamples & Coverage Reports
 
-- **`result.report`**: Prints the minimal step-by-step trace using `Mirror` field-level diffs (`* phase: idle -> loading`) while omitting `@ProofIgnored` fields. If `maxStates` is hit, automatically appends a **State-Space Field Cardinality** advisory highlighting which fields drove state growth (`result.stateSpaceDiagnostics`).
-- **`result.swiftTestSnippet`**: Generates a deterministic `@Test` regression skeleton reproducing the exact counterexample.
-- **`result.coverage` / `result.coverageReport`**: Lists hit counts for every declared `Intent`, `Work` outcome, and external cancellation, flagging unreachable `0`-hit actions (`<-- UNREACHABLE (0 hits)`). Add `requireFullCoverage()` inside `.verify { ... }` to fail the proof automatically if any declared intent is dead.
+- **`result.report`**: Prints the step-by-step trace (the shortest one under the default BFS; DFS traces are valid but not minimal) using `Mirror` field-level diffs (`* phase: idle -> loading`) while omitting `@ProofIgnored` fields. If `maxStates` is hit, automatically appends a **State-Space Field Cardinality** advisory highlighting which fields drove state growth (`result.stateSpaceDiagnostics`).
+- **`result.swiftTestSnippet`**: Generates a `@Test` skeleton that replays the counterexample's `reduce` calls. It contains no assertion (add the one that matters to you) and assumes your machine has a no-argument initializer.
+- **Liveness counterexamples** show the path into the offending loop followed by the loop itself.
+- **`result.coverage` / `result.coverageReport`**: Lists hit counts for every declared `Intent`, `Work` outcome, and external cancellation, flagging unreachable `0`-hit actions (`<-- UNREACHABLE (0 hits)`). Add `requireFullCoverage()` inside `.verify { ... }` to fail the proof automatically if any declared intent is dead. An intent counts as covered only if firing it changed the state or the in-flight work at least once; an `allowIntents { ... }` rule that never produces such an intent also fails.
 
 ## Cancel-Race Verification (`simulateCancelRaces()`)
 
@@ -118,3 +119,44 @@ let loadedName = try await driver.receive(case: ProfileMachine.Intent.loadedLens
 }
 try await driver.finish() // fails if unasserted intents or leaked tasks remain
 ```
+
+## How a Proof Is Generated
+
+A proof calls your machine's own `reduce` on every state the feature can reach. Nothing is translated or generated.
+
+**Snapshots.** Each node of the search graph is a snapshot: your `State`, the bag of in-flight work (a multiset, so two identical requests in flight are two entries, each remembering the intent that started it), and how much of each `.upTo` budget has been used. Two snapshots that compare equal are the same node.
+
+**Steps.** From each snapshot, Verity generates every possible next step:
+
+| Step | When it is possible | What Verity does |
+|---|---|---|
+| User intent | An `allow(...)` rule's `.when` / `.unless` holds and its `.upTo` budget remains | Calls `reduce`, adds the returned work to the bag, removes work that `shouldCancel` or a cancel group supersedes |
+| Work completes | For each in-flight item and each outcome it declares | Removes one instance of the item and calls `reduce` with that outcome |
+| Fire-and-forget work finishes | For each in-flight non-stream item that declares no outcomes | Removes it; state is unchanged |
+| Stream emits | For each in-flight stream, up to `maxStreamEmissions` | Calls `reduce` with the emission; the stream stays in flight |
+| Intent cancelled | The machine declares a `cancellationIntent` for an in-flight origin | Drops that origin's work and dispatches the cancellation intent |
+| Cancel race | `simulateCancelRaces()` | As above, but the cancelled work's result is also delivered late, once |
+| Silent cancel | `simulateSilentCancellation()` | Drops work with no intent dispatched, as `cancelAllWork()` does |
+
+**Checks.** State invariants are evaluated on every generated state and transition invariants on every edge, before deduplication. Once the graph is complete, liveness rules are checked by looking for dead ends and cycles that never satisfy the property.
+
+**Fairness.** A cycle is only a liveness counterexample if it is fair. Ordinary work that stays in flight around the whole cycle is assumed to complete eventually, so such a cycle is dismissed. Streams and work with no declared outcomes carry no such assumption: a stream may stay silent forever, so a liveness rule that needs it to emit fails.
+
+**Keeping the state space finite.** An intent that spawns work and can fire without limit makes the bag grow forever. Give such intents a guard (`.unless(\.isLoading)`) or a budget (`.upTo(n)`). The same goes for counters and for `NavigationPathState`, whose element IDs are never reused: bound `.push`.
+
+## Bounds and Exhaustiveness
+
+`result.passed` is `true` only when the whole declared model was explored.
+
+| Bound | Default | If it is hit |
+|---|---|---|
+| `maxStates(n)` | 100,000 | Run fails as not exhaustive; liveness not checked |
+| `maxDepth(n)` | none | Same |
+| `maxInFlightWork(n)` | 8 | Same (a transition had to be discarded) |
+| `maxStreamEmissions(n)` | 2 | Noted in the report; does not fail the run |
+
+`result.isExhaustive`, `result.boundsHit`, `result.truncatingBounds`, and `result.livenessChecked` say what happened. To accept a bounded check deliberately, add `allowBoundedExploration()`: the run can then pass, and its report is headed `PASS (BOUNDED CHECK - NOT A PROOF)`. When `maxStates` is hit the report includes a field-cardinality advisory showing which fields drove the growth.
+
+## `@ProofIgnored` and What It Costs
+
+`@ProofIgnored` fields are left out of state identity so large payloads don't multiply the state space. Invariants that read them are still evaluated on every generated state. But if two states differ only in an ignored field, only the first is explored further, so a reducer that *branches* on an ignored field is only partly covered. Keep anything that drives control flow in ordinary fields.

@@ -3,11 +3,16 @@ import Foundation
 // MARK: - @ProofIgnored
 
 /// Marker protocol for `@ProofIgnored` values, used by `VerityTesting` to omit ignored fields from diff reports.
-public protocol ProofIgnoredProtocol {}
+package protocol ProofIgnoredProtocol {}
 
 /// Property wrapper for production `State` fields (e.g., `[Order]`, `Date`, `Error` strings)
 /// that should be preserved at runtime in `ViewModel` but excluded from equality & hashing
 /// during exhaustive `.verify()` model checking to prevent state-space explosion.
+///
+/// `==` on the enclosing `State` therefore ignores the field, but the live `ViewModel` does not: a
+/// dispatch that changes only a `@ProofIgnored` payload still notifies `observe`, `states`, slices and
+/// SwiftUI. Payloads are compared with their own `==` when `Equatable`; a non-`Equatable` payload is
+/// treated as changed on every dispatch.
 @propertyWrapper
 public struct ProofIgnored<Value: Sendable>: Hashable, Sendable, CustomStringConvertible, ProofIgnoredProtocol {
     public var wrappedValue: Value
@@ -115,6 +120,7 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
     }
 
     /// Creates a lightweight `@MainActor` UI work item (e.g. haptics, focus, scroll) that delivers `onComplete`.
+    /// The `ViewModel` must be created with an `onMainActor:` handler to run it (see ``Executor/mainActor``).
     public static func mainActor(
         _ operation: Operation,
         onComplete: Intent,
@@ -150,6 +156,10 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
     }
 
     /// Creates a multi-outcome work item from any `CaseIterable` outcome enum (zero manual `outcomes(of:)` needed).
+    ///
+    /// Proofs explore every outcome. At runtime the `ViewModel`'s `onBranch:` handler performs the
+    /// operation and returns the outcome that actually happened; without it, work declaring more than
+    /// one outcome delivers nothing and reports a ``RuntimeIssueReporter`` issue.
     public static func branching<Outcome: CaseIterable>(
         _ operation: Operation,
         outcomes outcomeType: Outcome.Type,

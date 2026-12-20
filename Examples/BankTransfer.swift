@@ -1,4 +1,4 @@
-// Non-deterministic bank transfers with conservation invariant and liveness.
+// Non-deterministic bank transfers with a conservation invariant.
 // Run: swift run verity Examples/BankTransfer.swift
 
 @NoDeadlock

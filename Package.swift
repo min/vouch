@@ -69,7 +69,16 @@ let package = Package(
         ),
         .testTarget(
             name: "VerityMacrosTests",
-            dependencies: ["Verity", "VerityMacros", "VerityTesting"]
+            dependencies: [
+                "Verity",
+                "VerityMacros",
+                "VerityTesting",
+                // Linked directly so diagnostics can be tested by calling the macro implementation.
+                "VerityMacrosPlugin",
+                .product(name: "SwiftSyntax", package: "swift-syntax"),
+                .product(name: "SwiftParser", package: "swift-syntax"),
+                .product(name: "SwiftSyntaxMacroExpansion", package: "swift-syntax"),
+            ]
         ),
         .testTarget(
             name: "VerityTests",

@@ -76,3 +76,7 @@ You can also consume state changes asynchronously via `for await state in viewMo
 - **Alerts & Confirmation Dialogs**: Drive SwiftUI alerts and action sheets from `AlertState` / `ConfirmationDialogState` using `vm.alertBinding(_:onDismiss:)`, `vm.confirmationDialogBinding(_:onDismiss:)`, `.verityAlert(_:onAction:)`, and `.verityConfirmationDialog(_:onAction:)`.
 - **Single-Intent Form Bindings (`BindingUpdate`)**: Route any number of form fields through one `case binding(BindingUpdate<State>)` intent with `vm.binding(\.name, via: Intent.binding)` while staying `Hashable & Sendable` for formal proofs.
 - **Granular Per-Field Observation (`@ObservableState` / `StateSlice`)**: Annotate `State` with `@ObservableState` (from `VerityMacros`) so reading `vm.title` automatically ignores unrelated mutations, or use zero-dep `let slice = vm.slice(\.field)`.
+
+## Scoped View Models
+
+`scope(state:intent:)` can be chained (`vm.scope(...).scope(...)`); each scope resolves through the root `ViewModel`, which it holds weakly. If the root is released, a scope keeps returning the last state it saw, ignores `send`, and its `states` stream finishes.

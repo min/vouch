@@ -211,7 +211,18 @@ public indirect enum TLAValue: Hashable, Sendable, Comparable, CustomStringConve
         return true
     }
 
+    /// A function whose domain is exactly `1..n` IS a sequence in TLA+; ordering must agree with `==`/`hash`
+    /// so canonical (sorted) sets do not depend on which representation produced the value.
+    private var orderingCanonical: Self {
+        if case .function(let pairs) = self, isSequenceShaped(pairs) {
+            return .sequence(pairs.map(\.1))
+        }
+        return self
+    }
+
     public static func < (lhs: Self, rhs: Self) -> Bool {
+        let lhs = lhs.orderingCanonical
+        let rhs = rhs.orderingCanonical
         if lhs.typeRank != rhs.typeRank {
             return lhs.typeRank < rhs.typeRank
         }

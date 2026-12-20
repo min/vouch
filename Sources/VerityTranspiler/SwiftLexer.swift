@@ -162,6 +162,12 @@ public struct SwiftLexer: Sendable {
                         case "r": value.append("\r")
                         case "\"": value.append("\"")
                         case "\\": value.append("\\")
+                        case "(":
+                            // Silently turning "v\(x)" into the literal "v(x)" would change what the spec means.
+                            throw SwiftLexError(
+                                message: "String interpolation \\(...) is not supported by the verification subset",
+                                location: loc
+                            )
                         default: value.append(esc)
                         }
                     } else {

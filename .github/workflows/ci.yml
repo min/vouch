@@ -30,5 +30,22 @@ jobs:
         run: swift test -Xswiftc -warnings-as-errors
       - name: Smoke test CLI
         run: |
-          swift run verity Examples/TokenRefreshActorFixed.swift --coverage
-          swift run verity Examples/Mutex.tla --coverage
+          # Each example must produce its documented outcome (0 = PASS, 1 = FAIL with counterexample).
+          expect() {
+            want="$1"; shift
+            set +e; swift run verity "$@" > /dev/null; got=$?; set -e
+            if [ "$got" != "$want" ]; then echo "verity $* exited $got, expected $want"; exit 1; fi
+          }
+          expect 0 Examples/TokenRefreshActorFixed.swift --coverage
+          expect 0 Examples/Mutex.tla --coverage
+          expect 0 Examples/BankTransfer.swift
+          expect 1 Examples/TokenRefreshActor.swift
+          expect 1 Examples/Counter.swift
+          expect 1 Examples/DieHard.tla
+      - name: Type-check app examples against Verity
+        run: |
+          swift build --product Verity
+          module_dir="$(dirname "$(find .build -name Verity.swiftmodule -not -path '*/checkouts/*' | head -1)")"
+          for example in Examples/FeedViewModel.swift Examples/DashboardHydrationViewModel.swift; do
+            swiftc -typecheck -swift-version 6 -I "$module_dir" "$example"
+          done

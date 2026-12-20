@@ -7,7 +7,8 @@ import Foundation
 // MARK: - Higher-Order Debugging Wrapper (`printChanges`)
 
 /// Higher-order `StateMachine` wrapper that logs every dispatched `Intent`, `Mirror` field-level
-/// state diff (skipping `@ProofIgnored` noise unless changed), and spawned `Work` items.
+/// state diff, and spawned `Work` items. `@ProofIgnored` fields are always omitted from the diff
+/// (they typically hold large payloads), even when they changed.
 ///
 /// Mirrors TCA's `_printChanges()` while preserving full `StateMachine` composability and formal verification.
 public struct LoggingStateMachine<Base: StateMachine>: StateMachine {
@@ -77,6 +78,10 @@ public struct LoggingStateMachine<Base: StateMachine>: StateMachine {
 
     public func executor(for work: Work) -> Executor {
         base.executor(for: work)
+    }
+
+    public func workMetadata(for work: Work) -> WorkMetadata {
+        base.workMetadata(for: work)
     }
 
     public func userIntents(in state: State) -> [Intent] {
@@ -152,6 +157,10 @@ public struct SignpostStateMachine<Base: StateMachine>: StateMachine {
 
     public func executor(for work: Work) -> Executor {
         base.executor(for: work)
+    }
+
+    public func workMetadata(for work: Work) -> WorkMetadata {
+        base.workMetadata(for: work)
     }
 
     public func userIntents(in state: State) -> [Intent] {

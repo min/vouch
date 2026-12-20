@@ -73,9 +73,9 @@ private struct ViewModelProtocolModel: StateMachine {
         case observerAReentrantLogout
         /// Observer notification step finishes delivering to Observer B and drains FIFO queue.
         case finishObserverNotification
-        /// Background task attempts `sink.send(.loadFinished(gen:))` via `MainActor.run`.
+        /// Background task delivers `.loadFinished(gen:)` and deregisters in one `@MainActor` turn.
         case bgSinkDeliver(taskID: Int)
-        /// Background task exits and runs `finish()` on `@MainActor`.
+        /// Background task exits without delivering (for example after cancellation) and deregisters.
         case bgFinish(taskID: Int)
     }
 
@@ -143,6 +143,11 @@ private struct ViewModelProtocolModel: StateMachine {
                 state.postCancelDeliveryOccurred = true
             }
             let gen = state.tasks[idx].generation
+            // Mirrors `IntentSink.finish(with:)`: the task leaves `runningTasks` in the same
+            // `@MainActor` turn that dispatches its outcome, so it can never deliver twice or be
+            // cancelled after its result was applied.
+            state.tasks.remove(at: idx)
+            refreshInFlight(&state)
             dispatch(&state, domainIntent: .loadFinished(gen: gen))
 
         case .bgFinish(let taskID):
@@ -389,8 +394,11 @@ struct ViewModelFormalProofTests {
         #expect(orderResult.counterexample?.propertyName == "observerOrderInverted")
     }
 
+    /// Exhaustive: every background task delivers at most once (deliver-and-deregister is one step, as
+    /// in `IntentSink.finish(with:)`) and loads are capped at two generations, so the model is finite.
+    /// Safety only: the model has no `Work`, so there is no fairness assumption to check liveness under.
     @Test(
-        "Formally proves fixed ViewModel FIFO dispatch, cancellation gate, inFlightWork mirror, observer monotonicity, and task termination"
+        "Formally proves fixed ViewModel FIFO dispatch, cancellation gate, inFlightWork mirror, and observer monotonicity"
     )
     func provesFixedViewModelRuntimeProtocol() {
         let fixedModel = ViewModelProtocolModel(mode: .fixedFIFOQueue)
@@ -426,16 +434,11 @@ struct ViewModelFormalProofTests {
                 state.notifyingVersion != nil || state.observerAHistory == state.observerBHistory
             }
 
-            LeadsTo(
-                "allTasksEventuallyTerminate",
-                from: { state in !state.tasks.isEmpty },
-                to: { state in state.tasks.isEmpty }
-            )
-
             Options(maxStates: 10000)
         }
 
         #expect(result.passed, "\(result.report)")
+        #expect(result.isExhaustive)
         #expect(result.statistics.distinctStates > 20)
     }
 
@@ -476,10 +479,11 @@ struct ViewModelFormalProofTests {
         #expect(vm.generation == 1) // Cancelled queued `.load` never executed!
         #expect(vm.inFlightWork.isEmpty)
         #expect(queuedHandle?.isRunning == false)
-        // Both observers see the exact same chronological sequence:
-        // idle -> loading -> idle (from queued.cancel() -> .loadCancelled) -> loggedOut.
-        #expect(observerAPhases == [.idle, .loading, .idle, .loggedOut])
-        #expect(observerBPhases == [.idle, .loading, .idle, .loggedOut])
+        // Both observers see the exact same chronological sequence: idle -> loading -> loggedOut.
+        // The queued `.load` was cancelled before it was ever reduced, so it is dropped silently:
+        // no `.loadCancelled` is dispatched for an intent that never changed state or spawned work.
+        #expect(observerAPhases == [.idle, .loading, .loggedOut])
+        #expect(observerBPhases == [.idle, .loading, .loggedOut])
 
         tokenA.cancel()
         tokenB.cancel()

@@ -2,8 +2,10 @@ import Foundation
 
 /// Deterministic, monotonically assigned identifier for an entry in ``NavigationPathState``.
 ///
-/// Using an incrementing `Int` instead of random `UUID` keeps `NavigationPathState` finite and
-/// deterministic for Verity's exhaustive model checker.
+/// Using an incrementing `Int` instead of a random `UUID` keeps `NavigationPathState` deterministic for
+/// Verity's exhaustive model checker. IDs are never reused, so a late result tagged with a popped
+/// screen's ID can never be delivered to a screen pushed afterwards. Because every push mints a new
+/// ID, bound `.push` in proofs (for example `allow(.push(...)).upTo(2)`) to keep the state space finite.
 public struct StackElementID: Hashable, Sendable, Comparable, CustomStringConvertible {
     public let rawValue: Int
 
@@ -22,8 +24,10 @@ public struct StackElementID: Hashable, Sendable, Comparable, CustomStringConver
 
 /// Value-type navigation stack holding ordered child destination states with stable ``StackElementID``s.
 ///
-/// Supports `push`, `pop`, `pop(to:)`, `popFrom(id:)`, `popToRoot`, and O(1) lookup by ID while remaining
-/// fully `Hashable & Sendable` for formal verification.
+/// Supports `push`, `pop`, `pop(to:)`, `popFrom(id:)`, `popToRoot`, and lookup by ID while remaining
+/// fully `Hashable & Sendable` for formal verification. Equality and hashing include the ID counter as
+/// well as the visible `entries`, because the counter decides which ID the next push receives: two
+/// stacks that look the same but would behave differently must not be merged by a proof.
 public struct NavigationPathState<Element: Hashable & Sendable>:
     RandomAccessCollection, Hashable, Sendable {
     public struct Entry: Identifiable, Hashable, Sendable {

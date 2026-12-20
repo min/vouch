@@ -7,7 +7,11 @@ import Verity
 /// with user-controlled filtering on a background thread, partial/blocking error handling,
 /// targeted retry of failed sources, pull-to-refresh generation guards, and intent cancellation.
 ///
-/// Formally verifiable via `DashboardHydrationMachine().verify(options: .init(allowCancelRaces: true))`
+/// Proofs for this machine (with each intent budgeted via `.upTo`) live in
+/// `Tests/VerityTests/DashboardHydrationTests.swift`, which mirrors this file. Unbudgeted, its state space
+/// exceeds the default `maxStates`, and a truncated run is not a proof.
+///
+/// It is also
 /// and directly runnable in SwiftUI via `ViewModel(DashboardHydrationMachine()) { ... }`.
 public struct DashboardHydrationMachine: StateMachine {
     // MARK: - Domain Types

@@ -34,6 +34,13 @@ private enum SampleDestination: Hashable, Sendable {
     case keyed(id: Int, DetailMachine.Intent)
 }
 
+@CaseLenses
+private enum TrickyCases: Hashable, Sendable {
+    case `default`
+    case `switch`(Int)
+    case pair(left: Int, String)
+}
+
 @Suite("VerityMacros (@CaseLenses)")
 struct CaseLensesMacroTests {
     @Test("@CaseLenses synthesizes lenses for single, labeled, and multi-payload cases plus is<Case> predicates")
@@ -105,5 +112,22 @@ struct CaseLensesMacroTests {
             requireFullCoverage()
         }
         #expect(proof.passed, "\(proof.report)")
+    }
+
+    @Test("@CaseLenses handles backticked case names and mixed labeled/unlabeled payloads")
+    func backtickedCaseNames() {
+        #expect(TrickyCases.default.isDefault)
+        #expect(!TrickyCases.default.isSwitch)
+
+        let switched = TrickyCases.switchLens.embed(4)
+        #expect(switched == .switch(4))
+        #expect(switched.isSwitch)
+        #expect(TrickyCases.switchLens.extract(switched) == 4)
+        #expect(TrickyCases.switchLens.extract(.default) == nil)
+
+        let pair = TrickyCases.pairLens.embed((1, "one"))
+        #expect(pair == .pair(left: 1, "one"))
+        #expect(TrickyCases.pairLens.extract(pair)?.0 == 1)
+        #expect(TrickyCases.pairLens.extract(pair)?.1 == "one")
     }
 }

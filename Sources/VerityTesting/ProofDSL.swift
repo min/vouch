@@ -659,27 +659,48 @@ public func simulateCancelRaces<M: StateMachine>(_ enabled: Bool = true) -> Proo
     .configureOptions { options in options.allowCancelRaces = enabled }
 }
 
-/// Fails the proof if any declared `Intent` has 0 hits (catches dead preconditions / vacuous proofs).
+/// Fails the proof if any declared `Intent` never fired effectively: its precondition was never enabled,
+/// or the reducer ignored it in every explored state. Also fails if a dynamic `allowIntents { ... }` rule
+/// never produced an effective intent.
 public func requireFullCoverage<M: StateMachine>(_ enabled: Bool = true) -> ProofRule<M> {
     .configureOptions { options in options.requireFullCoverage = enabled }
 }
 
-/// Caps the maximum number of distinct reachable snapshots explored.
+/// Accepts a run that was cut short by `maxStates`, `maxDepth`, or `maxInFlightWork` instead of failing it.
+/// The result is a bounded check, not a proof: the report says so, states beyond the bound are unchecked,
+/// and liveness properties are reported as not checked.
+public func allowBoundedExploration<M: StateMachine>(_ enabled: Bool = true) -> ProofRule<M> {
+    .configureOptions { options in options.allowBoundedExploration = enabled }
+}
+
+/// Also explores cancellation that delivers no intent: `ViewModel.cancel(_:)` for an intent whose
+/// `cancellationIntent(for:)` is `nil`, and `ViewModel.cancelAllWork()`. In-flight work disappears
+/// without a state change, which can strand a state that was waiting on it (e.g. a stuck spinner).
+public func simulateSilentCancellation<M: StateMachine>(_ enabled: Bool = true) -> ProofRule<M> {
+    .configureOptions { options in options.exploreSilentCancellation = enabled }
+}
+
+/// Caps the maximum number of distinct reachable snapshots explored. Reaching the cap fails the proof
+/// unless `allowBoundedExploration()` is also declared.
 public func maxStates<M: StateMachine>(_ limit: Int) -> ProofRule<M> {
     .configureOptions { options in options.maxStates = limit }
 }
 
-/// Caps the maximum transition depth explored from `initialState`.
+/// Caps the maximum transition depth explored from `initialState`. Cutting off deeper transitions fails
+/// the proof unless `allowBoundedExploration()` is also declared.
 public func maxDepth<M: StateMachine>(_ depth: Int) -> ProofRule<M> {
     .configureOptions { options in options.maxDepth = depth }
 }
 
-/// Caps the maximum number of simultaneously in-flight async work items explored.
+/// Caps the maximum number of simultaneously in-flight async work items explored (identical items count
+/// separately). Discarding a transition at the cap fails the proof unless `allowBoundedExploration()`
+/// is also declared.
 public func maxInFlightWork<M: StateMachine>(_ limit: Int) -> ProofRule<M> {
     .configureOptions { options in options.maxInFlightWork = limit }
 }
 
-/// Caps how many times each active `AsyncWork.stream` item emits along any execution path.
+/// Caps how many times each active `AsyncWork.stream` item emits along any execution path. This is a
+/// modelling bound (streams are unbounded): reaching it does not fail the proof, but the report notes it.
 public func maxStreamEmissions<M: StateMachine>(_ limit: Int) -> ProofRule<M> {
     .configureOptions { options in options.maxStreamEmissions = limit }
 }
@@ -694,7 +715,8 @@ public func checkLiveness<M: StateMachine>(_ enabled: Bool = true) -> ProofRule<
     .configureOptions { options in options.checkLiveness = enabled }
 }
 
-/// Chooses the graph exploration strategy (`.bfs` guarantees shortest counterexamples; `.dfs` uses less memory).
+/// Chooses the graph exploration strategy. Only `.bfs` yields shortest counterexamples; `.dfs` traces are
+/// valid but can be longer than necessary.
 public func searchStrategy<M: StateMachine>(_ strategy: SearchStrategy) -> ProofRule<M> {
     .configureOptions { options in options.strategy = strategy }
 }
@@ -807,7 +829,9 @@ public func Options<M: StateMachine>(
     checkLiveness: Bool = true,
     allowCancelRaces: Bool = false,
     requireFullCoverage: Bool = false,
-    strategy: SearchStrategy = .bfs
+    strategy: SearchStrategy = .bfs,
+    allowBoundedExploration: Bool = false,
+    exploreSilentCancellation: Bool = false
 ) -> ProofRule<M> {
     .options(
         VerificationOptions(
@@ -819,7 +843,9 @@ public func Options<M: StateMachine>(
             checkLiveness: checkLiveness,
             allowCancelRaces: allowCancelRaces,
             requireFullCoverage: requireFullCoverage,
-            strategy: strategy
+            strategy: strategy,
+            allowBoundedExploration: allowBoundedExploration,
+            exploreSilentCancellation: exploreSilentCancellation
         )
     )
 }

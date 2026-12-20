@@ -1,9 +1,5 @@
 import Foundation
 
-#if canImport(os)
-    import os
-#endif
-
 /// Abstraction over async sleep/timing so debounced and delayed `AsyncWork` runs on the real
 /// system clock in production (`LiveClock`) and deterministically with zero real waiting in tests (`TestClock`).
 public protocol VerityClock: Sendable {
@@ -47,17 +43,18 @@ public final class TestClock: VerityClock, Sendable {
         let continuation: CheckedContinuation<Void, any Error>
     }
 
+    private struct SleeperObserver: Sendable {
+        let minimumCount: Int
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
     private struct Storage: Sendable {
         var now: Duration = .zero
         var waiters: [Waiter] = []
+        var sleeperObservers: [SleeperObserver] = []
     }
 
-    #if canImport(os)
-        private let lock = OSAllocatedUnfairLock(initialState: Storage())
-    #else
-        private let nsLock = NSLock()
-        // Fallback only for non-Apple platforms
-    #endif
+    private let lock = Locked(Storage())
 
     public init() {}
 
@@ -71,6 +68,29 @@ public final class TestClock: VerityClock, Sendable {
         withLock { $0.waiters.count }
     }
 
+    /// Suspends until at least `count` tasks are suspended in `sleep(for:)`.
+    ///
+    /// Use this before ``advance(by:)`` when the sleeper is started on another executor (for example a
+    /// debounced `ViewModel` work item), so the advance is guaranteed to see it:
+    ///
+    /// ```swift
+    /// vm.send(.queryChanged("a"))
+    /// await clock.waitForSleepers()
+    /// await clock.advance(by: .milliseconds(300))
+    /// ```
+    public func waitForSleepers(_ count: Int = 1) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let alreadyThere = withLock { storage -> Bool in
+                if storage.waiters.count >= count { return true }
+                storage.sleeperObservers.append(SleeperObserver(minimumCount: count, continuation: continuation))
+                return false
+            }
+            if alreadyThere {
+                continuation.resume()
+            }
+        }
+    }
+
     public func sleep(for duration: Duration) async throws {
         try Task.checkCancellation()
         if duration <= .zero {
@@ -82,9 +102,9 @@ public final class TestClock: VerityClock, Sendable {
         let waiterID = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let cancelled = withLock { storage -> Bool in
+                let registration = withLock { storage -> [SleeperObserver]? in
                     if Task.isCancelled {
-                        return true
+                        return nil
                     }
                     storage.waiters.append(
                         Waiter(
@@ -93,10 +113,17 @@ public final class TestClock: VerityClock, Sendable {
                             continuation: continuation
                         )
                     )
-                    return false
+                    let sleeping = storage.waiters.count
+                    let satisfied = storage.sleeperObservers.filter { $0.minimumCount <= sleeping }
+                    storage.sleeperObservers.removeAll { $0.minimumCount <= sleeping }
+                    return satisfied
                 }
-                if cancelled {
+                guard let satisfiedObservers = registration else {
                     continuation.resume(throwing: CancellationError())
+                    return
+                }
+                for observer in satisfiedObservers {
+                    observer.continuation.resume()
                 }
             }
         } onCancel: {
@@ -109,6 +136,10 @@ public final class TestClock: VerityClock, Sendable {
     }
 
     /// Advances virtual time by `duration`, waking any sleepers scheduled at or before the new time.
+    ///
+    /// Only tasks already suspended in `sleep(for:)` are woken. Work launched on another executor just
+    /// before this call (for example a debounced `ViewModel` task) may not have reached its sleep yet;
+    /// call ``waitForSleepers(_:)`` first to make that deterministic.
     public func advance(by duration: Duration) async {
         // Yield briefly so newly spawned tasks reach `clock.sleep(for:)` before we wake them.
         await Task.yield()
@@ -149,10 +180,6 @@ public final class TestClock: VerityClock, Sendable {
     }
 
     private func withLock<R: Sendable>(_ body: @Sendable (inout Storage) -> R) -> R {
-        #if canImport(os)
-            lock.withLock(body)
-        #else
-            fatalError("TestClock requires OSAllocatedUnfairLock")
-        #endif
+        lock.withLock(body)
     }
 }

@@ -10,7 +10,15 @@ import Observation
 /// Conforming `State` structs (typically synthesized via `@ObservableState` from `VerityMacros`)
 /// notify `ViewModel`'s `ObservationRegistrar` **only** for fields whose value actually changed,
 /// giving SwiftUI views reading `viewModel.someField` automatic per-property invalidation.
+///
+/// Only the key paths listed in ``observableFieldKeyPaths`` are tracked per field. `ViewModel` observes
+/// every other key path — computed properties, `@ProofIgnored` and `@SharedValue` fields — through the
+/// whole state, so those reads are invalidated on every dispatch rather than going stale.
 public protocol FieldObservableState {
+    /// Stored fields for which ``withChangedFieldNotifications(from:to:on:statePath:registrar:mutate:)``
+    /// emits a notification exactly when the field changes. Defaults to none (whole-state observation).
+    static var observableFieldKeyPaths: [PartialKeyPath<Self>] { get }
+
     @MainActor
     static func withChangedFieldNotifications<Subject: Observable>(
         from old: Self,
@@ -20,6 +28,18 @@ public protocol FieldObservableState {
         registrar: ObservationRegistrar,
         mutate: () -> Void
     )
+}
+
+public extension FieldObservableState {
+    static var observableFieldKeyPaths: [PartialKeyPath<Self>] {
+        []
+    }
+}
+
+extension FieldObservableState {
+    static var erasedObservableFieldKeyPaths: Set<AnyKeyPath> {
+        Set(observableFieldKeyPaths.map { $0 as AnyKeyPath })
+    }
 }
 
 // MARK: - Type-Safe Sendable Value Box (Zero @unchecked Sendable)
@@ -133,8 +153,9 @@ public final class StateSlice<Value: Equatable> {
     ) {
         value = initial
         token = subscribe { [weak self] newValue in
-            guard let self, value != newValue else { return }
-            value = newValue
+            // The source already deduplicates (including `@ProofIgnored` / shared-box changes that plain
+            // `==` cannot see), so every value delivered here is a real change.
+            self?.value = newValue
         }
     }
 

@@ -35,6 +35,7 @@ public struct AnyStateMachine<
     private let _shouldCancel: @Sendable (Work, Intent, State) -> Bool
     private let _cancellationIntent: @Sendable (Intent) -> Intent?
     private let _executor: @Sendable (Work) -> Executor?
+    private let _metadata: @Sendable (Work) -> WorkMetadata
     private let _userIntents: @Sendable (State) -> [Intent]
     private let _outcomes: @Sendable (Work) -> [Intent]
     public let invariants: [Invariant<State>]
@@ -46,6 +47,7 @@ public struct AnyStateMachine<
         _shouldCancel = { work, intent, state in machine.shouldCancel(work, on: intent, state: state) }
         _cancellationIntent = { intent in machine.cancellationIntent(for: intent) }
         _executor = { work in machine.executor(for: work) }
+        _metadata = { work in machine.workMetadata(for: work) }
         _userIntents = { state in machine.userIntents(in: state) }
         _outcomes = { work in machine.outcomes(of: work) }
         invariants = machine.invariants
@@ -58,12 +60,14 @@ public struct AnyStateMachine<
         shouldCancel: @escaping @Sendable (Work, Intent, State) -> Bool = { _, _, _ in false },
         cancellationIntent: @escaping @Sendable (Intent) -> Intent? = { _ in nil },
         executor: @escaping @Sendable (Work) -> Executor? = { _ in nil },
+        metadata: @escaping @Sendable (Work) -> WorkMetadata = { WorkMetadata(describing: $0) },
         userIntents: @escaping @Sendable (State) -> [Intent] = { _ in [] },
         outcomes: @escaping @Sendable (Work) -> [Intent] = { _ in [] },
         invariants: [Invariant<State>] = [],
         liveness: [Liveness<State>] = []
     ) {
         self.initialState = initialState
+        _metadata = metadata
         _reduce = reduce
         _shouldCancel = shouldCancel
         _cancellationIntent = cancellationIntent
@@ -92,6 +96,10 @@ public struct AnyStateMachine<
 
     func explicitExecutor(for work: Work) -> Executor? {
         _executor(work)
+    }
+
+    public func workMetadata(for work: Work) -> WorkMetadata {
+        _metadata(work)
     }
 
     public func userIntents(in state: State) -> [Intent] {
@@ -171,6 +179,11 @@ public struct ScopedStateMachine<
         return child.executor(for: childWork)
     }
 
+    public func workMetadata(for work: ParentWork) -> WorkMetadata {
+        guard let childWork = workLens.extract(work) else { return WorkMetadata(describing: work) }
+        return child.workMetadata(for: childWork).namespaced("\(label)[\(statePath)]")
+    }
+
     public func userIntents(in state: ParentState) -> [ParentIntent] {
         child.userIntents(in: state[keyPath: statePath]).map(intentLens.embed)
     }
@@ -237,6 +250,8 @@ public struct StateMachineComponent<
     let shouldCancel: @Sendable (Work, Intent, State) -> Bool
     let cancellationIntent: @Sendable (Intent) -> Intent?
     let explicitExecutor: @Sendable (Work) -> Executor?
+    /// Metadata for work this component owns, or `nil` when the work belongs to another component.
+    let metadata: @Sendable (Work) -> WorkMetadata?
     let userIntents: @Sendable (State) -> [Intent]
     let outcomes: @Sendable (Work) -> [Intent]
     let invariants: [Invariant<State>]
@@ -247,6 +262,10 @@ public struct StateMachineComponent<
         shouldCancel = { work, intent, state in machine.shouldCancel(work, on: intent, state: state) }
         cancellationIntent = { intent in machine.cancellationIntent(for: intent) }
         explicitExecutor = { work in machine.executor(for: work) }
+        metadata = { work in
+            let described = machine.workMetadata(for: work)
+            return described == .none ? nil : described
+        }
         userIntents = { state in machine.userIntents(in: state) }
         outcomes = { work in machine.outcomes(of: work) }
         invariants = machine.invariants
@@ -254,6 +273,7 @@ public struct StateMachineComponent<
     }
 
     init(
+        metadata: @escaping @Sendable (Work) -> WorkMetadata? = { _ in nil },
         reduce: @escaping @Sendable (inout State, Intent) -> [Work] = { _, _ in [] },
         shouldCancel: @escaping @Sendable (Work, Intent, State) -> Bool = { _, _, _ in false },
         cancellationIntent: @escaping @Sendable (Intent) -> Intent? = { _ in nil },
@@ -264,6 +284,7 @@ public struct StateMachineComponent<
         liveness: [Liveness<State>] = []
     ) {
         self.reduce = reduce
+        self.metadata = metadata
         self.shouldCancel = shouldCancel
         self.cancellationIntent = cancellationIntent
         self.explicitExecutor = explicitExecutor
@@ -291,6 +312,7 @@ public struct Scope<
         _ child: Child
     ) {
         let prefix = label ?? String(describing: Child.self)
+        let namespace = "\(prefix)[\(statePath)]"
         let liftedInvariants: [Invariant<ParentState>] = child.invariants.map { inv in
             Invariant("\(prefix).\(inv.name)") { inv.check($0[keyPath: statePath]) }
         }
@@ -307,6 +329,10 @@ public struct Scope<
             }
         }
         component = StateMachineComponent(
+            metadata: { parentWork in
+                guard let cw = workLens.extract(parentWork) else { return nil }
+                return child.workMetadata(for: cw).namespaced(namespace)
+            },
             reduce: { parentState, parentIntent in
                 guard let childIntent = intentLens.extract(parentIntent) else { return [] }
                 return child.reduce(&parentState[keyPath: statePath], intent: childIntent).map(workLens.embed)
@@ -487,6 +513,15 @@ public struct Compose<
         return .background(priority: nil)
     }
 
+    public func workMetadata(for work: Work) -> WorkMetadata {
+        for component in components {
+            if let described = component.metadata(work) {
+                return described
+            }
+        }
+        return WorkMetadata(describing: work)
+    }
+
     public func userIntents(in state: State) -> [Intent] {
         var seen: Set<Intent> = []
         var result: [Intent] = []
@@ -532,6 +567,7 @@ public extension StateMachine {
             shouldCancel: { w, i, s in self.shouldCancel(w, on: i, state: s) },
             cancellationIntent: { i in self.cancellationIntent(for: i) },
             executor: { w in self.executor(for: w) },
+            metadata: { w in self.workMetadata(for: w) },
             userIntents: { s in self.userIntents(in: s) },
             outcomes: { w in self.outcomes(of: w) },
             invariants: invariants + [Invariant(name, check)],
@@ -547,6 +583,7 @@ public extension StateMachine {
             shouldCancel: { w, i, s in self.shouldCancel(w, on: i, state: s) },
             cancellationIntent: { i in self.cancellationIntent(for: i) },
             executor: { w in self.executor(for: w) },
+            metadata: { w in self.workMetadata(for: w) },
             userIntents: { s in self.userIntents(in: s) },
             outcomes: { w in self.outcomes(of: w) },
             invariants: invariants,
@@ -564,6 +601,7 @@ public extension StateMachine {
             shouldCancel: { w, i, s in self.shouldCancel(w, on: i, state: s) || rule(w, i, s) },
             cancellationIntent: { i in self.cancellationIntent(for: i) },
             executor: { w in self.executor(for: w) },
+            metadata: { w in self.workMetadata(for: w) },
             userIntents: { s in self.userIntents(in: s) },
             outcomes: { w in self.outcomes(of: w) },
             invariants: invariants,

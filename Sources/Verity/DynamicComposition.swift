@@ -37,8 +37,13 @@ public struct IfPresent<
         ) { parentState in
             parentState[keyPath: statePath]
         }
+        let namespace = "\(prefix)[\(statePath)]"
 
         component = StateMachineComponent(
+            metadata: { parentWork in
+                guard let childWork = workLens.extract(parentWork) else { return nil }
+                return child.workMetadata(for: childWork).namespaced(namespace)
+            },
             reduce: { parentState, parentIntent in
                 guard let childIntent = intentLens.extract(parentIntent),
                       var childState = parentState[keyPath: statePath] else {
@@ -161,8 +166,13 @@ public struct IfCase<
         ) { parentState in
             stateLens.extract(parentState[keyPath: enumPath])
         }
+        let namespace = "\(prefix)[\(enumPath)]"
 
         component = StateMachineComponent(
+            metadata: { parentWork in
+                guard let childWork = workLens.extract(parentWork) else { return nil }
+                return child.workMetadata(for: childWork).namespaced(namespace)
+            },
             reduce: { parentState, parentIntent in
                 guard let childIntent = intentLens.extract(parentIntent),
                       var childState = stateLens.extract(parentState[keyPath: enumPath]) else {
@@ -219,8 +229,13 @@ public struct IfCase<
                 return inv.check(childState)
             }
         }
+        let namespace = "\(prefix)[\(enumPath)]"
 
         component = StateMachineComponent(
+            metadata: { parentWork in
+                guard let childWork = workLens.extract(parentWork) else { return nil }
+                return child.workMetadata(for: childWork).namespaced(namespace)
+            },
             reduce: { parentState, parentIntent in
                 guard let childIntent = intentLens.extract(parentIntent),
                       let enumVal = parentState[keyPath: enumPath],
@@ -296,8 +311,14 @@ public struct ForEachChild<
                 parentState[keyPath: listPath].allSatisfy { element in inv.check(element) }
             }
         }
+        let namespace = "\(prefix)[\(listPath)]"
 
         component = StateMachineComponent(
+            metadata: { parentWork in
+                guard let (id, childWork) = workLens.extract(parentWork) else { return nil }
+                // Each element gets its own group, so one row's debounce never cancels another row's.
+                return child.workMetadata(for: childWork).namespaced("\(namespace)[\(id)]")
+            },
             reduce: { parentState, parentIntent in
                 guard let (id, childIntent) = intentLens.extract(parentIntent),
                       var element = parentState[keyPath: listPath][id: id] else {
@@ -374,8 +395,13 @@ public struct ForEachStack<
                 parentState[keyPath: stackPath].allSatisfy { entry in inv.check(entry.element) }
             }
         }
+        let namespace = "\(prefix)[\(stackPath)]"
 
         component = StateMachineComponent(
+            metadata: { parentWork in
+                guard let (id, childWork) = workLens.extract(parentWork) else { return nil }
+                return child.workMetadata(for: childWork).namespaced("\(namespace)[\(id)]")
+            },
             reduce: { parentState, parentIntent in
                 guard let stackIntent = stackIntentLens.extract(parentIntent) else { return [] }
                 switch stackIntent {

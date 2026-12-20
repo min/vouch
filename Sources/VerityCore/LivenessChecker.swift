@@ -391,39 +391,56 @@ public struct TLALivenessChecker: Sendable {
         var stack: [Int] = []
         var result: [Set<Int>] = []
 
-        func strongConnect(_ v: Int) {
+        // Iterative Tarjan: an explicit work stack avoids overflowing the call stack on deep (chain-like) graphs.
+        struct Frame {
+            let node: Int
+            let successors: [Int]
+            var next: Int
+        }
+
+        func successors(of v: Int) -> [Int] {
+            graph.edges[v].map(\.target).filter { nodes.contains($0) }
+        }
+
+        func open(_ v: Int) -> Frame {
             indices[v] = index
             lowlink[v] = index
             index += 1
             stack.append(v)
             onStack.insert(v)
-
-            for edge in graph.edges[v] where nodes.contains(edge.target) {
-                let w = edge.target
-                if indices[w] == nil {
-                    strongConnect(w)
-                    if let curLow = lowlink[v], let childLow = lowlink[w] {
-                        lowlink[v] = min(curLow, childLow)
-                    }
-                } else if onStack.contains(w), let curLow = lowlink[v], let targetIdx = indices[w] {
-                    lowlink[v] = min(curLow, targetIdx)
-                }
-            }
-
-            if lowlink[v] == indices[v] {
-                var component: Set<Int> = []
-                while true {
-                    let w = stack.removeLast()
-                    onStack.remove(w)
-                    component.insert(w)
-                    if w == v { break }
-                }
-                result.append(component)
-            }
+            return Frame(node: v, successors: successors(of: v), next: 0)
         }
 
-        for v in nodes.sorted() where indices[v] == nil {
-            strongConnect(v)
+        for root in nodes.sorted() where indices[root] == nil {
+            var work: [Frame] = [open(root)]
+            while var frame = work.popLast() {
+                let v = frame.node
+                if frame.next < frame.successors.count {
+                    let w = frame.successors[frame.next]
+                    frame.next += 1
+                    work.append(frame)
+                    if indices[w] == nil {
+                        work.append(open(w))
+                    } else if onStack.contains(w), let curLow = lowlink[v], let targetIdx = indices[w] {
+                        lowlink[v] = min(curLow, targetIdx)
+                    }
+                    continue
+                }
+
+                // All successors processed: close `v` and propagate its lowlink to the parent frame.
+                if lowlink[v] == indices[v] {
+                    var component: Set<Int> = []
+                    while let w = stack.popLast() {
+                        onStack.remove(w)
+                        component.insert(w)
+                        if w == v { break }
+                    }
+                    result.append(component)
+                }
+                if let parent = work.last?.node, let parentLow = lowlink[parent], let childLow = lowlink[v] {
+                    lowlink[parent] = min(parentLow, childLow)
+                }
+            }
         }
         return result
     }

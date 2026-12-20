@@ -1,9 +1,5 @@
 import Foundation
 
-#if canImport(os)
-    import os
-#endif
-
 // MARK: - Persistence Backends
 
 /// Storage backend for ``SharedBox`` (in-memory, `UserDefaults`, or JSON file on disk).
@@ -15,28 +11,18 @@ public protocol PersistenceBackend<Value>: Sendable {
 
 /// Ephemeral in-memory backend (default for tests and session-scoped shared state).
 public final class InMemoryPersistence<Value: Sendable>: PersistenceBackend, Sendable {
-    #if canImport(os)
-        private let lock: OSAllocatedUnfairLock<Value?>
-    #endif
+    private let storage: Locked<Value?>
 
     public init(initial: Value? = nil) {
-        #if canImport(os)
-            lock = OSAllocatedUnfairLock(initialState: initial)
-        #endif
+        storage = Locked(initial)
     }
 
     public func load() -> Value? {
-        #if canImport(os)
-            lock.withLock { $0 }
-        #else
-            nil
-        #endif
+        storage.withLock { $0 }
     }
 
     public func save(_ value: Value) {
-        #if canImport(os)
-            lock.withLock { $0 = value }
-        #endif
+        storage.withLock { $0 = value }
     }
 }
 
@@ -86,22 +72,53 @@ public struct FilePersistence<Value: Codable & Sendable>: PersistenceBackend {
     }
 }
 
+// MARK: - SharedBox Change Fan-Out
+
+/// Process-wide fan-out telling live `ViewModel`s that some ``SharedBox`` changed, so a feature whose
+/// `State` embeds `@SharedValue(box:)` re-renders even when another feature (or a work handler) wrote it.
+enum SharedBoxChangeCenter {
+    private static let listeners = Locked<[UUID: @Sendable (ObjectIdentifier) -> Void]>([:])
+
+    static func register(_ listener: @escaping @Sendable (ObjectIdentifier) -> Void) -> UUID {
+        let id = UUID()
+        listeners.withLock { $0[id] = listener }
+        return id
+    }
+
+    static func unregister(_ id: UUID) {
+        listeners.withLock { _ = $0.removeValue(forKey: id) }
+    }
+
+    static func post(_ box: ObjectIdentifier) {
+        let current = listeners.withLock { Array($0.values) }
+        for listener in current {
+            listener(box)
+        }
+    }
+}
+
 // MARK: - Reactive Thread-Safe SharedBox
 
 /// Reactive, thread-safe shared state container backed by any ``PersistenceBackend``.
 ///
 /// Multiple features or `ViewModel` work handlers can read/mutate a `SharedBox` and subscribe to
-/// changes via `values` (`AsyncStream<Value>`).
+/// changes via `values` (`AsyncStream<Value>`). Every live `ViewModel` whose `State` embeds the box
+/// through `@SharedValue(box:)` notifies its observers when the box changes.
+///
+/// Subscribers and the persistence backend always see updates in mutation order: values are yielded
+/// while the box's lock is held, and a save that lost a race to a newer one is skipped rather than
+/// written last.
 public final class SharedBox<Value: Equatable & Sendable>: Sendable {
     private struct Storage: Sendable {
         var value: Value
+        var version: UInt64 = 0
         var continuations: [UUID: AsyncStream<Value>.Continuation] = [:]
     }
 
     private let backend: any PersistenceBackend<Value>
-    #if canImport(os)
-        private let lock: OSAllocatedUnfairLock<Storage>
-    #endif
+    private let storage: Locked<Storage>
+    /// Version of the most recent value handed to `backend.save`, serializing persistence.
+    private let lastSavedVersion = Locked<UInt64>(0)
 
     public init(
         wrappedValue: Value,
@@ -109,19 +126,13 @@ public final class SharedBox<Value: Equatable & Sendable>: Sendable {
     ) {
         self.backend = backend
         let initial = backend.load() ?? wrappedValue
-        #if canImport(os)
-            lock = OSAllocatedUnfairLock(initialState: Storage(value: initial))
-        #endif
+        storage = Locked(Storage(value: initial))
     }
 
     /// Current shared value.
     public var value: Value {
         get {
-            #if canImport(os)
-                lock.withLock(\.value)
-            #else
-                fatalError("SharedBox requires OSAllocatedUnfairLock")
-            #endif
+            storage.withLock(\.value)
         }
         set {
             mutate { $0 = newValue }
@@ -131,53 +142,57 @@ public final class SharedBox<Value: Equatable & Sendable>: Sendable {
     /// Atomically mutates the shared value, persists it if changed, and notifies all subscribers.
     @discardableResult
     public func mutate<R: Sendable>(_ body: @Sendable (inout Value) -> R) -> R {
-        #if canImport(os)
-            let outcome: MutationOutcome<R> = lock.withLock { storage in
-                let old = storage.value
-                let res = body(&storage.value)
-                let didChange = storage.value != old
-                return MutationOutcome(
-                    result: res,
-                    changed: didChange,
-                    newValue: storage.value,
-                    continuations: didChange ? Array(storage.continuations.values) : []
-                )
-            }
-            if outcome.changed {
-                backend.save(outcome.newValue)
-                for cont in outcome.continuations {
-                    cont.yield(outcome.newValue)
+        let outcome: MutationOutcome<R> = storage.withLock { storage in
+            let old = storage.value
+            let res = body(&storage.value)
+            let didChange = storage.value != old
+            if didChange {
+                storage.version += 1
+                // Yield under the lock so concurrent mutations reach subscribers in mutation order.
+                for cont in storage.continuations.values {
+                    cont.yield(storage.value)
                 }
             }
-            return outcome.result
-        #else
-            fatalError("SharedBox requires OSAllocatedUnfairLock")
-        #endif
+            return MutationOutcome(
+                result: res,
+                changed: didChange,
+                newValue: storage.value,
+                version: storage.version
+            )
+        }
+        if outcome.changed {
+            let backend = backend
+            lastSavedVersion.withLock { saved in
+                // A newer value already reached the backend: writing this one would leave it stale.
+                guard outcome.version > saved else { return }
+                saved = outcome.version
+                backend.save(outcome.newValue)
+            }
+            SharedBoxChangeCenter.post(ObjectIdentifier(self))
+        }
+        return outcome.result
     }
 
     private struct MutationOutcome<R: Sendable>: Sendable {
         let result: R
         let changed: Bool
         let newValue: Value
-        let continuations: [AsyncStream<Value>.Continuation]
+        let version: UInt64
     }
 
     /// `AsyncStream` that immediately yields the current value and then every subsequent distinct update.
     public var values: AsyncStream<Value> {
         let id = UUID()
         return AsyncStream { continuation in
-            #if canImport(os)
-                let initial = self.lock.withLock { storage -> Value in
-                    storage.continuations[id] = continuation
-                    return storage.value
+            self.storage.withLock { storage in
+                storage.continuations[id] = continuation
+                continuation.yield(storage.value)
+            }
+            continuation.onTermination = { [weak self] _ in
+                self?.storage.withLock { storage in
+                    _ = storage.continuations.removeValue(forKey: id)
                 }
-                continuation.yield(initial)
-                continuation.onTermination = { [weak self] _ in
-                    self?.lock.withLock { storage in
-                        _ = storage.continuations.removeValue(forKey: id)
-                    }
-                }
-            #endif
+            }
         }
     }
 }
@@ -189,7 +204,9 @@ public final class SharedBox<Value: Equatable & Sendable>: Sendable {
 /// - When initialized with `wrappedValue:` (e.g., inside `initialState` for formal proofs), operates with
 ///   pure value semantics so BFS branches never cross-contaminate one another.
 /// - When bound to a live ``SharedBox`` (`SharedValue(box:)`), reads and writes synchronize with the box
-///   and broadcast changes across all sharing features while preserving value-based `Hashable`/`Equatable`.
+///   while preserving value-based `Hashable`/`Equatable`. Every live `ViewModel` whose `State` embeds the
+///   box notifies its `observe` / `states` / SwiftUI observers when the box changes, whether the write came
+///   from its own reducer, another feature, or a background work handler.
 @propertyWrapper
 public struct SharedValue<Value: Hashable & Sendable>: Hashable, Sendable, CustomStringConvertible {
     private var snapshot: Value

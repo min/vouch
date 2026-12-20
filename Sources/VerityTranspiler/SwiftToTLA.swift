@@ -53,11 +53,67 @@ public struct SwiftToTLATranspiler: Sendable {
     }
 
     public func transpile(file: SwiftSpecFile) throws -> TranspileOutput {
-        // Determine primary target: first actor/struct if present, otherwise top-level spec
-        if let primaryType = file.types.first {
-            try transpileType(primaryType, fileEnums: file.enums)
-        } else {
-            try transpileTopLevel(file)
+        // One file is one specification. Checking only the first declaration and reporting PASS for the whole file
+        // would silently skip everything else, so anything beyond a single spec is an error.
+        guard let primaryType = file.types.first else {
+            return try transpileTopLevel(file)
+        }
+        if file.types.count > 1 {
+            let names = file.types.map { "'\($0.name)'" }.joined(separator: ", ")
+            throw SwiftTranspileError(
+                "File declares \(file.types.count) types (\(names)) but only one specification per file can be "
+                    + "checked. Move each type into its own file so none is skipped."
+            )
+        }
+        let strayFuncs = file.topLevelFuncs.map { "func '\($0.name)' (line \($0.location.line))" }
+        let strayVars = file.topLevelVars.map { "'\($0.name)' (line \($0.location.line))" }
+        if !strayFuncs.isEmpty || !strayVars.isEmpty {
+            throw SwiftTranspileError(
+                "File mixes \(primaryType.kind.rawValue) '\(primaryType.name)' with top-level declarations "
+                    + "(\((strayFuncs + strayVars).joined(separator: ", "))) that would not be checked. "
+                    + "Move them inside '\(primaryType.name)' or into a separate spec file."
+            )
+        }
+        return try transpileType(primaryType, fileEnums: file.enums)
+    }
+
+    /// Lowers one function body, tagging any transpile error with the function it came from.
+    private func lowering<T>(_ kind: String, _ name: String, _ location: SourceLocation, _ body: () throws -> T)
+        throws -> T {
+        do {
+            return try body()
+        } catch let error as SwiftTranspileError {
+            if error.message.contains("(line ") { throw error }
+            throw SwiftTranspileError("in \(kind) '\(name)' (line \(location.line)): \(error.message)")
+        }
+    }
+
+    /// Function parameters have no model (there is no caller supplying arguments), so referencing one would be an
+    /// unbound name at check time. Reject up front with the fix.
+    private func rejectParameters(_ fn: SwiftFuncDecl) throws {
+        guard let first = fn.params.first else { return }
+        throw SwiftTranspileError(
+            "func '\(fn.name)' (line \(fn.location.line)) takes parameter '\(first.name)', but function parameters "
+                + "are not supported. Model the argument as a nondeterministic choice inside the body instead: "
+                + "`let \(first.name) = choose(in: <domain>)`."
+        )
+    }
+
+    /// Calls to the spec's own actions are not inlined; dropping them would lose their effect on the state.
+    private func rejectOwnMethodCalls(in fn: SwiftFuncDecl, actionNames: Set<String>) throws {
+        try SwiftASTWalk.forEachExpr(in: fn.body) { expr in
+            guard case .call(let callee, _, _) = expr else { return }
+            let target: String? = switch callee {
+            case .identifier(let name): name
+            case .member(.identifier("self"), let name): name
+            default: nil
+            }
+            if let target, actionNames.contains(target) {
+                throw SwiftTranspileError(
+                    "func '\(fn.name)' (line \(fn.location.line)) calls '\(target)()', another action of this spec. "
+                        + "Calls between actions are not inlined; copy the statements into '\(fn.name)' instead."
+                )
+            }
         }
     }
 
@@ -69,8 +125,16 @@ public struct SwiftToTLATranspiler: Sendable {
             stateVars: file.topLevelVars.filter { !$0.isLet }.map(\.name),
             constNames: file.topLevelVars.filter(\.isLet).map(\.name),
             taskVarName: nil,
-            persistedLocals: []
+            persistedLocals: [],
+            collectionKinds: collectionKinds(of: file.topLevelVars)
         )
+        let declaredActions = Set(
+            file.topLevelFuncs.filter { !isLivenessFunc($0) && !isInvariantFunc($0) }.map(\.name)
+        )
+        for fn in file.topLevelFuncs {
+            try rejectParameters(fn)
+            try rejectOwnMethodCalls(in: fn, actionNames: declaredActions)
+        }
 
         var definitions: [TLADefinition] = []
         var invariants: [String] = []
@@ -84,7 +148,7 @@ public struct SwiftToTLATranspiler: Sendable {
                 throw SwiftTranspileError("Constant '\(v.name)' requires an initializer")
             }
             try definitions.append(
-                TLADefinition(name: v.name, body: ctx.lowerExpr(initExpr, env: ctx.identityStateEnv()))
+                TLADefinition(name: v.name, body: ctx.lowerInitializer(initExpr, of: v.name))
             )
         }
 
@@ -93,22 +157,24 @@ public struct SwiftToTLATranspiler: Sendable {
             guard let initExpr = v.initializer else {
                 throw SwiftTranspileError("State variable '\(v.name)' requires an initial value")
             }
-            return try .binary(.eq, .identifier(v.name), ctx.lowerExpr(initExpr, env: ctx.identityStateEnv()))
+            return try .binary(.eq, .identifier(v.name), ctx.lowerInitializer(initExpr, of: v.name))
         }
         definitions.append(TLADefinition(name: "Init", body: initConj.count == 1 ? initConj[0] : .conj(initConj)))
 
         // Classify functions into invariants, liveness properties, helpers, and actions
         for fn in file.topLevelFuncs {
             if isLivenessFunc(fn) {
-                let expr = try lowerPredicateBody(fn.body, ctx: ctx)
+                let expr = try lowering("func", fn.name, fn.location) { try lowerPredicateBody(fn.body, ctx: ctx) }
                 definitions.append(TLADefinition(name: fn.name, body: expr))
                 properties.append(fn.name)
             } else if isInvariantFunc(fn) {
-                let expr = try lowerPredicateBody(fn.body, ctx: ctx)
+                let expr = try lowering("func", fn.name, fn.location) { try lowerPredicateBody(fn.body, ctx: ctx) }
                 definitions.append(TLADefinition(name: fn.name, body: expr))
                 invariants.append(fn.name)
             } else {
-                let actionExpr = try lowerActionBody(fn.body, ctx: ctx)
+                let actionExpr = try lowering("func", fn.name, fn.location) {
+                    try lowerActionBody(fn.body, ctx: ctx)
+                }
                 definitions.append(TLADefinition(name: fn.name, body: actionExpr))
                 actionNames.append(fn.name)
                 if hasAttr(fn.attributes, "Fair") {
@@ -156,7 +222,7 @@ public struct SwiftToTLATranspiler: Sendable {
         if usesConcurrency {
             var localSet: Set<String> = []
             for m in asyncMethods {
-                let split = ActorSplitter.split(method: m)
+                let split = try ActorSplitter.split(method: m)
                 splitMethods.append(split)
                 localSet.formUnion(split.persistedLocals)
             }
@@ -177,8 +243,14 @@ public struct SwiftToTLATranspiler: Sendable {
             stateVars: stateVars,
             constNames: constVars.map(\.name) + (usesConcurrency ? ["Tasks"] : []),
             taskVarName: usesConcurrency ? "t" : nil,
-            persistedLocals: Set(persistedLocals)
+            persistedLocals: Set(persistedLocals),
+            collectionKinds: collectionKinds(of: decl.vars)
         )
+        let actionNames = Set(decl.funcs.filter { !isLivenessFunc($0) && !isInvariantFunc($0) }.map(\.name))
+        for fn in decl.funcs {
+            try rejectParameters(fn)
+            try rejectOwnMethodCalls(in: fn, actionNames: actionNames)
+        }
 
         var definitions: [TLADefinition] = []
         var invariants: [String] = []
@@ -201,7 +273,7 @@ public struct SwiftToTLATranspiler: Sendable {
                 throw SwiftTranspileError("Constant '\(c.name)' requires an initializer")
             }
             try definitions.append(
-                TLADefinition(name: c.name, body: ctx.lowerExpr(initExpr, env: ctx.identityStateEnv()))
+                TLADefinition(name: c.name, body: ctx.lowerInitializer(initExpr, of: c.name))
             )
         }
 
@@ -211,7 +283,7 @@ public struct SwiftToTLATranspiler: Sendable {
             guard let initExpr = v.initializer else {
                 throw SwiftTranspileError("Stored property '\(v.name)' requires an initial value")
             }
-            try initConj.append(.binary(.eq, .identifier(v.name), ctx.lowerExpr(initExpr, env: ctx.identityStateEnv())))
+            try initConj.append(.binary(.eq, .identifier(v.name), ctx.lowerInitializer(initExpr, of: v.name)))
         }
         if usesConcurrency {
             initConj.append(
@@ -239,7 +311,9 @@ public struct SwiftToTLATranspiler: Sendable {
 
         // Computed properties -> invariants or liveness properties
         for comp in decl.computedVars {
-            let expr = try lowerPredicateBody(comp.body, ctx: ctx)
+            let expr = try lowering("property", comp.name, comp.location) {
+                try lowerPredicateBody(comp.body, ctx: ctx)
+            }
             definitions.append(TLADefinition(name: comp.name, body: expr))
             if hasAttr(comp.attributes, "Liveness") || exprContainsTemporal(expr) {
                 properties.append(comp.name)
@@ -253,13 +327,13 @@ public struct SwiftToTLATranspiler: Sendable {
 
         for fn in decl.funcs {
             if isLivenessFunc(fn) {
-                let expr = try lowerPredicateBody(fn.body, ctx: ctx)
+                let expr = try lowering("func", fn.name, fn.location) { try lowerPredicateBody(fn.body, ctx: ctx) }
                 definitions.append(TLADefinition(name: fn.name, body: expr))
                 properties.append(fn.name)
                 continue
             }
             if isInvariantFunc(fn) {
-                let expr = try lowerPredicateBody(fn.body, ctx: ctx)
+                let expr = try lowering("func", fn.name, fn.location) { try lowerPredicateBody(fn.body, ctx: ctx) }
                 definitions.append(TLADefinition(name: fn.name, body: expr))
                 invariants.append(fn.name)
                 continue
@@ -269,7 +343,7 @@ public struct SwiftToTLATranspiler: Sendable {
                 // Emit one parameterized TLA+ action per atomic step of this async actor method
                 var stepCalls: [TLAExpr] = []
                 for step in split.steps {
-                    let stepExpr = try lowerActorStep(step, ctx: ctx)
+                    let stepExpr = try lowering("func", fn.name, fn.location) { try lowerActorStep(step, ctx: ctx) }
                     definitions.append(TLADefinition(name: step.actionName, params: ["t"], body: stepExpr))
                     stepCalls.append(.apply(.identifier(step.actionName), [.identifier("t")]))
                 }
@@ -303,7 +377,9 @@ public struct SwiftToTLATranspiler: Sendable {
                     }
                 }
             } else {
-                let actionExpr = try lowerActionBody(fn.body, ctx: ctx)
+                let actionExpr = try lowering("func", fn.name, fn.location) {
+                    try lowerActionBody(fn.body, ctx: ctx)
+                }
                 definitions.append(TLADefinition(name: fn.name, body: actionExpr))
                 nextDisjuncts.append(.identifier(fn.name))
                 if hasAttr(fn.attributes, "Fair") {
@@ -343,7 +419,7 @@ public struct SwiftToTLATranspiler: Sendable {
             throw SwiftTranspileError("Specification '\(name)' declares no action functions")
         }
 
-        var defs = definitions
+        var defs = try helperDefinitions(usedBy: definitions) + definitions
         let varsTuple = TLAExpr.tuple(stateVars.map { .identifier($0) })
         defs.append(TLADefinition(name: "vars", body: varsTuple))
 
@@ -382,6 +458,49 @@ public struct SwiftToTLATranspiler: Sendable {
         return TranspileOutput(module: module, config: config)
     }
 
+    /// Emits definitions for the helper operators the lowering refers to, so the generated module is self-contained
+    /// (`Min`/`Max` are not standard-module operators, and Swift's `/` and `%` truncate toward zero whereas TLA+
+    /// `\div` and `%` floor).
+    private func helperDefinitions(usedBy definitions: [TLADefinition]) throws -> [TLADefinition] {
+        let text = TLAFormatter.format(
+            module: TLAModule(name: "Probe", extends: [], constants: [], variables: [], definitions: definitions)
+        )
+        // Parameter names carry a `__` suffix so they can never shadow a state variable of the spec.
+        let params = ["a__", "b__"]
+        var helpers: [TLADefinition] = []
+        func define(_ name: String, _ body: String, params: [String] = params) throws {
+            try helpers.append(TLADefinition(name: name, params: params, body: TLAParser.parseExpression(body)))
+        }
+        if text.contains("Min(") {
+            try define("Min", "IF a__ < b__ THEN a__ ELSE b__")
+        }
+        if text.contains("Max(") {
+            try define("Max", "IF a__ > b__ THEN a__ ELSE b__")
+        }
+        if text.contains("SwiftDiv(") || text.contains("SwiftMod(") {
+            try define("SwiftAbs", "IF a__ < 0 THEN 0 - a__ ELSE a__", params: ["a__"])
+            try define(
+                "SwiftDiv",
+                "IF (a__ < 0) = (b__ < 0) THEN SwiftAbs(a__) \\div SwiftAbs(b__) "
+                    + "ELSE 0 - (SwiftAbs(a__) \\div SwiftAbs(b__))"
+            )
+        }
+        if text.contains("SwiftMod(") {
+            try define("SwiftMod", "a__ - (b__ * SwiftDiv(a__, b__))")
+        }
+        return helpers
+    }
+
+    private func collectionKinds(of vars: [SwiftVarDecl]) -> [String: CollectionKind] {
+        var kinds: [String: CollectionKind] = [:]
+        for v in vars {
+            if let kind = CollectionKind.infer(typeName: v.typeName, initializer: v.initializer) {
+                kinds[v.name] = kind
+            }
+        }
+        return kinds
+    }
+
     // MARK: - Symbolic Action & Predicate Lowering
 
     private struct SymbolicPath {
@@ -399,7 +518,7 @@ public struct SwiftToTLATranspiler: Sendable {
             guards: [],
             choices: []
         )
-        let paths = try executeStatements(stmts, paths: [initial], ctx: ctx)
+        let paths = try executeStatements(stmts, paths: [initial], ctx: ctx, startsCall: true)
         let branchExprs = paths.map { pathToActionExpr($0, ctx: ctx) }
         if branchExprs.isEmpty { return .bool(false) }
         return branchExprs.count == 1 ? branchExprs[0] : .disj(branchExprs)
@@ -417,7 +536,11 @@ public struct SwiftToTLATranspiler: Sendable {
             initial.localEnv[loc] = .index(.identifier("local_\(loc)"), [.identifier("t")])
         }
 
-        let paths = try executeStatements(step.stmts, paths: [initial], ctx: ctx)
+        // Only the first step of a call may treat a failed `guard ... else { return }` as "the call is not enabled";
+        // after a suspension the task is mid-call, so a failed guard must END the call (pc returns to idle).
+        let paths = try executeStatements(
+            step.stmts, paths: [initial], ctx: ctx, startsCall: step.fromLabel == "idle"
+        )
         let branchExprs = paths.map { path -> TLAExpr in
             var copy = path
             let destLabel = copy.returned ? "idle" : step.nextLabel
@@ -460,10 +583,25 @@ public struct SwiftToTLATranspiler: Sendable {
         return body
     }
 
+    /// `true` while the path has not changed any state variable (so abandoning it is indistinguishable from never
+    /// having started the call).
+    private func isUnmodified(_ path: SymbolicPath, ctx: LoweringContext) -> Bool {
+        ctx.stateVars.allSatisfy { v in
+            guard let expr = path.stateEnv[v] else { return true }
+            return expr == .identifier(v)
+        }
+    }
+
+    private func stripAwait(_ expr: SwiftExpr) -> SwiftExpr {
+        if case .awaitExpr(let inner) = expr { return inner }
+        return expr
+    }
+
     private func executeStatements(
         _ stmts: [SwiftStmt],
         paths: [SymbolicPath],
-        ctx: LoweringContext
+        ctx: LoweringContext,
+        startsCall: Bool
     ) throws -> [SymbolicPath] {
         var current = paths
 
@@ -477,7 +615,9 @@ public struct SwiftToTLATranspiler: Sendable {
                 let env = mergedEnv(path)
 
                 switch stmt {
-                case .varDecl(let name, _, let valExpr):
+                case .varDecl(let name, _, let rawValue):
+                    // In a non-suspending context (struct / top-level spec) a top-level `await` is sequential.
+                    let valExpr = stripAwait(rawValue)
                     if let domain = try extractChooseDomain(valExpr, env: env, ctx: ctx) {
                         var copy = path
                         copy.choices.append((name: name, domain: domain))
@@ -504,7 +644,8 @@ public struct SwiftToTLATranspiler: Sendable {
                         nextPaths.append(copy)
                     }
 
-                case .assign(let target, let op, let valExpr):
+                case .assign(let target, let op, let rawValue):
+                    let valExpr = stripAwait(rawValue)
                     var copy = path
                     let rhsExpr: TLAExpr
                     if let domain = try extractChooseDomain(valExpr, env: env, ctx: ctx) {
@@ -523,17 +664,23 @@ public struct SwiftToTLATranspiler: Sendable {
                     okPath.guards.append(c)
                     nextPaths.append(okPath)
 
-                    // If the else body mutates state before returning, also explore it as a branch;
-                    // if it's just `return`, treat `guard` as a clean TLA+ enabling condition (action disabled when
-                    // false).
+                    // A failed guard whose else-body only returns/throws, reached at the very start of a call
+                    // before any state change, is a clean TLA+ enabling condition (the action is simply disabled).
+                    // Otherwise the else-branch is a real path: it keeps the mutations made so far and ENDS the call.
                     let onlyReturn = elseBody.allSatisfy { stmt in
                         if case .return = stmt { return true }
                         return false
                     }
-                    if !onlyReturn {
+                    if !(onlyReturn && startsCall && isUnmodified(path, ctx: ctx)) {
                         var elsePath = path
                         elsePath.guards.append(.unary(.not, c))
-                        let res = try executeStatements(elseBody, paths: [elsePath], ctx: ctx)
+                        var res = try executeStatements(
+                            elseBody, paths: [elsePath], ctx: ctx, startsCall: startsCall
+                        )
+                        // Swift requires a guard's else-body to exit the scope.
+                        for i in res.indices {
+                            res[i].returned = true
+                        }
                         nextPaths.append(contentsOf: res)
                     }
 
@@ -541,14 +688,24 @@ public struct SwiftToTLATranspiler: Sendable {
                     let c = try ctx.lowerExpr(cond, env: env)
                     var thenPath = path
                     thenPath.guards.append(c)
-                    try nextPaths.append(contentsOf: executeStatements(thenBody, paths: [thenPath], ctx: ctx))
+                    try nextPaths.append(contentsOf: executeStatements(
+                        thenBody,
+                        paths: [thenPath],
+                        ctx: ctx,
+                        startsCall: startsCall
+                    ))
 
                     var elsePath = path
                     elsePath.guards.append(.unary(.not, c))
                     if elseBody.isEmpty {
                         nextPaths.append(elsePath)
                     } else {
-                        try nextPaths.append(contentsOf: executeStatements(elseBody, paths: [elsePath], ctx: ctx))
+                        try nextPaths.append(contentsOf: executeStatements(
+                            elseBody,
+                            paths: [elsePath],
+                            ctx: ctx,
+                            startsCall: startsCall
+                        ))
                     }
 
                 case .switch(let subject, let cases):
@@ -568,12 +725,22 @@ public struct SwiftToTLATranspiler: Sendable {
                             casePath.guards.append(armCond)
                             priorConds.append(armCond)
                         }
-                        try nextPaths.append(contentsOf: executeStatements(c.body, paths: [casePath], ctx: ctx))
+                        try nextPaths.append(contentsOf: executeStatements(
+                            c.body,
+                            paths: [casePath],
+                            ctx: ctx,
+                            startsCall: startsCall
+                        ))
                     }
 
                 case .either(let branches):
                     for branch in branches {
-                        try nextPaths.append(contentsOf: executeStatements(branch, paths: [path], ctx: ctx))
+                        try nextPaths.append(contentsOf: executeStatements(
+                            branch,
+                            paths: [path],
+                            ctx: ctx,
+                            startsCall: startsCall
+                        ))
                     }
 
                 case .return:
@@ -583,14 +750,17 @@ public struct SwiftToTLATranspiler: Sendable {
 
                 case .expr(let e):
                     // Support mutating method calls like `arr.append(x)`, `set.insert(x)`, `set.remove(x)`,
-                    // `assume(cond)`
+                    // `flag.toggle()`, `assume(cond)`. Anything else has no model: dropping it would silently
+                    // discard whatever the statement does, so it is an error.
                     var copy = path
-                    if try applyMutatingCall(e, path: &copy, env: env, ctx: ctx) {
-                        nextPaths.append(copy)
-                    } else {
-                        // Pure expression statement (e.g. `await` placeholder or no-op helper)
-                        nextPaths.append(copy)
+                    guard try applyMutatingCall(e, path: &copy, env: env, ctx: ctx) else {
+                        throw SwiftTranspileError(
+                            "Unsupported statement `\(SwiftASTWalk.describe(e))`: it is not an assignment, a supported "
+                                + "mutation (append/insert/remove/removeFirst/toggle on a stored property), "
+                                + "`assume(...)`, or `await`. Its effect would be dropped, so it is rejected."
+                        )
                     }
+                    nextPaths.append(copy)
 
                 case .awaitStmt:
                     nextPaths.append(path)
@@ -678,10 +848,21 @@ public struct SwiftToTLATranspiler: Sendable {
             return true
         }
 
-        // `varName.append(x)`, `varName.insert(x)`, `varName.remove(x)`, `varName.removeFirst()`
-        if case .member(.identifier(let varName), let method) = callee, ctx.stateVars.contains(varName) {
+        // `varName.append(x)`, `varName.insert(x)`, `varName.remove(x)`, `varName.removeFirst()`, `varName.toggle()`
+        // (optionally spelled `self.varName.…`)
+        guard case .member(let receiver, let method) = callee else { return false }
+        let receiverName: String? = switch receiver {
+        case .identifier(let name): name
+        case .member(.identifier("self"), let name): name
+        default: nil
+        }
+        if let varName = receiverName, ctx.stateVars.contains(varName) {
             let cur = env[varName] ?? .identifier(varName)
             switch method {
+            case "toggle":
+                guard args.isEmpty else { return false }
+                path.stateEnv[varName] = .unary(.not, cur)
+                return true
             case "append":
                 guard let arg = args.first else { return false }
                 let val = try ctx.lowerExpr(arg.value, env: env)
@@ -713,7 +894,7 @@ public struct SwiftToTLATranspiler: Sendable {
         env: [String: TLAExpr],
         ctx: LoweringContext
     ) throws -> TLAExpr? {
-        guard case .call(let callee, let args, _) = expr else { return nil }
+        guard case .call(let callee, let args, _) = stripAwait(expr) else { return nil }
         let isChoose = switch callee {
         case .identifier("choose"): true
         case .member(.identifier("TLA"), "choose"): true
@@ -830,6 +1011,32 @@ private struct LoweringContext {
     let constNames: [String]
     let taskVarName: String?
     let persistedLocals: Set<String>
+    /// Statically-known collection shape of stored properties (from their type annotation or initializer).
+    let collectionKinds: [String: CollectionKind]
+
+    /// Operators of the standard modules the generated spec EXTENDS (plus `TLC` helpers) that may be called by name.
+    static let knownOperators: Set<String> = [
+        "Len", "Head", "Tail", "Append", "SubSeq", "Cardinality", "IsFiniteSet", "ToString", "PrintT",
+    ]
+
+    func collectionKind(of expr: SwiftExpr) -> CollectionKind? {
+        switch expr {
+        case .identifier(let name): collectionKinds[name]
+        case .member(.identifier("self"), let name): collectionKinds[name]
+        case .array: .sequence
+        case .dictionary: .dictionary
+        case .call(.identifier("Set"), _, _): .set
+        default: nil
+        }
+    }
+
+    /// Lowers a stored property's initializer; an array literal initializing a `Set` is a set, not a sequence.
+    func lowerInitializer(_ expr: SwiftExpr, of name: String) throws -> TLAExpr {
+        if collectionKinds[name] == .set, case .array(let elems) = expr {
+            return try .setLiteral(elems.map { try lowerExpr($0, env: identityStateEnv()) })
+        }
+        return try lowerExpr(expr, env: identityStateEnv())
+    }
 
     func identityStateEnv() -> [String: TLAExpr] {
         var dict: [String: TLAExpr] = [:]
@@ -894,8 +1101,9 @@ private struct LoweringContext {
             case "+": return .binary(.add, l, r)
             case "-": return .binary(.sub, l, r)
             case "*": return .binary(.mul, l, r)
-            case "/": return .binary(.div, l, r)
-            case "%": return .binary(.mod, l, r)
+            // Swift truncates toward zero; TLA+ `\div` / `%` floor. Go through helpers with Swift semantics.
+            case "/": return .apply(.identifier("SwiftDiv"), [l, r])
+            case "%": return .apply(.identifier("SwiftMod"), [l, r])
             case "...": return .binary(.dotDot, l, r)
             case "..<": return .binary(.dotDot, l, .binary(.sub, r, .int(1)))
             default: throw SwiftTranspileError("Unsupported binary operator '\(op)'")
@@ -918,13 +1126,22 @@ private struct LoweringContext {
                 return .string(member)
             }
             let b = try lowerExpr(base, env: env)
+            let kind = collectionKind(of: base)
             switch member {
             case "count":
-                // Works for sequences (`Len`) if array or sets (`Cardinality`) — use Len for sequences and Cardinality
-                // for sets via helper
-                return .apply(.identifier("Cardinality"), [b])
+                switch kind {
+                case .sequence: return .apply(.identifier("Len"), [b])
+                case .dictionary: return .apply(.identifier("Cardinality"), [.unary(.domain, b)])
+                case .set, nil: return .apply(.identifier("Cardinality"), [b])
+                }
             case "isEmpty":
-                return .binary(.eq, b, .setLiteral([]))
+                // Arrays are sequences (`<<>>`), sets are `{}`, dictionaries are functions: the empty test differs.
+                switch kind {
+                case .sequence: return .binary(.eq, b, .tuple([]))
+                case .set: return .binary(.eq, b, .setLiteral([]))
+                case .dictionary: return .binary(.eq, .unary(.domain, b), .setLiteral([]))
+                case nil: return .binary(.or, .binary(.eq, b, .setLiteral([])), .binary(.eq, b, .tuple([])))
+                }
             case "first":
                 return .apply(.identifier("Head"), [b])
             default:
@@ -938,7 +1155,11 @@ private struct LoweringContext {
             return try lowerCall(callee: callee, args: args, trailing: trailing, env: env)
 
         case .awaitExpr(let inner):
-            return try lowerExpr(inner, env: env)
+            // Lowering this as a plain call would make the surrounding code atomic and hide every interleaving.
+            throw SwiftTranspileError(
+                "await in unsupported position: `await \(SwiftASTWalk.describe(inner))` is nested inside a larger "
+                    + "expression. Hoist it into its own statement (e.g. `let r = await choose(in: ...)`)."
+            )
 
         case .closure:
             throw SwiftTranspileError("Standalone closures are only supported inside quantifiers or either()")
@@ -1014,6 +1235,14 @@ private struct LoweringContext {
                 guard let a = args.first else { throw SwiftTranspileError("cardinality() requires 1 argument") }
                 return try .apply(.identifier("Cardinality"), [lowerExpr(a.value, env: env)])
             default:
+                // TLA+ standard-module operators may be called directly; any other function has no definition in
+                // the generated module (helpers cannot be declared in the Swift subset).
+                guard Self.knownOperators.contains(name) else {
+                    throw SwiftTranspileError(
+                        "Call to unknown function '\(name)(...)': verity has no model for what it returns. "
+                            + "Inline the computation, or model the result with `choose(in: <domain>)`."
+                    )
+                }
                 let loweredArgs = try args.map { try lowerExpr($0.value, env: env) }
                 return .apply(.identifier(name), loweredArgs)
             }
@@ -1025,7 +1254,15 @@ private struct LoweringContext {
             switch method {
             case "contains":
                 guard let a = args.first else { throw SwiftTranspileError("contains() requires 1 argument") }
-                return try .binary(.in, lowerExpr(a.value, env: env), b)
+                let needle = try lowerExpr(a.value, env: env)
+                if collectionKind(of: base) == .sequence {
+                    // Array membership: some index holds the element
+                    return .exists(
+                        bounds: [TLAQuantifierBound(names: ["idx__"], domain: .unary(.domain, b))],
+                        body: .binary(.eq, .index(b, [.identifier("idx__")]), needle)
+                    )
+                }
+                return .binary(.in, needle, b)
             case "union":
                 guard let a = args.first else { throw SwiftTranspileError("union() requires 1 argument") }
                 return try .binary(.cup, b, lowerExpr(a.value, env: env))
@@ -1051,6 +1288,29 @@ private struct LoweringContext {
         switch last {
         case .expr(let e): return e
         case .return(let e): return e
+        default: return nil
+        }
+    }
+}
+
+/// Shape of a Swift collection, needed because TLA+ sequences, sets and functions use different operators.
+enum CollectionKind: Equatable {
+    case sequence
+    case set
+    case dictionary
+
+    static func infer(typeName: String?, initializer: SwiftExpr?) -> Self? {
+        if let typeName {
+            let bare = typeName.hasSuffix("?") ? String(typeName.dropLast()) : typeName
+            if bare.hasPrefix("Set<") || bare == "Set" { return .set }
+            if bare.hasPrefix("["), bare.hasSuffix("]") { return bare.contains(":") ? .dictionary : .sequence }
+            if bare.hasPrefix("Array<") { return .sequence }
+            if bare.hasPrefix("Dictionary<") { return .dictionary }
+        }
+        switch initializer {
+        case .array?: return .sequence
+        case .dictionary?: return .dictionary
+        case .call(.identifier("Set"), _, _)?: return .set
         default: return nil
         }
     }

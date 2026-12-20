@@ -12,7 +12,7 @@
 </p>
 
 1. **State updates happen immediately on `@MainActor`** so the UI reacts right away (e.g. showing a loading indicator or disabling a button against double-taps) before any background work begins.
-2. **Async tasks run off `@MainActor` by default** via `Task.detached(priority:)` (`Executor.background`), keeping heavy CPU or network work from stalling UI frames. Use `Executor.mainActor` (or `AsyncWork.mainActor`) for quick UI-only effects like haptics or focus.
+2. **Async tasks run off `@MainActor` by default** via `Task.detached(priority:)` (`Executor.background`), keeping heavy CPU or network work from stalling UI frames. Use `Executor.mainActor` (or `AsyncWork.mainActor`) for quick UI-only effects like haptics or focus; this requires passing an `onMainActor:` handler to `ViewModel`, otherwise the runtime reports an issue and runs the work with the background handler.
 3. **Results come back one at a time on `@MainActor`:** Multiple background tasks can run in parallel, never mutate `State` directly, and deliver their completion results serially through your state update function.
 
 ## Keeping Production Payloads Out of BFS (`@ProofIgnored`)
@@ -53,7 +53,8 @@ Compose independent child `StateMachine`s into a parent domain with `Compose` an
 - **`Scope`**: Static child feature always present on parent state.
 - **`IfPresent`**: Optional child (`Child.State?`, e.g., sheets/modals/alerts) — automatically cancels all in-flight child work on dismissal and conditionally lifts child invariants and liveness properties.
 - **`IfCase`**: Enum destination switching (`Destination.editor(Editor.State)`) — automatically cancels old case work when switching cases and conditionally lifts child invariants and liveness properties.
-- **`ForEachChild`**: Dynamic collections backed by `IdentifiedList<Child.State>` — automatically cancels removed row work while leaving sibling rows untouched.
+- **`ForEachChild`**: Dynamic collections backed by `IdentifiedList<Child.State>` — automatically cancels removed row work while leaving sibling rows untouched. `IdentifiedList` keeps IDs unique, so it is a `RandomAccessCollection` but not a `MutableCollection`; reorder it with its own `sort(by:)`, `reverse()`, `swapAt`, `shuffle()`, `partition(by:)`, and `move(fromOffsets:toOffset:)`.
+- **Work metadata survives composition**: a child's debounce, cancel group, and streaming flag are lifted through `Scope`/`IfPresent`/`IfCase`/`ForEachChild`/`ForEachStack` (via `StateMachine.workMetadata(for:)`), and cancel groups are namespaced per child and per element.
 - **`ForEachStack`**: Push/pop navigation stacks backed by `NavigationPathState<Child.State>` and `StackIntent` — automatically cancels popped screen work.
 - **Optional `VerityMacros` (`@CaseLenses`, `@ObservableState`)**: `@CaseLenses` synthesizes `static var <case>Lens` and `var is<Case>: Bool` on `enum`s; `@ObservableState` synthesizes per-field `Observation` invalidation so SwiftUI views only re-render when fields they actually read change.
 
@@ -61,10 +62,22 @@ Compose independent child `StateMachine`s into a parent domain with `Compose` an
 
 - **`AsyncWork.stream`**: Long-lived subscriptions (WebSockets, notifications, timers) that emit multiple intents until cancelled — executed via `onStream` in `ViewModel` and bounded in proofs via `maxStreamEmissions(_:)`.
 - **`AsyncWork.debounced`**: Waits a `Duration` on `ViewModel`'s `VerityClock` (defaults automatically to `@Service(\.clock)`) and automatically cancels superseded work in its `cancelGroup`.
+- **`TestClock`**: Virtual time for tests. Work started by `ViewModel` runs on another executor, so call `await clock.waitForSleepers()` before `await clock.advance(by:)` to be sure the debounce has reached its sleep.
+- **`AsyncWork.branching`**: Work with several declared outcomes. Proofs explore every outcome; at runtime the `onBranch:` handler you pass to `ViewModel` performs the operation and returns which outcome happened. Without `onBranch:`, multi-outcome work delivers nothing and reports an issue — the runtime never guesses.
 
 ## App Ecosystem (`@Service`, `SharedBox`, `@SharedValue`, Alerts & Instrumentation)
 
 - **Task-local DI (`ServiceKey`, `ServiceValues`, `@Service`, `withServices`)**: Zero-dependency `@TaskLocal` dependency injection with built-in `\.clock` and `\.dismiss` (`DismissEffect` / `withDismiss`) services.
-- **Shared & Persisted State (`SharedBox`, `@SharedValue`)**: Thread-safe reactive shared state (`values: AsyncStream<Value>`) backed by `InMemoryPersistence`, `UserDefaultsPersistence`, or atomic `FilePersistence`, plus `@SharedValue` for embedding in `State` structs with pure value semantics during proofs.
+- **Shared & Persisted State (`SharedBox`, `@SharedValue`)**: Thread-safe reactive shared state (`values: AsyncStream<Value>`) backed by `InMemoryPersistence`, `UserDefaultsPersistence`, or atomic `FilePersistence`, plus `@SharedValue` for embedding in `State` structs with pure value semantics during proofs. A `ViewModel` whose state embeds a box re-notifies its observers when that box changes, whether the write came from its own reducer or from elsewhere.
 - **Alerts & Confirmation Dialogs**: Value-type `AlertState`, `ConfirmationDialogState`, `DialogButton`, and `DialogIntent` with SwiftUI `.verityAlert` / `.verityConfirmationDialog` modifiers.
 - **Debug & Profiling Wrappers**: Chain `.printChanges("Feature")` for field-level console diffs or `.signpost()` for `OSSignposter` Instruments intervals on any `StateMachine`.
+
+## What Observers See
+
+`ViewModel` notifies `observe`, `states`, `StateSlice`, scoped view models, and SwiftUI when the state changes, including changes that proofs deliberately ignore:
+
+- A change confined to `@ProofIgnored` fields still notifies. If the ignored payload is not `Equatable`, the runtime cannot tell whether it changed and notifies on every dispatch, so prefer `Equatable` payloads.
+- With `@ObservableState`, stored fields are tracked individually; computed properties and `@ProofIgnored` / `@SharedValue` fields fall back to whole-state tracking.
+- A work item's outcome is delivered and its task deregistered in the same main-actor turn, so `cancel(_:)` can never cancel work whose result has already been applied. Cancelling an intent that is still queued drops it without dispatching its `cancellationIntent`.
+- `withServices { ... }` overrides in effect when a `ViewModel` is created or an intent is sent are visible inside the work handlers that intent starts.
+- Misuse that cannot be caught at compile time (a missing `onBranch:` or `onMainActor:`) is reported through the `\.runtimeIssue` service, which prints to standard error by default.

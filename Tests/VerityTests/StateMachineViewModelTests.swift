@@ -428,7 +428,15 @@ struct StateMachineViewModelTests {
     @MainActor
     func backgroundExecutionAndStreaming() async {
         // 1. Formally verify the export state machine (even under cancel races!)
-        let check = HeavyExportMachine().verify(options: VerificationOptions(allowCancelRaces: true))
+        // The user can start/cancel exports indefinitely, and every export leaves work behind (a haptic,
+        // or a late result that lost a cancel race). Identical in-flight items are counted separately, so
+        // the unbudgeted state space is unbounded; budget the user intents to get an exhaustive proof.
+        let exportMachine = HeavyExportMachine()
+        let check = exportMachine.verify {
+            allowIntents { state in exportMachine.userIntents(in: state) }.upTo(4)
+            simulateCancelRaces()
+        }
+        #expect(check.isExhaustive)
         #expect(check.passed, "\(check.report)")
 
         // 2. Execute live ViewModel and confirm thread placement + streamed progress

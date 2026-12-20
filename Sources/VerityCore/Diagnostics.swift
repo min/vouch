@@ -13,14 +13,33 @@ public struct TLADiagnostics: Sendable {
         let stats = result.statistics
         let ms = String(format: "%.2fms", stats.durationSeconds * 1000)
 
+        if result.outcome == .incomplete {
+            lines.append("INCOMPLETE  \(moduleName) — NOT VERIFIED: exploration was cut short")
+            lines.append(
+                "      \(stats.distinctStates) distinct states, \(stats.transitionsExplored) transitions, max depth \(stats.maxDepthReached) (\(ms))"
+            )
+            if stats.hitStateLimit {
+                lines.append("      The max state limit was reached before the state space was exhausted.")
+            }
+            if stats.hitDepthLimit {
+                lines.append("      The max depth limit left reachable states unexpanded.")
+            }
+            lines.append(
+                "      No violation was found in the explored part; unexplored states and all temporal (liveness)"
+            )
+            lines.append("      properties were NOT checked. Raise --max-states / --max-depth or shrink the model.")
+            if includeCoverage {
+                lines.append("")
+                lines.append(formatCoverage(result.coverage))
+            }
+            return lines.joined(separator: "\n")
+        }
+
         if result.passed {
             lines.append("PASS  \(moduleName)")
             lines.append(
                 "      \(stats.distinctStates) distinct states, \(stats.transitionsExplored) transitions, max depth \(stats.maxDepthReached) (\(ms))"
             )
-            if stats.hitStateLimit {
-                lines.append("      NOTE: Stopped early because max state limit was reached.")
-            }
             if includeCoverage {
                 lines.append("")
                 lines.append(formatCoverage(result.coverage))
@@ -91,16 +110,25 @@ public struct TLADiagnostics: Sendable {
         return lines.joined(separator: "\n")
     }
 
-    public static func formatJSON(result: ModelCheckResult, moduleName: String) -> String {
+    /// - Parameter extras: additional top-level string fields (e.g. `tla`, `cfg`, `swiftTest`) so callers can keep
+    ///   stdout a single valid JSON document.
+    public static func formatJSON(
+        result: ModelCheckResult,
+        moduleName: String,
+        extras: [String: String] = [:]
+    ) -> String {
         var dict: [String: Any] = [
             "module": moduleName,
             "passed": result.passed,
+            "complete": result.isComplete,
+            "outcome": result.outcome.rawValue,
             "statistics": [
                 "distinctStates": result.statistics.distinctStates,
                 "transitionsExplored": result.statistics.transitionsExplored,
                 "maxDepthReached": result.statistics.maxDepthReached,
                 "durationSeconds": result.statistics.durationSeconds,
                 "hitStateLimit": result.statistics.hitStateLimit,
+                "hitDepthLimit": result.statistics.hitDepthLimit,
             ],
             "coverage": [
                 "coveredCount": result.coverage.coveredCount,
@@ -131,6 +159,9 @@ public struct TLADiagnostics: Sendable {
             }
             dict["counterexample"] = ceDict
         }
+        for (key, value) in extras where dict[key] == nil {
+            dict[key] = value
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys]),
               let str = String(data: data, encoding: .utf8) else {
             return "{}"
@@ -147,7 +178,7 @@ public struct TLADiagnostics: Sendable {
         lines.append("import Testing")
         lines.append("")
         lines.append("@Test func regression_\(moduleName)_\(safeProp)() {")
-        lines.append("    // Minimal counterexample trace discovered by verity:")
+        lines.append("    // Counterexample trace discovered by verity (shortest under the default BFS strategy):")
         for step in counterexample.steps {
             if step.stepIndex == 0 {
                 lines.append("    // Init: \(step.state.description)")

@@ -107,6 +107,20 @@ public struct TLAEvaluator: Sendable {
         for c in module.constants where env.constants[c] == nil {
             env.constants[c] = .modelValue(c)
         }
+        // Model values introduced by the config (`Procs = {p1, p2}`, `c = m`) are globally-known identifiers, as in
+        // TLC,
+        // so formulas that mention them (e.g. substituted quantified fairness `WF_vars(Step(p1))`) can be evaluated.
+        for constVal in config.constants.values {
+            let names: [String] = switch constVal {
+            case .modelValue(let m): [m]
+            case .modelValueSet(let items): items
+            default: []
+            }
+            for m in names
+                where env.constants[m] == nil && defs[m] == nil && !module.variables.contains(m) {
+                env.constants[m] = .modelValue(m)
+            }
+        }
         baseEnv = env
     }
 
@@ -341,8 +355,8 @@ public struct TLAEvaluator: Sendable {
             }
             throw TLAEvalError("CHOOSE found no element in domain satisfying predicate")
 
-        case .unchanged(let vars):
-            for name in vars {
+        case .unchanged(let rawVars):
+            for name in resolveUnchangedVars(rawVars) {
                 guard let cur = env.state[name], let nxt = env.nextState[name] else {
                     throw TLAEvalError("UNCHANGED '\(name)' requires both current and next state")
                 }
@@ -453,6 +467,8 @@ public struct TLAEvaluator: Sendable {
             return try .bool(evalBool(lhs, in: env) == evalBool(rhs, in: env))
         case .leadsTo:
             throw TLAEvalError("Temporal operator '~>' cannot be evaluated on a single state")
+        case .cartesian:
+            return try evalCartesian(lhs, rhs, in: env)
         default:
             break
         }
@@ -502,15 +518,6 @@ public struct TLAEvaluator: Sendable {
             guard let a = lv.intValue, let b = rv.intValue else { throw TLAEvalError("'..' requires integers") }
             if a > b { return .set([]) }
             return .set((a...b).map { .int($0) })
-        case .cartesian:
-            guard let a = lv.setElements, let b = rv.setElements else { throw TLAEvalError("'\\X' requires sets") }
-            var pairs: [TLAValue] = []
-            for x in a {
-                for y in b {
-                    pairs.append(.sequence([x, y]))
-                }
-            }
-            return .makeSet(pairs)
         case .add:
             guard let a = lv.intValue, let b = rv.intValue else { throw TLAEvalError("'+' requires integers") }
             return .int(a + b)
@@ -965,7 +972,8 @@ public struct TLAEvaluator: Sendable {
             }
             return out
 
-        case .unchanged(let vars):
+        case .unchanged(let rawVars):
+            let vars = resolveUnchangedVars(rawVars)
             var out: [PartialTransition] = []
             for pt in partials {
                 var copy = pt
@@ -1083,6 +1091,45 @@ public struct TLAEvaluator: Sendable {
             }
         }
         return out
+    }
+
+    /// Expands `UNCHANGED vars` where `vars == <<x, y>>` is a defined tuple operator into the underlying variables.
+    private func resolveUnchangedVars(_ names: [String]) -> [String] {
+        names.flatMap { name -> [String] in
+            module.variables.contains(name) ? [name] : extractVarNames(from: .identifier(name))
+        }
+    }
+
+    /// Flattens a syntactic chain `A \X B \X C` into its operands (TLA+ `\X` is n-ary: it yields flat n-tuples).
+    /// An explicitly parenthesised sub-product is wrapped by the parser and therefore stays a nested tuple.
+    private func flattenCartesian(_ expr: TLAExpr, into out: inout [TLAExpr]) {
+        if case .binary(.cartesian, let l, let r) = expr {
+            flattenCartesian(l, into: &out)
+            out.append(r)
+        } else {
+            out.append(expr)
+        }
+    }
+
+    private func evalCartesian(_ lhs: TLAExpr, _ rhs: TLAExpr, in env: TLAEnv) throws -> TLAValue {
+        var operands: [TLAExpr] = []
+        flattenCartesian(lhs, into: &operands)
+        operands.append(rhs)
+        var tuples: [[TLAValue]] = [[]]
+        for operand in operands {
+            guard let elems = try eval(operand, in: env).setElements else {
+                throw TLAEvalError("'\\X' requires sets")
+            }
+            var next: [[TLAValue]] = []
+            next.reserveCapacity(tuples.count * elems.count)
+            for prefix in tuples {
+                for e in elems {
+                    next.append(prefix + [e])
+                }
+            }
+            tuples = next
+        }
+        return .makeSet(tuples.map { .sequence($0) })
     }
 
     /// Extracts variable names from a tuple `<<x, y>>`, single identifier `x`, or definition `vars == <<x, y>>`.

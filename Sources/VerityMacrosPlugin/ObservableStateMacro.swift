@@ -2,10 +2,10 @@ import SwiftSyntax
 import SwiftSyntaxBuilder
 import SwiftSyntaxMacros
 
-public enum ObservableStateMacroError: Error, CustomStringConvertible {
+enum ObservableStateMacroError: Error, CustomStringConvertible {
     case onlyApplicableToStruct
 
-    public var description: String {
+    var description: String {
         switch self {
         case .onlyApplicableToStruct:
             "@ObservableState can only be applied to a struct declaration."
@@ -14,7 +14,9 @@ public enum ObservableStateMacroError: Error, CustomStringConvertible {
 }
 
 /// Synthesizes `FieldObservableState` conformance comparing each stored `var` property so `ViewModel`
-/// emits fine-grained per-field `Observation` notifications.
+/// emits fine-grained per-field `Observation` notifications. Computed properties and `@ProofIgnored` /
+/// `@SharedValue` fields are left out of `observableFieldKeyPaths`, so `ViewModel` observes them through
+/// the whole state.
 public struct ObservableStateMacro: ExtensionMacro {
     public static func expansion(
         of _: AttributeSyntax,
@@ -36,11 +38,13 @@ public struct ObservableStateMacro: ExtensionMacro {
             if varDecl.modifiers.contains(where: { $0.name.text == "static" || $0.name.text == "class" }) {
                 continue
             }
-            // Skip `@ProofIgnored` fields (may hold non-Equatable payloads)
-            let isProofIgnored = varDecl.attributes.contains { attr in
-                attr.as(AttributeSyntax.self)?.attributeName.trimmedDescription == "ProofIgnored"
+            // Skip `@ProofIgnored` / `@SharedValue` fields: their `==` is proof identity, not a change
+            // signal, so `ViewModel` observes them through the whole state instead.
+            let hasProofOnlyEquality = varDecl.attributes.contains { attr in
+                let name = attr.as(AttributeSyntax.self)?.attributeName.trimmedDescription
+                return name == "ProofIgnored" || name == "SharedValue"
             }
-            if isProofIgnored { continue }
+            if hasProofOnlyEquality { continue }
 
             for binding in varDecl.bindings {
                 // Skip computed properties
@@ -70,8 +74,14 @@ public struct ObservableStateMacro: ExtensionMacro {
             "if changed_\(name) { registrar.didSet(subject, keyPath: statePath.appending(path: \\.\(name))) }"
         }.joined(separator: "\n")
 
+        let keyPathList = storedProps.map { "\\Self.\($0)" }.joined(separator: ", ")
+
         let extDecl: DeclSyntax = """
         extension \(type.trimmed): Verity.FieldObservableState {
+            \(raw: access)static var observableFieldKeyPaths: [PartialKeyPath<Self>] {
+                [\(raw: keyPathList)]
+            }
+
             @MainActor
             \(raw: access)static func withChangedFieldNotifications<Subject: Observation.Observable>(
                 from old: Self,

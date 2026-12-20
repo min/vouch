@@ -19,14 +19,6 @@ public struct PresentedViewModel<
     }
 }
 
-@MainActor
-private final class StateCache<Value> {
-    var last: Value
-    init(_ value: Value) {
-        last = value
-    }
-}
-
 // MARK: - Dynamic Scoping on ViewModel
 
 public extension ViewModel {
@@ -56,9 +48,12 @@ public extension ViewModel {
             cancel: { [weak self] childIntent in
                 self?.cancel(embedIntent(childIntent))
             },
-            observe: { [weak self] deliverInitial, handler in
-                guard let self else { return ObservationToken {} }
-                return observe(statePath, deliverInitial: deliverInitial) { maybeChild in
+            observe: { [weak self] deliverInitial, onFinish, handler in
+                guard let self else {
+                    onFinish?()
+                    return ObservationToken {}
+                }
+                return observe(statePath, deliverInitial: deliverInitial, onFinish: onFinish) { maybeChild in
                     if let child = maybeChild {
                         cache.last = child
                         handler(child)
@@ -96,9 +91,12 @@ public extension ViewModel {
             cancel: { [weak self] childIntent in
                 self?.cancel(embedIntent(childIntent))
             },
-            observe: { [weak self] deliverInitial, handler in
-                guard let self else { return ObservationToken {} }
-                return observe(enumPath, deliverInitial: deliverInitial) { enumValue in
+            observe: { [weak self] deliverInitial, onFinish, handler in
+                guard let self else {
+                    onFinish?()
+                    return ObservationToken {}
+                }
+                return observe(enumPath, deliverInitial: deliverInitial, onFinish: onFinish) { enumValue in
                     if let child = stateLens.extract(enumValue) {
                         cache.last = child
                         handler(child)
@@ -132,11 +130,15 @@ public extension ViewModel {
             cancel: { [weak self] childIntent in
                 self?.cancel(embedIntent(id, childIntent))
             },
-            observe: { [weak self] deliverInitial, handler in
-                guard let self else { return ObservationToken {} }
+            observe: { [weak self] deliverInitial, onFinish, handler in
+                guard let self else {
+                    onFinish?()
+                    return ObservationToken {}
+                }
                 var lastSeen: ChildState? = deliverInitial ? nil : initial
-                return observe(deliverInitial: deliverInitial) { newState in
-                    if let current = newState[keyPath: listPath][id: id], current != lastSeen {
+                return observe(deliverInitial: deliverInitial, onFinish: onFinish) { newState in
+                    if let current = newState[keyPath: listPath][id: id],
+                       !PresentationContext.isUnchanged(lastSeen, current) {
                         lastSeen = current
                         cache.last = current
                         handler(current)
@@ -183,11 +185,15 @@ public extension ViewModel {
             cancel: { [weak self] childIntent in
                 self?.cancel(embedIntent(id, childIntent))
             },
-            observe: { [weak self] deliverInitial, handler in
-                guard let self else { return ObservationToken {} }
+            observe: { [weak self] deliverInitial, onFinish, handler in
+                guard let self else {
+                    onFinish?()
+                    return ObservationToken {}
+                }
                 var lastSeen: Element? = deliverInitial ? nil : initial
-                return observe(deliverInitial: deliverInitial) { newState in
-                    if let current = newState[keyPath: stackPath][id: id], current != lastSeen {
+                return observe(deliverInitial: deliverInitial, onFinish: onFinish) { newState in
+                    if let current = newState[keyPath: stackPath][id: id],
+                       !PresentationContext.isUnchanged(lastSeen, current) {
                         lastSeen = current
                         cache.last = current
                         handler(current)

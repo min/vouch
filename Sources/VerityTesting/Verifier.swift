@@ -18,6 +18,16 @@ public struct VerificationOptions: Sendable {
     /// When `true`, verification fails if any declared user intent has 0 hits (dead/unreachable action).
     public var requireFullCoverage: Bool
     public var strategy: SearchStrategy
+    /// When `false` (the default), a run whose exploration was cut short by `maxStates`, `maxDepth`, or
+    /// `maxInFlightWork` reports `passed == false`: part of the state space was never checked, so the
+    /// run is not a proof. Set to `true` to accept a bounded check; the report then says so prominently
+    /// and liveness properties are reported as not checked.
+    public var allowBoundedExploration: Bool
+    /// When `true`, also explores cancellation that delivers no intent: `ViewModel.cancel(_:)` for an
+    /// origin whose `cancellationIntent(for:)` is `nil`, and `ViewModel.cancelAllWork()`. Both drop
+    /// in-flight work without changing state, which can strand a state that was waiting on that work.
+    /// Off by default because it only matters for apps that call those APIs.
+    public var exploreSilentCancellation: Bool
 
     public init(
         maxStates: Int = 100_000,
@@ -28,8 +38,12 @@ public struct VerificationOptions: Sendable {
         checkLiveness: Bool = true,
         allowCancelRaces: Bool = false,
         requireFullCoverage: Bool = false,
-        strategy: SearchStrategy = .bfs
+        strategy: SearchStrategy = .bfs,
+        allowBoundedExploration: Bool = false,
+        exploreSilentCancellation: Bool = false
     ) {
+        self.allowBoundedExploration = allowBoundedExploration
+        self.exploreSilentCancellation = exploreSilentCancellation
         self.maxStates = maxStates
         self.maxDepth = maxDepth
         self.maxInFlightWork = maxInFlightWork
@@ -39,6 +53,37 @@ public struct VerificationOptions: Sendable {
         self.allowCancelRaces = allowCancelRaces
         self.requireFullCoverage = requireFullCoverage
         self.strategy = strategy
+    }
+}
+
+/// An exploration bound that was actually reached during a verification run.
+public enum ExplorationBound: Sendable, Hashable, CustomStringConvertible {
+    /// The distinct-snapshot cap was reached; remaining states were never visited.
+    case maxStates(Int)
+    /// At least one state at the depth cap still had outgoing transitions that were not followed.
+    case maxDepth(Int)
+    /// At least one transition was discarded because it would exceed the in-flight work cap.
+    case maxInFlightWork(Int)
+    /// At least one stream reached its per-path emission cap; later emissions were not explored.
+    case maxStreamEmissions(Int)
+
+    /// `true` when hitting this bound leaves reachable behaviour unchecked in a way that voids the proof.
+    /// `maxStreamEmissions` is a declared modelling bound (streams are unbounded by nature), so it is
+    /// reported but does not fail the run.
+    public var truncatesProof: Bool {
+        switch self {
+        case .maxStates, .maxDepth, .maxInFlightWork: true
+        case .maxStreamEmissions: false
+        }
+    }
+
+    public var description: String {
+        switch self {
+        case .maxStates(let limit): "maxStates limit (\(limit)) reached"
+        case .maxDepth(let limit): "maxDepth limit (\(limit)) cut off deeper transitions"
+        case .maxInFlightWork(let limit): "maxInFlightWork limit (\(limit)) discarded transitions"
+        case .maxStreamEmissions(let limit): "maxStreamEmissions limit (\(limit)) reached"
+        }
     }
 }
 
@@ -73,6 +118,12 @@ public enum VerificationEvent<Intent: Sendable, Work: Sendable>: Sendable, Custo
     case user(Intent)
     case cancelled(Intent, delivered: Intent)
     case workCompleted(Work, delivered: Intent)
+    /// In-flight work was cancelled without delivering any intent (`exploreSilentCancellation`):
+    /// `origin` is the cancelled intent, or `nil` for `ViewModel.cancelAllWork()`.
+    case workDropped(origin: Intent?)
+    /// Non-streaming work that declares no outcomes finished without delivering an intent
+    /// (fire-and-forget work). The runtime simply deregisters it.
+    case workFinished(Work)
 
     public var description: String {
         switch self {
@@ -84,6 +135,10 @@ public enum VerificationEvent<Intent: Sendable, Work: Sendable>: Sendable, Custo
             "cancel(\(original)) -> \(cancelIntent)"
         case .workCompleted(let work, let intent):
             "work \(work) -> \(intent)"
+        case .workDropped(let origin):
+            if let origin { "cancel(\(origin)) [no cancellationIntent]" } else { "cancelAllWork()" }
+        case .workFinished(let work):
+            "work \(work) finished [no outcome]"
         }
     }
 }
@@ -93,17 +148,21 @@ public struct VerificationStep<M: StateMachine>: Sendable {
     public let event: VerificationEvent<M.Intent, M.Work>
     public let state: M.State
     public let inFlight: Set<M.Work>
+    /// How many identical instances of each work item are in flight (the runtime tracks a multiset).
+    public let inFlightCounts: [M.Work: Int]
 
     public init(
         stepIndex: Int,
         event: VerificationEvent<M.Intent, M.Work>,
         state: M.State,
-        inFlight: Set<M.Work>
+        inFlight: Set<M.Work>,
+        inFlightCounts: [M.Work: Int]? = nil
     ) {
         self.stepIndex = stepIndex
         self.event = event
         self.state = state
         self.inFlight = inFlight
+        self.inFlightCounts = inFlightCounts ?? Dictionary(uniqueKeysWithValues: inFlight.map { ($0, 1) })
     }
 }
 
@@ -132,20 +191,30 @@ public struct StateMachineCoverage: Sendable, Equatable {
     public let workOutcomes: [ActionCoverageEntry]
     public let cancellations: [ActionCoverageEntry]
     public let totalTransitions: Int
+    /// User intents that were enabled at least once but never changed state, spawned work, or cancelled
+    /// work in any explored state (the reducer ignored them everywhere). They have `hitCount == 0`.
+    public let noEffectUserIntents: [String]
+    /// Dynamic `allowIntents { ... }` / `UserIntents { ... }` rules that never produced an effective intent.
+    public let vacuousDynamicRules: [String]
 
     public init(
         userIntents: [ActionCoverageEntry] = [],
         workOutcomes: [ActionCoverageEntry] = [],
         cancellations: [ActionCoverageEntry] = [],
-        totalTransitions: Int = 0
+        totalTransitions: Int = 0,
+        noEffectUserIntents: [String] = [],
+        vacuousDynamicRules: [String] = []
     ) {
+        self.noEffectUserIntents = noEffectUserIntents
+        self.vacuousDynamicRules = vacuousDynamicRules
         self.userIntents = userIntents
         self.workOutcomes = workOutcomes
         self.cancellations = cancellations
         self.totalTransitions = totalTransitions
     }
 
-    /// Declared user intents whose guard/precondition was NEVER enabled in any reachable state.
+    /// Declared user intents that never fired effectively: either the guard/precondition was never
+    /// enabled in any reachable state, or the reducer ignored the intent everywhere (`noEffectUserIntents`).
     public var deadUserIntents: [String] {
         userIntents.filter { $0.hitCount == 0 }.map(\.action)
     }
@@ -174,7 +243,13 @@ public struct StateMachineCoverage: Sendable, Equatable {
                     totalTransitions > 0
                         ? String(format: "%5.1f%%", (Double(entry.hitCount) / Double(totalTransitions)) * 100.0)
                         : "  0.0%"
-                let warn = entry.hitCount == 0 ? "  <-- UNREACHABLE (0 hits)" : ""
+                let warn = if entry.hitCount > 0 {
+                    ""
+                } else if noEffectUserIntents.contains(entry.action) {
+                    "  <-- NO EFFECT (enabled, but never changed state or work)"
+                } else {
+                    "  <-- UNREACHABLE (0 hits)"
+                }
                 lines.append("    \(padded)  \(String(format: "%6d", entry.hitCount)) hits (\(share))\(warn)")
             }
         }
@@ -182,6 +257,9 @@ public struct StateMachineCoverage: Sendable, Equatable {
         appendSection("User Intents", entries: userIntents)
         appendSection("Work Outcomes", entries: workOutcomes)
         appendSection("External Cancellations", entries: cancellations)
+        for rule in vacuousDynamicRules {
+            lines.append("  \(rule)  <-- VACUOUS (never produced an effective intent)")
+        }
         return lines.joined(separator: "\n")
     }
 }
@@ -227,6 +305,23 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
     public let statistics: ModelCheckStatistics
     public let coverage: StateMachineCoverage
     public let stateSpaceDiagnostics: StateSpaceDiagnostics
+    /// Every exploration bound that was actually reached. Empty means the declared model was explored
+    /// exhaustively.
+    public let boundsHit: [ExplorationBound]
+    /// `false` when liveness properties were declared but skipped because exploration was truncated
+    /// (liveness cannot be decided on a partial graph).
+    public let livenessChecked: Bool
+
+    /// `true` when no bound of any kind cut the exploration short.
+    public var isExhaustive: Bool {
+        boundsHit.isEmpty
+    }
+
+    /// Bounds that left reachable behaviour unchecked (`maxStates`, `maxDepth`, `maxInFlightWork`).
+    /// When non-empty the run is not a proof; `passed` is `true` only with `allowBoundedExploration`.
+    public var truncatingBounds: [ExplorationBound] {
+        boundsHit.filter(\.truncatesProof)
+    }
 
     public init(
         machineName: String,
@@ -234,8 +329,12 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
         counterexample: VerificationTrace<M>?,
         statistics: ModelCheckStatistics,
         coverage: StateMachineCoverage = StateMachineCoverage(),
-        stateSpaceDiagnostics: StateSpaceDiagnostics = StateSpaceDiagnostics()
+        stateSpaceDiagnostics: StateSpaceDiagnostics = StateSpaceDiagnostics(),
+        boundsHit: [ExplorationBound] = [],
+        livenessChecked: Bool = true
     ) {
+        self.boundsHit = boundsHit
+        self.livenessChecked = livenessChecked
         self.machineName = machineName
         self.passed = passed
         self.counterexample = counterexample
@@ -257,23 +356,55 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
         var lines: [String] = []
         let ms = String(format: "%.2fms", statistics.durationSeconds * 1000)
 
+        func appendBoundNotes() {
+            for bound in boundsHit {
+                switch bound {
+                case .maxStates, .maxDepth, .maxInFlightWork:
+                    lines.append("      NOTE: \(bound); states beyond it were NOT checked.")
+                case .maxStreamEmissions(let limit):
+                    lines.append(
+                        "      NOTE: each stream was explored for at most \(limit) emissions (maxStreamEmissions); "
+                            + "behaviour after more emissions was not explored."
+                    )
+                }
+            }
+            if !livenessChecked {
+                lines.append("      NOTE: liveness properties were NOT checked (exploration was truncated).")
+            }
+            if statistics.hitStateLimit, !stateSpaceDiagnostics.fieldCardinalities.isEmpty {
+                lines.append("")
+                lines.append(stateSpaceDiagnostics.report)
+            }
+        }
+
         if passed {
-            lines.append("PASS  \(machineName)")
+            if truncatingBounds.isEmpty {
+                lines.append("PASS  \(machineName)")
+            } else {
+                lines.append("PASS (BOUNDED CHECK - NOT A PROOF)  \(machineName)")
+            }
             lines.append(
                 "      \(statistics.distinctStates) distinct states, \(statistics.transitionsExplored) transitions, max depth \(statistics.maxDepthReached) (\(ms))"
             )
-            if statistics.hitStateLimit {
-                lines.append("      NOTE: Stopped early because maxStates limit was reached.")
-                if !stateSpaceDiagnostics.fieldCardinalities.isEmpty {
-                    lines.append("")
-                    lines.append(stateSpaceDiagnostics.report)
-                }
-            }
+            appendBoundNotes()
             return lines.joined(separator: "\n")
         }
 
         guard let ce = counterexample else {
-            return "FAIL  \(machineName)"
+            guard !truncatingBounds.isEmpty else { return "FAIL  \(machineName)" }
+            lines.append("FAIL  \(machineName) — EXPLORATION TRUNCATED (not a proof)")
+            lines.append(
+                "      \(statistics.distinctStates) distinct states, \(statistics.transitionsExplored) transitions, max depth \(statistics.maxDepthReached) (\(ms))"
+            )
+            lines
+                .append(
+                    "      No violation was found in the explored part, but part of the state space was never visited."
+                )
+            appendBoundNotes()
+            lines.append(
+                "      Tighten `.upTo(...)` budgets or raise the bound; or add `allowBoundedExploration()` to accept a bounded check."
+            )
+            return lines.joined(separator: "\n")
         }
 
         let headline = switch ce.kind {
@@ -301,7 +432,7 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
 
         var prevFields: [(String, String)]?
         var prevStateDesc: String?
-        var prevInFlight: Set<M.Work>?
+        var prevInFlight: [M.Work: Int]?
 
         for (idx, step) in ce.steps.enumerated() {
             let loopTag = ce.loopStartIndex == idx ? "  <-- cycle starts here" : ""
@@ -335,11 +466,14 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
             }
 
             if !step.inFlight.isEmpty || prevInFlight?.isEmpty == false {
-                let fxChanged = prevInFlight != nil && prevInFlight != step.inFlight
-                let fxList = step.inFlight.map { "\($0)" }.sorted().joined(separator: ", ")
+                let fxChanged = prevInFlight != nil && prevInFlight != step.inFlightCounts
+                let fxList = step.inFlightCounts
+                    .map { work, count in count > 1 ? "\(work) x\(count)" : "\(work)" }
+                    .sorted()
+                    .joined(separator: ", ")
                 lines.append("   \(fxChanged ? "*" : " ") inFlight = [\(fxList)]")
             }
-            prevInFlight = step.inFlight
+            prevInFlight = step.inFlightCounts
         }
 
         if let loopStart = ce.loopStartIndex {
@@ -383,6 +517,10 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
             case .workCompleted(let work, let intent):
                 lines.append("    // Work completed: \(work)")
                 lines.append("    _ = machine.reduce(&state, intent: .\(intent))")
+            case .workDropped(let origin):
+                lines.append("    // Work cancelled without an intent: \(origin.map { "\($0)" } ?? "cancelAllWork()")")
+            case .workFinished(let work):
+                lines.append("    // Work finished without an outcome: \(work)")
             }
         }
         lines.append("    // Violates \(ce.kind.rawValue): \(ce.propertyName)")
@@ -397,6 +535,21 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
 public extension StateMachine {
     /// Exhaustively model-checks this `StateMachine` across all interleavings of user intents,
     /// in-flight async effect completions (including out-of-order delivery), and cancellations.
+    ///
+    /// What a passing result means, and what it does not:
+    /// - `passed` is `true` only if the declared model was explored without hitting `maxStates`,
+    ///   `maxDepth`, or `maxInFlightWork` (see `VerificationResult.boundsHit`), unless
+    ///   `allowBoundedExploration` is set, in which case the report is labelled a bounded check.
+    /// - In-flight work is a multiset: identical work items are separate tasks. An intent that spawns
+    ///   work and can fire without limit makes the state space unbounded; give it a guard or `.upTo(n)`.
+    /// - Liveness assumes only that non-streaming work with at least one outcome eventually completes.
+    ///   User intents, cancellations, and stream emissions are never assumed to happen.
+    /// - `@ProofIgnored` fields are excluded from state identity. Invariants are evaluated on every
+    ///   generated successor, so an invariant that reads an ignored field is checked on each one, but
+    ///   two states that differ only in ignored fields are explored once: behaviour that depends on an
+    ///   ignored value (a reducer branching on it) is only explored for the first value seen. Do not
+    ///   mark a field `@ProofIgnored` if the reducer reads it.
+    /// - Counterexamples are shortest only under `.bfs` (the default).
     func verify(
         invariants extraInvariants: [Invariant<State>] = [],
         liveness extraLiveness: [Liveness<State>] = [],
@@ -433,22 +586,97 @@ func runProofPlan<M: StateMachine>(machine: M, plan: ProofPlan<M>) -> Verificati
 // MARK: - Exhaustive StateMachine Verifier
 
 private struct StateMachineVerifier<M: StateMachine>: Sendable {
+    typealias Event = VerificationEvent<M.Intent, M.Work>
+    typealias Edge = (event: Event, target: Int)
+
     struct InFlightEntry: Hashable, Sendable {
         let work: M.Work
         let originIntent: M.Intent
+        /// `true` for work that was cancelled but whose result was already on its way (`allowCancelRaces`).
+        /// It is no longer registered with the runtime, so it cannot be cancelled again; it can only
+        /// deliver its late outcome once.
+        var lateAfterCancel = false
+    }
+
+    /// Multiset of in-flight work. The runtime keys every launched task by its own identity, so two
+    /// identical `(work, originIntent)` items are two tasks that complete independently.
+    struct InFlightBag: Hashable, Sendable {
+        private(set) var counts: [InFlightEntry: Int] = [:]
+        private(set) var total = 0
+
+        var isEmpty: Bool {
+            total == 0
+        }
+
+        var distinctEntries: [InFlightEntry] {
+            Array(counts.keys)
+        }
+
+        var workCounts: [M.Work: Int] {
+            var out: [M.Work: Int] = [:]
+            for (entry, count) in counts {
+                out[entry.work, default: 0] += count
+            }
+            return out
+        }
+
+        var distinctWork: Set<M.Work> {
+            Set(counts.keys.map(\.work))
+        }
+
+        /// Origins of work that is still registered (and therefore still cancellable).
+        var originIntents: Set<M.Intent> {
+            Set(counts.keys.filter { !$0.lateAfterCancel }.map(\.originIntent))
+        }
+
+        func count(of entry: InFlightEntry) -> Int {
+            counts[entry, default: 0]
+        }
+
+        mutating func insert(_ entry: InFlightEntry, count: Int = 1) {
+            counts[entry, default: 0] += count
+            total += count
+        }
+
+        mutating func removeOne(_ entry: InFlightEntry) {
+            guard let count = counts[entry] else { return }
+            counts[entry] = count > 1 ? count - 1 : nil
+            total -= 1
+        }
+
+        /// Keeps every instance of the entries satisfying `keep` (cancellation removes all matching tasks).
+        func filter(_ keep: (InFlightEntry) -> Bool) -> Self {
+            var out = Self()
+            for (entry, count) in counts where keep(entry) {
+                out.counts[entry] = count
+                out.total += count
+            }
+            return out
+        }
     }
 
     struct Snapshot: Hashable, Sendable {
         let state: M.State
-        let entries: Set<InFlightEntry>
+        let entries: InFlightBag
         /// Tracks how many times each budgeted `Action(..., maxTimes:)` rule has fired.
         let actionCounts: [Int]
         /// Tracks emissions per active streaming `AsyncWork.stream` item (empty when no streams exist).
         let streamCounts: [M.Work: Int]
+    }
 
-        var inFlight: Set<M.Work> {
-            Set(entries.map(\.work))
-        }
+    struct Transition {
+        let event: Event
+        let next: Snapshot
+        /// Index of the `actionRules` entry that produced this user intent, if any.
+        let ruleIndex: Int?
+    }
+
+    struct Expansion {
+        var transitions: [Transition] = []
+        /// At least one transition was discarded because it exceeded `maxInFlightWork`.
+        var droppedByInFlightCap = false
+        /// At least one stream could have emitted but had reached `maxStreamEmissions`.
+        var streamCapReached = false
     }
 
     let machine: M
@@ -466,23 +694,39 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
 
         var snapshots: [Snapshot] = []
         var snapshotToId: [Snapshot: Int] = [:]
-        var edges: [[(event: VerificationEvent<M.Intent, M.Work>, target: Int)]] = []
-        var parent: [Int: (from: Int, event: VerificationEvent<M.Intent, M.Work>)] = [:]
+        var edges: [[Edge]] = []
+        var parent: [Int: (from: Int, event: Event)] = [:]
         var depth: [Int] = []
+        // `true` once a node's outgoing transitions were counted, checked, and recorded.
+        var expanded: [Bool] = []
+        // `true` while a node sits in the frontier waiting to be (re)processed.
+        var queued: [Bool] = []
 
-        func intern(_ snap: Snapshot, d: Int, p: (Int, VerificationEvent<M.Intent, M.Work>)? = nil) -> (Int, Bool) {
+        func intern(_ snap: Snapshot, d: Int, p: (Int, Event)? = nil) -> (Int, Bool) {
             if let id = snapshotToId[snap] { return (id, false) }
             let id = snapshots.count
             snapshots.append(snap)
             snapshotToId[snap] = id
             edges.append([])
             depth.append(d)
+            expanded.append(false)
+            queued.append(true)
             if let p { parent[id] = p }
             return (id, true)
         }
 
+        func step(_ index: Int, _ event: Event, _ snap: Snapshot) -> VerificationStep<M> {
+            VerificationStep(
+                stepIndex: index,
+                event: event,
+                state: snap.state,
+                inFlight: snap.entries.distinctWork,
+                inFlightCounts: snap.entries.workCounts
+            )
+        }
+
         func trace(to id: Int) -> [VerificationStep<M>] {
-            var chain: [(event: VerificationEvent<M.Intent, M.Work>, id: Int)] = []
+            var chain: [(event: Event, id: Int)] = []
             var cur = id
             while let p = parent[cur] {
                 chain.append((p.event, cur))
@@ -490,15 +734,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             }
             chain.append((.initial, cur))
             chain.reverse()
-            return chain.enumerated().map { idx, item in
-                let snap = snapshots[item.id]
-                return VerificationStep(
-                    stepIndex: idx,
-                    event: item.event,
-                    state: snap.state,
-                    inFlight: snap.inFlight
-                )
-            }
+            return chain.enumerated().map { idx, item in step(idx, item.event, snapshots[item.id]) }
         }
 
         func stats(transitions: Int, maxDepth: Int, hitLimit: Bool) -> ModelCheckStatistics {
@@ -514,7 +750,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         let initialCounts = Array(repeating: 0, count: actionRules?.count ?? 0)
         let initSnap = Snapshot(
             state: machine.initialState,
-            entries: [],
+            entries: InFlightBag(),
             actionCounts: initialCounts,
             streamCounts: [:]
         )
@@ -534,15 +770,24 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var transitionsExplored = 0
         var maxDepthReached = 0
         var hitLimit = false
+        var inFlightCapHit = false
+        var streamCapHit = false
+        // Unexpanded nodes sitting at the depth cap that still have outgoing transitions.
+        var depthCutNodes: Set<Int> = []
         let needEdges = options.checkLiveness && !liveness.isEmpty
 
         var userHits: [String: Int] = [:]
+        var userEnabled: Set<String> = []
         var workHits: [String: Int] = [:]
         var cancelHits: [String: Int] = [:]
+        var dynamicRuleEffective: [Int: Bool] = [:]
         if let rules = actionRules {
-            for rule in rules {
+            for (ruleIdx, rule) in rules.enumerated() {
                 for declared in rule.declaredIntents {
                     userHits[cleanLabel(declared)] = 0
+                }
+                if rule.declaredIntents.isEmpty {
+                    dynamicRuleEffective[ruleIdx] = false
                 }
             }
         }
@@ -556,7 +801,10 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 cancellations: cancelHits.keys.sorted().map { key in
                     ActionCoverageEntry(action: key, hitCount: cancelHits[key] ?? 0)
                 },
-                totalTransitions: transitionsExplored
+                totalTransitions: transitionsExplored,
+                noEffectUserIntents: userEnabled.filter { userHits[$0] == 0 }.sorted(),
+                vacuousDynamicRules: dynamicRuleEffective.filter { !$0.value }.keys.sorted()
+                    .map { "dynamic allowIntents rule #\($0 + 1)" }
             )
         }
 
@@ -567,15 +815,38 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             } else {
                 curId = frontier.removeLast()
             }
+            // A node can be queued more than once (DFS depth relaxation); stale entries are skipped.
+            guard queued[curId] else { continue }
+            queued[curId] = false
 
             let curDepth = depth[curId]
             if curDepth > maxDepthReached { maxDepthReached = curDepth }
-            if let maxD = options.maxDepth, curDepth >= maxD { continue }
 
             let curSnap = snapshots[curId]
-            let nextTransitions = enumerateTransitions(from: curSnap)
+            let expansion = enumerateTransitions(from: curSnap)
 
-            if nextTransitions.isEmpty, options.checkDeadlock {
+            if let maxD = options.maxDepth, curDepth >= maxD {
+                // Not expanded. Only a real truncation if something was actually left unexplored.
+                if !expansion.transitions.isEmpty || expansion.droppedByInFlightCap {
+                    depthCutNodes.insert(curId)
+                }
+                continue
+            }
+            depthCutNodes.remove(curId)
+
+            // A node already expanded is only revisited to relax its successors' depths (DFS + maxDepth);
+            // its transitions were already counted, checked, and recorded.
+            let firstExpansion = !expanded[curId]
+            expanded[curId] = true
+
+            if firstExpansion {
+                if expansion.droppedByInFlightCap { inFlightCapHit = true }
+                if expansion.streamCapReached { streamCapHit = true }
+            }
+
+            // A state whose only remaining behaviour was cut by a bound is not a real deadlock.
+            if firstExpansion, expansion.transitions.isEmpty, options.checkDeadlock,
+               !expansion.droppedByInFlightCap, !expansion.streamCapReached {
                 return VerificationResult(
                     machineName: name,
                     passed: false,
@@ -587,54 +858,53 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 )
             }
 
-            for (event, nextSnap) in nextTransitions {
-                transitionsExplored += 1
-                switch event {
-                case .initial:
-                    break
-                case .user(let intent):
-                    userHits[cleanLabel(intent), default: 0] += 1
-                case .workCompleted(_, let delivered):
-                    workHits[cleanLabel(delivered), default: 0] += 1
-                case .cancelled(let origin, _):
-                    cancelHits[cleanLabel(origin), default: 0] += 1
-                }
+            for transition in expansion.transitions {
+                let event = transition.event
+                let nextSnap = transition.next
 
-                for transInv in transitionInvariants where !transInv.check(curSnap.state, event, nextSnap.state) {
-                    var steps = trace(to: curId)
-                    steps.append(
-                        VerificationStep(
-                            stepIndex: steps.count,
-                            event: event,
-                            state: nextSnap.state,
-                            inFlight: nextSnap.inFlight
-                        )
-                    )
-                    return VerificationResult(
-                        machineName: name,
-                        passed: false,
-                        counterexample: VerificationTrace(
-                            kind: .transition, propertyName: transInv.name, steps: steps
-                        ),
-                        statistics: stats(
-                            transitions: transitionsExplored, maxDepth: max(maxDepthReached, curDepth + 1),
-                            hitLimit: false
-                        ),
-                        coverage: makeCoverage()
-                    )
-                }
+                if firstExpansion {
+                    transitionsExplored += 1
+                    switch event {
+                    case .initial:
+                        break
+                    case .user(let intent):
+                        // An intent only counts as covered when it actually did something: an enabled
+                        // intent the reducer ignores must not satisfy `requireFullCoverage`.
+                        let label = cleanLabel(intent)
+                        let effective = nextSnap.state != curSnap.state || nextSnap.entries != curSnap.entries
+                        userEnabled.insert(label)
+                        userHits[label, default: 0] += effective ? 1 : 0
+                        if effective, let ruleIdx = transition.ruleIndex, dynamicRuleEffective[ruleIdx] != nil {
+                            dynamicRuleEffective[ruleIdx] = true
+                        }
+                    case .workCompleted(_, let delivered):
+                        workHits[cleanLabel(delivered), default: 0] += 1
+                    case .cancelled(let origin, _):
+                        cancelHits[cleanLabel(origin), default: 0] += 1
+                    case .workDropped(let origin):
+                        cancelHits[origin.map { cleanLabel($0) } ?? "cancelAllWork()", default: 0] += 1
+                    case .workFinished:
+                        break
+                    }
 
-                let (nextId, inserted) = intern(nextSnap, d: curDepth + 1, p: (curId, event))
-                if needEdges {
-                    edges[curId].append((event, nextId))
-                }
-                if inserted {
-                    for inv in invariants where !inv.check(nextSnap.state) {
+                    // Both kinds of invariant are evaluated on EVERY generated successor, before
+                    // deduplication. `@ProofIgnored` fields are excluded from state identity, so a
+                    // successor that differs only in ignored fields would otherwise never be checked.
+                    var violated: (kind: ViolationKind, name: String)?
+                    if let transInv = transitionInvariants
+                        .first(where: { !$0.check(curSnap.state, event, nextSnap.state) }) {
+                        violated = (.transition, transInv.name)
+                    } else if let inv = invariants.first(where: { !$0.check(nextSnap.state) }) {
+                        violated = (.invariant, inv.name)
+                    }
+                    if let violated {
+                        var steps = trace(to: curId)
+                        steps.append(step(steps.count, event, nextSnap))
                         return VerificationResult(
                             machineName: name,
                             passed: false,
                             counterexample: VerificationTrace(
-                                kind: .invariant, propertyName: inv.name, steps: trace(to: nextId)
+                                kind: violated.kind, propertyName: violated.name, steps: steps
                             ),
                             statistics: stats(
                                 transitions: transitionsExplored, maxDepth: max(maxDepthReached, curDepth + 1),
@@ -643,81 +913,124 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                             coverage: makeCoverage()
                         )
                     }
-                    if snapshots.count >= options.maxStates {
-                        hitLimit = true
-                        break
-                    }
+                }
+
+                if snapshotToId[nextSnap] == nil, snapshots.count >= options.maxStates {
+                    hitLimit = true
+                    break
+                }
+                let (nextId, inserted) = intern(nextSnap, d: curDepth + 1, p: (curId, event))
+                if firstExpansion, needEdges {
+                    edges[curId].append((event, nextId))
+                }
+                if inserted {
                     frontier.append(nextId)
+                } else if options.maxDepth != nil, curDepth + 1 < depth[nextId] {
+                    // Reached again by a shorter path (possible under DFS): record the smaller depth and
+                    // reprocess, otherwise `maxDepth` would cut states that are within the bound.
+                    depth[nextId] = curDepth + 1
+                    parent[nextId] = (curId, event)
+                    if !queued[nextId] {
+                        queued[nextId] = true
+                        frontier.append(nextId)
+                    }
                 }
             }
             if hitLimit { break }
         }
 
-        // Liveness verification over the complete reachable graph:
-        // Under weak fairness of effect delivery, any state with remaining in-flight effects
-        // cannot stutter forever without completing effects, while a terminal state or fair cycle
-        // avoiding the target predicate is a genuine liveness violation.
-        if needEdges, !hitLimit {
+        var boundsHit: [ExplorationBound] = []
+        if hitLimit { boundsHit.append(.maxStates(options.maxStates)) }
+        if let maxD = options.maxDepth, !depthCutNodes.isEmpty { boundsHit.append(.maxDepth(maxD)) }
+        if inFlightCapHit { boundsHit.append(.maxInFlightWork(options.maxInFlightWork)) }
+        if streamCapHit { boundsHit.append(.maxStreamEmissions(options.maxStreamEmissions)) }
+        let truncated = boundsHit.contains(where: \.truncatesProof)
+        let livenessChecked = !(needEdges && truncated)
+
+        // Liveness verification needs the complete reachable graph: on a truncated graph, nodes whose
+        // successors were cut look terminal and real cycles may be missing, so nothing can be concluded.
+        if needEdges, !truncated {
             for prop in liveness {
                 if let ce = checkLiveness(
                     prop: prop,
                     snapshots: snapshots,
                     edges: edges,
                     initId: initId,
-                    traceFn: trace
+                    traceFn: trace,
+                    stepFn: step
                 ) {
                     return VerificationResult(
                         machineName: name,
                         passed: false,
                         counterexample: ce,
                         statistics: stats(transitions: transitionsExplored, maxDepth: maxDepthReached, hitLimit: false),
-                        coverage: makeCoverage()
+                        coverage: makeCoverage(),
+                        boundsHit: boundsHit
                     )
                 }
             }
         }
 
         let finalCoverage = makeCoverage()
+        let finalStats = stats(transitions: transitionsExplored, maxDepth: maxDepthReached, hitLimit: hitLimit)
+
+        // A truncated run found no violation in what it explored, but it is not a proof.
+        if truncated, !options.allowBoundedExploration {
+            return VerificationResult(
+                machineName: name,
+                passed: false,
+                counterexample: nil,
+                statistics: finalStats,
+                coverage: finalCoverage,
+                stateSpaceDiagnostics: analyzeStateSpace(snapshots: snapshots),
+                boundsHit: boundsHit,
+                livenessChecked: livenessChecked
+            )
+        }
+
+        func failure(_ kind: ViolationKind, _ property: String) -> VerificationResult<M> {
+            VerificationResult(
+                machineName: name,
+                passed: false,
+                counterexample: VerificationTrace(kind: kind, propertyName: property, steps: []),
+                statistics: finalStats,
+                coverage: finalCoverage,
+                boundsHit: boundsHit,
+                livenessChecked: livenessChecked
+            )
+        }
 
         // Reachability witness checks (anti-vacuity: ensure expected states were actually visited)
         for req in reachability where !snapshots.contains(where: { snap in req.predicate(snap.state) }) {
-            return VerificationResult(
-                machineName: name,
-                passed: false,
-                counterexample: VerificationTrace(
-                    kind: .reachability,
-                    propertyName: req.name,
-                    steps: []
-                ),
-                statistics: stats(transitions: transitionsExplored, maxDepth: maxDepthReached, hitLimit: hitLimit),
-                coverage: finalCoverage
-            )
+            return failure(.reachability, req.name)
         }
 
         // Optional strict action coverage check
-        if options.requireFullCoverage, !finalCoverage.deadUserIntents.isEmpty {
-            let deadList = finalCoverage.deadUserIntents.joined(separator: ", ")
-            return VerificationResult(
-                machineName: name,
-                passed: false,
-                counterexample: VerificationTrace(
-                    kind: .coverage,
-                    propertyName: "Unreached declared intents: \(deadList)",
-                    steps: []
-                ),
-                statistics: stats(transitions: transitionsExplored, maxDepth: maxDepthReached, hitLimit: hitLimit),
-                coverage: finalCoverage
-            )
+        if options.requireFullCoverage {
+            var problems: [String] = []
+            if !finalCoverage.deadUserIntents.isEmpty {
+                problems.append("Unreached declared intents: \(finalCoverage.deadUserIntents.joined(separator: ", "))")
+            }
+            if !finalCoverage.vacuousDynamicRules.isEmpty {
+                problems.append(
+                    "Vacuous rules (never produced an effective intent): "
+                        + finalCoverage.vacuousDynamicRules.joined(separator: ", ")
+                )
+            }
+            if !problems.isEmpty {
+                return failure(.coverage, problems.joined(separator: "; "))
+            }
         }
 
-        let diagnostics = analyzeStateSpace(snapshots: snapshots)
         return VerificationResult(
             machineName: name,
             passed: true,
             counterexample: nil,
-            statistics: stats(transitions: transitionsExplored, maxDepth: maxDepthReached, hitLimit: hitLimit),
+            statistics: finalStats,
             coverage: finalCoverage,
-            stateSpaceDiagnostics: diagnostics
+            stateSpaceDiagnostics: analyzeStateSpace(snapshots: snapshots),
+            boundsHit: boundsHit,
+            livenessChecked: livenessChecked
         )
     }
 
@@ -756,33 +1069,108 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         return raw.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
     }
 
+    private func isStreaming(_ work: M.Work) -> Bool {
+        machine.workMetadata(for: work).isStreaming
+    }
+
     private func shouldCancelByGroup(existing: M.Work, spawned: [M.Work]) -> Bool {
-        guard let existingSelf = existing as? any SelfDescribingWork,
-              let group = existingSelf.autoCancelGroup else {
-            return false
-        }
+        guard let group = machine.workMetadata(for: existing).cancelGroup else { return false }
         return spawned.contains { newFx in
-            guard let newSelf = newFx as? any SelfDescribingWork else { return false }
-            return newSelf.cancelsSameGroupOnSpawn && newSelf.autoCancelGroup == group
+            let metadata = machine.workMetadata(for: newFx)
+            return metadata.cancelsPreviousInGroup && metadata.cancelGroup == group
         }
     }
 
-    private func pruneStreamCounts(
-        _ counts: [M.Work: Int],
-        keeping entries: Set<InFlightEntry>
-    ) -> [M.Work: Int] {
+    private func pruneStreamCounts(_ counts: [M.Work: Int], keeping entries: InFlightBag) -> [M.Work: Int] {
         guard !counts.isEmpty else { return [:] }
-        let activeWorks = Set(entries.map(\.work))
+        let activeWorks = entries.distinctWork
         return counts.filter { activeWorks.contains($0.key) }
     }
 
-    private func enumerateTransitions(from snap: Snapshot) -> [(VerificationEvent<M.Intent, M.Work>, Snapshot)] {
-        var result: [(VerificationEvent<M.Intent, M.Work>, Snapshot)] = []
+    private func enumerateTransitions(from snap: Snapshot) -> Expansion {
+        var result = Expansion()
+
+        func emit(
+            _ event: Event,
+            state: M.State,
+            entries: InFlightBag,
+            actionCounts: [Int],
+            streamCounts: [M.Work: Int],
+            ruleIndex: Int? = nil
+        ) {
+            guard entries.total <= options.maxInFlightWork else {
+                result.droppedByInFlightCap = true
+                return
+            }
+            result.transitions.append(
+                Transition(
+                    event: event,
+                    next: Snapshot(
+                        state: state,
+                        entries: entries,
+                        actionCounts: actionCounts,
+                        streamCounts: pruneStreamCounts(streamCounts, keeping: entries)
+                    ),
+                    ruleIndex: ruleIndex
+                )
+            )
+        }
+
+        // Applies `intent`'s cooperative cancellation to `base`, adds the spawned work, and emits the
+        // transition (plus the non-cooperative raced variant when `allowCancelRaces` is on).
+        func emitDispatch(
+            _ event: Event,
+            intent: M.Intent,
+            base: InFlightBag,
+            actionCounts: [Int],
+            streamCounts: [M.Work: Int],
+            ruleIndex: Int? = nil,
+            alsoCancel: (InFlightEntry) -> Bool = { _ in false }
+        ) {
+            var nextState = snap.state
+            let spawned = machine.reduce(&nextState, intent: intent)
+            // Work that already lost a cancel race is no longer registered, so it cannot be cancelled again.
+            var cancelledEntries = base.filter { entry in
+                entry.lateAfterCancel
+                    || (
+                        !alsoCancel(entry)
+                            && !machine.shouldCancel(entry.work, on: intent, state: nextState)
+                            && !shouldCancelByGroup(existing: entry.work, spawned: spawned)
+                    )
+            }
+            let survivors = cancelledEntries
+            for fx in spawned {
+                cancelledEntries.insert(InFlightEntry(work: fx, originIntent: intent))
+            }
+            emit(
+                event, state: nextState, entries: cancelledEntries, actionCounts: actionCounts,
+                streamCounts: streamCounts, ruleIndex: ruleIndex
+            )
+
+            if options.allowCancelRaces {
+                // Non-cooperative race: every cancelled item had already produced its result, which is
+                // still delivered (once) after the cancellation.
+                var racedEntries = cancelledEntries
+                var anyRaced = false
+                for entry in base.distinctEntries where !entry.lateAfterCancel {
+                    let removed = base.count(of: entry) - survivors.count(of: entry)
+                    guard removed > 0 else { continue }
+                    var late = entry
+                    late.lateAfterCancel = true
+                    racedEntries.insert(late, count: removed)
+                    anyRaced = true
+                }
+                if anyRaced {
+                    emit(
+                        event, state: nextState, entries: racedEntries, actionCounts: actionCounts,
+                        streamCounts: streamCounts, ruleIndex: ruleIndex
+                    )
+                }
+            }
+        }
 
         // 1. User intents (either from @ProofBuilder actionRules with automatic budgets, or machine.userIntents)
-        let userCandidates: [(intent: M.Intent, nextCounts: [Int])]
         if let rules = actionRules {
-            var candidates: [(M.Intent, [Int])] = []
             for (ruleIdx, rule) in rules.enumerated() {
                 if let maxT = rule.maxTimes, snap.actionCounts[ruleIdx] >= maxT { continue }
                 if let cond = rule.condition, !cond(snap.state) { continue }
@@ -791,180 +1179,108 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                     nextCounts[ruleIdx] += 1
                 }
                 for intent in rule.intents(snap.state) {
-                    candidates.append((intent, nextCounts))
+                    emitDispatch(
+                        .user(intent), intent: intent, base: snap.entries, actionCounts: nextCounts,
+                        streamCounts: snap.streamCounts, ruleIndex: ruleIdx
+                    )
                 }
             }
-            userCandidates = candidates
         } else {
-            userCandidates = machine.userIntents(in: snap.state).map { ($0, snap.actionCounts) }
-        }
-
-        for (intent, nextCounts) in userCandidates {
-            var nextState = snap.state
-            let spawned = machine.reduce(&nextState, intent: intent)
-            var cancelledEntries = snap.entries.filter { entry in
-                !machine.shouldCancel(entry.work, on: intent, state: nextState)
-                    && !shouldCancelByGroup(existing: entry.work, spawned: spawned)
-            }
-            for fx in spawned {
-                cancelledEntries.insert(InFlightEntry(work: fx, originIntent: intent))
-            }
-            if cancelledEntries.count <= options.maxInFlightWork {
-                result.append(
-                    (
-                        .user(intent),
-                        Snapshot(
-                            state: nextState,
-                            entries: cancelledEntries,
-                            actionCounts: nextCounts,
-                            streamCounts: pruneStreamCounts(snap.streamCounts, keeping: cancelledEntries)
-                        )
-                    )
+            for intent in machine.userIntents(in: snap.state) {
+                emitDispatch(
+                    .user(intent), intent: intent, base: snap.entries, actionCounts: snap.actionCounts,
+                    streamCounts: snap.streamCounts
                 )
-            }
-
-            if options.allowCancelRaces {
-                var racedEntries = snap.entries
-                for fx in spawned {
-                    racedEntries.insert(InFlightEntry(work: fx, originIntent: intent))
-                }
-                if racedEntries != cancelledEntries, racedEntries.count <= options.maxInFlightWork {
-                    result.append(
-                        (
-                            .user(intent),
-                            Snapshot(
-                                state: nextState,
-                                entries: racedEntries,
-                                actionCounts: nextCounts,
-                                streamCounts: pruneStreamCounts(snap.streamCounts, keeping: racedEntries)
-                            )
-                        )
-                    )
-                }
             }
         }
 
         // 2. External cancellation of any in-flight intent (when `cancellationIntent(for:)` is defined)
-        let activeOriginIntents = Set(snap.entries.map(\.originIntent))
+        let activeOriginIntents = snap.entries.originIntents
         for origin in activeOriginIntents {
             guard let cancelIntent = machine.cancellationIntent(for: origin) else { continue }
-            var nextState = snap.state
-            let spawned = machine.reduce(&nextState, intent: cancelIntent)
-            var remaining = snap.entries.filter { entry in
-                entry.originIntent != origin
-                    && !machine.shouldCancel(entry.work, on: cancelIntent, state: nextState)
-                    && !shouldCancelByGroup(existing: entry.work, spawned: spawned)
-            }
-            for fx in spawned {
-                remaining.insert(InFlightEntry(work: fx, originIntent: cancelIntent))
-            }
-            if remaining.count <= options.maxInFlightWork {
-                result.append(
-                    (
-                        .cancelled(origin, delivered: cancelIntent),
-                        Snapshot(
-                            state: nextState,
-                            entries: remaining,
-                            actionCounts: snap.actionCounts,
-                            streamCounts: pruneStreamCounts(snap.streamCounts, keeping: remaining)
-                        )
-                    )
+            emitDispatch(
+                .cancelled(origin, delivered: cancelIntent), intent: cancelIntent, base: snap.entries,
+                actionCounts: snap.actionCounts, streamCounts: snap.streamCounts,
+                alsoCancel: { $0.originIntent == origin }
+            )
+        }
+
+        // 2b. Cancellation that delivers no intent: `cancel(_:)` for an origin without a cancellation
+        //     intent, and `cancelAllWork()`. The work simply disappears; state is untouched.
+        if options.exploreSilentCancellation, !snap.entries.isEmpty {
+            for origin in activeOriginIntents where machine.cancellationIntent(for: origin) == nil {
+                emit(
+                    .workDropped(origin: origin), state: snap.state,
+                    entries: snap.entries.filter { $0.originIntent != origin },
+                    actionCounts: snap.actionCounts, streamCounts: snap.streamCounts
                 )
             }
-
-            if options.allowCancelRaces {
-                var raced = snap.entries
-                for fx in spawned {
-                    raced.insert(InFlightEntry(work: fx, originIntent: cancelIntent))
-                }
-                if raced != remaining, raced.count <= options.maxInFlightWork {
-                    result.append(
-                        (
-                            .cancelled(origin, delivered: cancelIntent),
-                            Snapshot(
-                                state: nextState,
-                                entries: raced,
-                                actionCounts: snap.actionCounts,
-                                streamCounts: pruneStreamCounts(snap.streamCounts, keeping: raced)
-                            )
-                        )
-                    )
-                }
-            }
+            emit(
+                .workDropped(origin: nil), state: snap.state, entries: InFlightBag(),
+                actionCounts: snap.actionCounts, streamCounts: snap.streamCounts
+            )
         }
 
         // 3. Any in-flight async effect completing (or streaming work emitting) in ANY order
-        for entry in snap.entries {
-            let isStream = (entry.work as? any SelfDescribingWork)?.isStreaming ?? false
-            if isStream, snap.streamCounts[entry.work, default: 0] >= options.maxStreamEmissions {
+        for entry in snap.entries.distinctEntries {
+            // A late result after cancellation is a single delivery, even for a stream.
+            let isStream = isStreaming(entry.work) && !entry.lateAfterCancel
+            let outcomeIntents = outcomeOverride?(entry.work) ?? machine.outcomes(of: entry.work)
+            // Emissions are counted per work value, so identical streams in flight share the counter;
+            // scale the cap by how many of them there are so each gets its own budget.
+            let streamInstances = snap.entries.workCounts[entry.work, default: 1]
+            if isStream, snap.streamCounts[entry.work, default: 0] >= options.maxStreamEmissions * streamInstances {
+                if !outcomeIntents.isEmpty { result.streamCapReached = true }
                 continue
             }
-            let outcomeIntents = outcomeOverride?(entry.work) ?? machine.outcomes(of: entry.work)
+            if outcomeIntents.isEmpty, !isStream {
+                // Fire-and-forget work: the runtime deregisters it when it finishes, with no dispatch.
+                var remaining = snap.entries
+                remaining.removeOne(entry)
+                emit(
+                    .workFinished(entry.work), state: snap.state, entries: remaining,
+                    actionCounts: snap.actionCounts, streamCounts: snap.streamCounts
+                )
+            }
             for outcomeIntent in outcomeIntents {
-                var nextState = snap.state
-                let spawned = machine.reduce(&nextState, intent: outcomeIntent)
                 var baseEntries = snap.entries
                 var nextStreamCounts = snap.streamCounts
                 if isStream {
                     nextStreamCounts[entry.work, default: 0] += 1
                 } else {
-                    baseEntries.remove(entry)
+                    // Exactly one instance completes; identical siblings stay in flight.
+                    baseEntries.removeOne(entry)
                 }
-
-                var cancelledEntries = baseEntries.filter { item in
-                    !machine.shouldCancel(item.work, on: outcomeIntent, state: nextState)
-                        && !shouldCancelByGroup(existing: item.work, spawned: spawned)
-                }
-                for fx in spawned {
-                    cancelledEntries.insert(InFlightEntry(work: fx, originIntent: outcomeIntent))
-                }
-                if cancelledEntries.count <= options.maxInFlightWork {
-                    result.append(
-                        (
-                            .workCompleted(entry.work, delivered: outcomeIntent),
-                            Snapshot(
-                                state: nextState,
-                                entries: cancelledEntries,
-                                actionCounts: snap.actionCounts,
-                                streamCounts: pruneStreamCounts(nextStreamCounts, keeping: cancelledEntries)
-                            )
-                        )
-                    )
-                }
-
-                if options.allowCancelRaces {
-                    var racedEntries = baseEntries
-                    for fx in spawned {
-                        racedEntries.insert(InFlightEntry(work: fx, originIntent: outcomeIntent))
-                    }
-                    if racedEntries != cancelledEntries, racedEntries.count <= options.maxInFlightWork {
-                        result.append(
-                            (
-                                .workCompleted(entry.work, delivered: outcomeIntent),
-                                Snapshot(
-                                    state: nextState,
-                                    entries: racedEntries,
-                                    actionCounts: snap.actionCounts,
-                                    streamCounts: pruneStreamCounts(nextStreamCounts, keeping: racedEntries)
-                                )
-                            )
-                        )
-                    }
-                }
+                emitDispatch(
+                    .workCompleted(entry.work, delivered: outcomeIntent), intent: outcomeIntent,
+                    base: baseEntries, actionCounts: snap.actionCounts, streamCounts: nextStreamCounts
+                )
             }
         }
 
         return result
     }
 
-    // MARK: - Liveness (Weak Fairness of In-Flight Effect Completion)
+    // MARK: - Liveness (Weak Fairness of In-Flight Work Completion)
+
+    /// The only steps assumed to eventually happen are completions of non-streaming work that has at
+    /// least one outcome. User intents, cancellations, and stream emissions are never forced: a user may
+    /// stop tapping, and a stream may legally stay silent forever.
+    private func isFairCompletion(_ event: Event) -> M.Work? {
+        switch event {
+        case .workCompleted(let work, _) where !isStreaming(work): work
+        case .workFinished(let work): work
+        default: nil
+        }
+    }
 
     private func checkLiveness(
         prop: Liveness<M.State>,
         snapshots: [Snapshot],
-        edges: [[(event: VerificationEvent<M.Intent, M.Work>, target: Int)]],
+        edges: [[Edge]],
         initId: Int,
-        traceFn: (Int) -> [VerificationStep<M>]
+        traceFn: (Int) -> [VerificationStep<M>],
+        stepFn: (Int, Event, Snapshot) -> VerificationStep<M>
     ) -> VerificationTrace<M>? {
         let allowed: Set<Int>
         switch prop {
@@ -979,71 +1295,105 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             allowed = Set(snapshots.indices.filter { !pred(snapshots[$0].state) })
         }
 
-        // 1. Stuttering / terminal state in `allowed` where NO in-flight effect is waiting to complete
-        //    (e.g. a UI stuck in `.loading` with no in-flight effect!)
-        for u in allowed.sorted() {
-            let hasInFlightCompletion = edges[u].contains { edge in
-                if case .workCompleted = edge.event { return true }
-                return false
-            }
-            if !hasInFlightCompletion {
-                let steps = traceFn(u)
-                return VerificationTrace(
-                    kind: .liveness,
-                    propertyName: prop.name,
-                    steps: steps,
-                    loopStartIndex: steps.count - 1
-                )
-            }
+        // 1. Stuttering / terminal state in `allowed` where nothing is forced to happen
+        //    (e.g. a UI stuck in `.loading` with no completable work in flight).
+        for u in allowed.sorted() where !edges[u].contains(where: { isFairCompletion($0.event) != nil }) {
+            let steps = traceFn(u)
+            return VerificationTrace(
+                kind: .liveness,
+                propertyName: prop.name,
+                steps: steps,
+                loopStartIndex: steps.count - 1
+            )
         }
 
         // 2. Fair non-trivial SCC inside `allowed`:
-        //    An SCC is fair w.r.t. effect completion iff no effect stays persistently in-flight
-        //    across every state in the SCC without ever completing inside the SCC.
+        //    An SCC is unfair iff some completable work stays in flight across every state of the SCC
+        //    yet never completes on an edge inside it. Work that has no completion step in the model
+        //    (streams, zero-outcome work) can never be "starved" and must not excuse a cycle.
         let sccs = tarjan(nodes: allowed, edges: edges)
         for scc in sccs {
             guard let firstNode = scc.first else { continue }
             let nonTrivial = scc.count > 1 || edges[firstNode].contains { $0.target == firstNode }
             guard nonTrivial else { continue }
 
-            // Compute effects that remain persistently in-flight in ALL states of this SCC
-            var persistentWork = snapshots[firstNode].inFlight
+            var persistentWork = snapshots[firstNode].entries.distinctWork
+            var completable: Set<M.Work> = []
+            var completionInSCC: [M.Work: (from: Int, edge: Edge)] = [:]
             for u in scc {
-                persistentWork.formIntersection(snapshots[u].inFlight)
-            }
-            // Check whether every persistent effect actually completes on some edge inside the SCC
-            var completedInSCC: Set<M.Work> = []
-            for u in scc {
-                for e in edges[u] where scc.contains(e.target) {
-                    if case .workCompleted(let item, _) = e.event {
-                        completedInSCC.insert(item)
+                persistentWork.formIntersection(snapshots[u].entries.distinctWork)
+                for e in edges[u] {
+                    guard let work = isFairCompletion(e.event) else { continue }
+                    completable.insert(work)
+                    if scc.contains(e.target), completionInSCC[work] == nil {
+                        completionInSCC[work] = (u, e)
                     }
                 }
             }
-            let starvedWork = persistentWork.subtracting(completedInSCC)
-            if !starvedWork.isEmpty {
-                // Unfair cycle (effect was ready forever and never completed) — skip
+            let mustComplete = persistentWork.intersection(completable)
+            if mustComplete.contains(where: { completionInSCC[$0] == nil }) {
+                // Unfair cycle (work was ready forever and never completed) — skip
                 continue
             }
 
             guard let anchor = scc.min() else { continue }
-            let prefix = traceFn(anchor)
+            var steps = traceFn(anchor)
+            let loopStart = steps.count - 1
+
+            // Build the lasso: a closed walk from `anchor` that completes every persistently in-flight
+            // work item at least once, so the printed loop is itself a fair execution.
+            var walk: [Edge] = []
+            var cur = anchor
+            for work in mustComplete.sorted(by: { "\($0)" < "\($1)" }) {
+                guard let completion = completionInSCC[work] else { continue }
+                walk += path(from: cur, to: completion.from, within: scc, edges: edges)
+                walk.append(completion.edge)
+                cur = completion.edge.target
+            }
+            if walk.isEmpty, let first = edges[anchor].first(where: { scc.contains($0.target) }) {
+                walk.append(first)
+                cur = first.target
+            }
+            walk += path(from: cur, to: anchor, within: scc, edges: edges)
+            for edge in walk {
+                steps.append(stepFn(steps.count, edge.event, snapshots[edge.target]))
+            }
+
             return VerificationTrace(
                 kind: .liveness,
                 propertyName: prop.name,
-                steps: prefix,
-                loopStartIndex: prefix.count - 1
+                steps: steps,
+                loopStartIndex: loopStart
             )
         }
 
         return nil
     }
 
-    private func reachable(
-        from starts: [Int],
-        within allowed: Set<Int>,
-        edges: [[(event: VerificationEvent<M.Intent, M.Work>, target: Int)]]
-    ) -> Set<Int> {
+    /// Shortest edge path between two nodes staying inside `allowed` (empty when `from == to`).
+    private func path(from: Int, to: Int, within allowed: Set<Int>, edges: [[Edge]]) -> [Edge] {
+        guard from != to else { return [] }
+        var cameFrom: [Int: (prev: Int, edge: Edge)] = [:]
+        var queue = [from]
+        var head = 0
+        search: while head < queue.count {
+            let u = queue[head]; head += 1
+            for e in edges[u] where allowed.contains(e.target) && e.target != from && cameFrom[e.target] == nil {
+                cameFrom[e.target] = (u, e)
+                if e.target == to { break search }
+                queue.append(e.target)
+            }
+        }
+        var out: [Edge] = []
+        var cur = to
+        while let hop = cameFrom[cur] {
+            out.append(hop.edge)
+            cur = hop.prev
+        }
+        return out.reversed()
+    }
+
+    private func reachable(from starts: [Int], within allowed: Set<Int>, edges: [[Edge]]) -> Set<Int> {
         var visited: Set<Int> = []
         var queue: [Int] = []
         for s in starts where allowed.contains(s) {
@@ -1059,45 +1409,57 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         return visited
     }
 
-    private func tarjan(
-        nodes: Set<Int>,
-        edges: [[(event: VerificationEvent<M.Intent, M.Work>, target: Int)]]
-    ) -> [Set<Int>] {
-        var idx = 0
+    /// Iterative Tarjan SCC (an explicit stack, so deep graphs cannot overflow the call stack).
+    private func tarjan(nodes: Set<Int>, edges: [[Edge]]) -> [Set<Int>] {
+        var nextIndex = 0
         var indices: [Int: Int] = [:]
         var low: [Int: Int] = [:]
         var onStack: Set<Int> = []
         var stack: [Int] = []
         var out: [Set<Int>] = []
+        var frames: [(node: Int, nextEdge: Int)] = []
 
-        func dfs(_ v: Int) {
-            indices[v] = idx; low[v] = idx; idx += 1
-            stack.append(v); onStack.insert(v)
-            for e in edges[v] where nodes.contains(e.target) {
-                let w = e.target
-                if indices[w] == nil {
-                    dfs(w)
-                    if let curLow = low[v], let childLow = low[w] {
-                        low[v] = min(curLow, childLow)
-                    }
-                } else if onStack.contains(w), let curLow = low[v], let targetIdx = indices[w] {
-                    low[v] = min(curLow, targetIdx)
-                }
-            }
-            if low[v] == indices[v] {
-                var comp: Set<Int> = []
-                while true {
-                    let w = stack.removeLast()
-                    onStack.remove(w)
-                    comp.insert(w)
-                    if w == v { break }
-                }
-                out.append(comp)
-            }
+        func visit(_ v: Int) {
+            indices[v] = nextIndex
+            low[v] = nextIndex
+            nextIndex += 1
+            stack.append(v)
+            onStack.insert(v)
+            frames.append((v, 0))
         }
 
-        for v in nodes.sorted() where indices[v] == nil {
-            dfs(v)
+        for root in nodes.sorted() where indices[root] == nil {
+            visit(root)
+            while let frame = frames.last {
+                let v = frame.node
+                if frame.nextEdge < edges[v].count {
+                    frames[frames.count - 1].nextEdge += 1
+                    let w = edges[v][frame.nextEdge].target
+                    guard nodes.contains(w) else { continue }
+                    if let wIndex = indices[w] {
+                        if onStack.contains(w) {
+                            low[v] = min(low[v, default: wIndex], wIndex)
+                        }
+                    } else {
+                        visit(w)
+                    }
+                } else {
+                    frames.removeLast()
+                    let vLow = low[v, default: 0]
+                    if let parentNode = frames.last?.node {
+                        low[parentNode] = min(low[parentNode, default: vLow], vLow)
+                    }
+                    if vLow == indices[v] {
+                        var comp: Set<Int> = []
+                        while let w = stack.popLast() {
+                            onStack.remove(w)
+                            comp.insert(w)
+                            if w == v { break }
+                        }
+                        out.append(comp)
+                    }
+                }
+            }
         }
         return out
     }

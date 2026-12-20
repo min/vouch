@@ -28,6 +28,12 @@ public struct ProofIgnored<Value: Sendable>: Hashable, Sendable, CustomStringCon
         wrappedValue = value
     }
 
+    /// Convenience constructor for wrapping a non-optional payload where an optional ``ProofIgnored``
+    /// is expected (e.g. `.some(error.localizedDescription)` for `ProofIgnored<String?>`).
+    public static func some<Wrapped: Sendable>(_ value: Wrapped) -> Self where Value == Wrapped? {
+        Self(wrappedValue: value)
+    }
+
     public subscript<T>(dynamicMember keyPath: KeyPath<Value, T>) -> T {
         wrappedValue[keyPath: keyPath]
     }
@@ -104,6 +110,8 @@ public protocol SelfDescribingWork: Hashable, Sendable {
     var cancelsSameGroupOnSpawn: Bool { get }
     /// `true` for long-lived streaming subscriptions that emit multiple intents until cancelled.
     var isStreaming: Bool { get }
+    /// `true` when this work intentionally omits finite declared outcomes (`.dynamic` / `.dynamicStream`).
+    var hasUnverifiedOutcomes: Bool { get }
     /// Optional debounce delay applied before running this work in `ViewModel`.
     var debounceDuration: Duration? { get }
 }
@@ -114,6 +122,10 @@ public extension SelfDescribingWork {
     }
 
     var isStreaming: Bool {
+        false
+    }
+
+    var hasUnverifiedOutcomes: Bool {
         false
     }
 
@@ -136,6 +148,17 @@ public enum StreamCompletion<Intent: Hashable & Sendable>: Hashable, Sendable {
         case .complete(let intent): [intent]
         case .throwing(let ok, let err): [ok, err]
         case .branching(let list): list
+        }
+    }
+
+    /// Maps every terminal completion intent into a parent `Intent` domain.
+    public func map<ParentIntent: Hashable & Sendable>(
+        _ transform: (Intent) -> ParentIntent
+    ) -> StreamCompletion<ParentIntent> {
+        switch self {
+        case .complete(let intent): .complete(transform(intent))
+        case .throwing(let ok, let err): .throwing(onSuccess: transform(ok), onFailure: transform(err))
+        case .branching(let list): .branching(list.map(transform))
         }
     }
 }
@@ -162,6 +185,14 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
         /// Finite streaming operation (SSE reply, chunked upload) that may emit any of `emits`
         /// zero or more times and eventually terminates with one of `completion.outcomes`.
         case finiteStream(emits: [Intent], completion: StreamCompletion<Intent>)
+        /// Side-effect-only work (haptics, pasteboard, draft saves, metrics) that delivers no completion intent.
+        case fireAndForget
+        /// Single-shot work whose completion intent is returned dynamically at runtime by `execute`
+        /// without declaring dummy outcomes up front. Proofs require `sliceWork` / `ignoreWork` if encountered.
+        case dynamic
+        /// Streaming work whose emissions and optional terminal completion are sent dynamically via `IntentSink`
+        /// without declaring dummy outcomes up front. Proofs require `sliceWork` / `ignoreWork` if encountered.
+        case dynamicStream
     }
 
     public let operation: Operation
@@ -475,6 +506,98 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
         )
     }
 
+    /// Creates a side-effect-only work item (haptics, pasteboard, draft persistence, analytics)
+    /// that performs `operation` and delivers no completion intent.
+    public static func fireAndForget(
+        _ operation: Operation,
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = false,
+        debounce: Duration? = nil
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .fireAndForget,
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious,
+            debounceDuration: debounce
+        )
+    }
+
+    /// Creates a `@MainActor` side-effect-only work item (e.g. haptics, clipboard, focus) that delivers no intent.
+    public static func fireAndForgetMainActor(
+        _ operation: Operation,
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = false
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .fireAndForget,
+            executor: .mainActor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious
+        )
+    }
+
+    /// Creates a single-shot work item whose completion intent is chosen dynamically at runtime by
+    /// `execute` (or `onBranch`) without pre-declaring dummy outcomes.
+    ///
+    /// Intended for non-verified or payload-heavy features where exhaustive model checking is not run.
+    /// If `.verify()` encounters `.dynamic` work without a `sliceWork` / `ignoreWork` rule, verification
+    /// fails with an actionable diagnostic rather than silently skipping outcomes.
+    public static func dynamic(
+        _ operation: Operation,
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = false,
+        debounce: Duration? = nil
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .dynamic,
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious,
+            debounceDuration: debounce
+        )
+    }
+
+    /// Creates a `@MainActor` dynamic work item whose completion intent is returned by `executeOnMainActor`.
+    public static func dynamicMainActor(
+        _ operation: Operation,
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = false
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .dynamic,
+            executor: .mainActor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious
+        )
+    }
+
+    /// Creates a streaming work item whose emissions and optional terminal completion are sent dynamically
+    /// via `IntentSink` without pre-declaring dummy `emits` / `completion` lists.
+    ///
+    /// If `.verify()` encounters `.dynamicStream` work without a `sliceWork` / `ignoreWork` rule,
+    /// verification fails with an actionable diagnostic rather than silently skipping outcomes.
+    public static func dynamicStream(
+        _ operation: Operation,
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = true
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .dynamicStream,
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious
+        )
+    }
+
     public var autoOutcomes: [Intent] {
         switch kind {
         case .run(let complete): [complete]
@@ -482,6 +605,7 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
         case .branching(let list): list
         case .stream(let emits): emits
         case .finiteStream(let emits, _): emits
+        case .fireAndForget, .dynamic, .dynamicStream: []
         }
     }
 
@@ -494,8 +618,15 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
 
     public var isStreaming: Bool {
         switch kind {
-        case .stream, .finiteStream: true
-        case .run, .throwing, .branching: false
+        case .stream, .finiteStream, .dynamicStream: true
+        case .run, .throwing, .branching, .fireAndForget, .dynamic: false
+        }
+    }
+
+    public var hasUnverifiedOutcomes: Bool {
+        switch kind {
+        case .dynamic, .dynamicStream: true
+        case .run, .throwing, .branching, .stream, .finiteStream, .fireAndForget: false
         }
     }
 
@@ -509,6 +640,46 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
 
     public var cancelsSameGroupOnSpawn: Bool {
         cancelsPreviousInGroup
+    }
+
+    /// Lifts a child `AsyncWork` into a parent `Operation` and `Intent` domain while preserving
+    /// its `Kind`, `Executor`, cancellation group (optionally prefixed), and debounce duration.
+    public func map<ParentOperation: Hashable & Sendable, ParentIntent: Hashable & Sendable>(
+        operation transformOperation: (Operation) -> ParentOperation,
+        intent transformIntent: (Intent) -> ParentIntent,
+        cancelGroupPrefix: String? = nil
+    ) -> AsyncWork<ParentOperation, ParentIntent> {
+        let mappedKind: AsyncWork<ParentOperation, ParentIntent>.Kind = switch kind {
+        case .run(let onComplete):
+            .run(onComplete: transformIntent(onComplete))
+        case .throwing(let onSuccess, let onFailure):
+            .throwing(onSuccess: transformIntent(onSuccess), onFailure: transformIntent(onFailure))
+        case .branching(let outcomes):
+            .branching(outcomes: outcomes.map(transformIntent))
+        case .stream(let emits):
+            .stream(emits: emits.map(transformIntent))
+        case .finiteStream(let emits, let completion):
+            .finiteStream(emits: emits.map(transformIntent), completion: completion.map(transformIntent))
+        case .fireAndForget:
+            .fireAndForget
+        case .dynamic:
+            .dynamic
+        case .dynamicStream:
+            .dynamicStream
+        }
+        let mappedGroup: String? = switch (cancelGroupPrefix, cancelGroup) {
+        case (let prefix?, let group?): "\(prefix).\(group)"
+        case (nil, let group?): group
+        case (_, nil): nil
+        }
+        return AsyncWork<ParentOperation, ParentIntent>(
+            operation: transformOperation(operation),
+            kind: mappedKind,
+            executor: executor,
+            cancelGroup: mappedGroup,
+            cancelsPreviousInGroup: cancelsPreviousInGroup,
+            debounceDuration: debounceDuration
+        )
     }
 }
 

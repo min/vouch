@@ -56,9 +56,19 @@ public enum AsyncWorkRunner {
                         )
                     }
                 }
-            case .stream:
+            case .stream, .dynamicStream:
                 if let onStream {
                     await onStream(work.operation, send)
+                } else {
+                    try? await handler(work.operation)
+                }
+            case .fireAndForget:
+                try? await handler(work.operation)
+            case .dynamic:
+                if let onBranch {
+                    if let chosen = await onBranch(work.operation) {
+                        await send.finish(with: chosen)
+                    }
                 } else {
                     try? await handler(work.operation)
                 }
@@ -153,7 +163,13 @@ public enum AsyncWorkRunner {
                     return
                 }
                 await deliverValidated(work, chosen, work.autoOutcomes, send)
-            case .stream:
+            case .fireAndForget:
+                _ = await handler(work.operation)
+            case .dynamic:
+                if let chosen = await handler(work.operation) {
+                    await send.finish(with: chosen)
+                }
+            case .stream, .dynamicStream:
                 await runStream(work, nil, send)
             case .finiteStream(_, let completion):
                 await runStream(work, completion, send)

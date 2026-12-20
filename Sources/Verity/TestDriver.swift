@@ -1,5 +1,4 @@
 import Foundation
-@_exported import Verity
 
 /// Error thrown by ``TestDriver`` when a scripted scenario expectation fails.
 public struct TestDriverFailure: Error, CustomStringConvertible, Sendable {
@@ -54,6 +53,7 @@ public final class TestDriver<M: StateMachine> {
     private let machine: M
     private let clock: any VerityClock
     private let baseServices: ServiceValues
+    private let capturedWorkContext: WorkContextBridge.Runner = ServiceValues.current.workContext.capture()
     private let workRunner: (@Sendable (M.Work, IntentSink<M.Intent>) async -> Void)?
     private let mainActorRunner: (@MainActor (M.Work, IntentSink<M.Intent>) async -> Void)?
     private var running: [UUID: RunningEntry] = [:]
@@ -120,9 +120,19 @@ public final class TestDriver<M: StateMachine> {
                         await sink(only)
                     }
                 }
-            case .stream:
+            case .stream, .dynamicStream:
                 if let onStream {
                     await onStream(work.operation, sink)
+                } else {
+                    try? await operationHandler(work.operation)
+                }
+            case .fireAndForget:
+                try? await operationHandler(work.operation)
+            case .dynamic:
+                if let onBranch {
+                    if let chosen = await onBranch(work.operation), !Task.isCancelled {
+                        await sink.finish(with: chosen)
+                    }
                 } else {
                     try? await operationHandler(work.operation)
                 }
@@ -215,7 +225,13 @@ public final class TestDriver<M: StateMachine> {
                         )
                     }
                 }
-            case .stream:
+            case .fireAndForget:
+                _ = await operationHandler(work.operation)
+            case .dynamic:
+                if let chosen = await operationHandler(work.operation), !Task.isCancelled {
+                    await sink.finish(with: chosen)
+                }
+            case .stream, .dynamicStream:
                 await runStream(work, nil, sink)
             case .finiteStream(_, let completion):
                 await runStream(work, completion, sink)
@@ -235,7 +251,13 @@ public final class TestDriver<M: StateMachine> {
                             )
                         }
                     }
-                case .stream:
+                case .fireAndForget:
+                    _ = await onMainActor(work.operation)
+                case .dynamic:
+                    if let chosen = await onMainActor(work.operation), !Task.isCancelled {
+                        await sink.finish(with: chosen)
+                    }
+                case .stream, .dynamicStream:
                     await runStream(work, nil, sink)
                 case .finiteStream(_, let completion):
                     await runStream(work, completion, sink)
@@ -421,33 +443,52 @@ public final class TestDriver<M: StateMachine> {
                     driver.wakeWaiters()
                 }
             }
-            let task = Task {
-                await ServiceValues.$current.withValue(effectiveServices) {
-                    if let debounce, debounce > .zero {
-                        do {
-                            try await activeClock.sleep(for: debounce)
-                        } catch {
-                            await MainActor.run { [weak self] in
-                                self?.running.removeValue(forKey: taskID)
-                                self?.wakeWaiters()
+            let workContext = capturedWorkContext
+            let cleanup: @Sendable () async -> Void = { [weak self] in
+                await MainActor.run { [weak self] in
+                    self?.running.removeValue(forKey: taskID)
+                    self?.wakeWaiters()
+                }
+            }
+            let runWork: @Sendable () async -> Void = {
+                await workContext {
+                    await ServiceValues.$current.withValue(effectiveServices) {
+                        if let debounce, debounce > .zero {
+                            do {
+                                try await activeClock.sleep(for: debounce)
+                            } catch {
+                                return
                             }
-                            return
+                        }
+                        if !Task.isCancelled {
+                            if case .mainActor = executor, let mainRunner {
+                                await mainRunner(work, sink)
+                            } else if let runner {
+                                await runner(work, sink)
+                            }
                         }
                     }
-                    if !Task.isCancelled {
-                        if case .mainActor = executor, let mainRunner {
-                            await mainRunner(work, sink)
-                        } else if let runner {
-                            await runner(work, sink)
-                        }
-                    }
-                    await MainActor.run { [weak self] in
-                        self?.running.removeValue(forKey: taskID)
-                        self?.wakeWaiters()
-                    }
+                }
+                await cleanup()
+            }
+            let task: Task<Void, Never> = switch executor {
+            case .background(let priority):
+                Self.launchOffMainActor(priority: priority, operation: runWork)
+            case .mainActor:
+                Task { @MainActor in
+                    await runWork()
                 }
             }
             running[taskID] = RunningEntry(work: work, task: task)
+        }
+    }
+
+    private nonisolated static func launchOffMainActor(
+        priority: TaskPriority?,
+        operation: @escaping @Sendable () async -> Void
+    ) -> Task<Void, Never> {
+        Task(priority: priority) {
+            await operation()
         }
     }
 

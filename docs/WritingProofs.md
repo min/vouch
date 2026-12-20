@@ -169,3 +169,10 @@ Both custom `ProofKey` projections (`func proofKey(for state: State) -> ProofKey
 - **Use `@ProofIgnored` for small opaque fields** on a `Hashable` `State` (e.g. timestamps or debug metadata) or for payload-carrying `Intent` associated values (`case loaded(items: ProofIgnored<[Item]> = [])`).
 - **Soundness rule:** Invariants are evaluated on every generated successor before deduplication, so an invariant reading unprojected fields is checked on each one. However, if two states share the same `ProofKey`, only the first is explored further — so include every predicate the reducer branches on in `ProofKey` (and never mark a field `@ProofIgnored` if the reducer branches on it). Liveness and `mustReach` predicates are evaluated on that first state too, so they should read only what the key holds.
 - **The report tells you when a key merged states.** `result.projectedStatesMerged` counts generated states that shared a key with an already-explored state while differing as a full `State`, and a passing report carries a `NOTE` with that count. A non-zero count is expected for a data-heavy feature; it is the reminder that the pass depends on the key being faithful. The verifier cannot check that for you.
+
+## Xcode Hosted Unit Tests (`TEST_HOST`)
+
+`TestDriver` ships inside `Verity` itself so scenario tests do not need to link `VerityTesting`. When running `.verify { ... }` proofs inside an Xcode app's hosted unit test bundle (`TEST_HOST`):
+
+- **Best option:** put formal proofs in a SwiftPM `.testTarget` (or a non-hosted unit test target). Proofs are pure Swift and run in milliseconds without booting a simulator.
+- **If proofs live in a hosted unit test bundle:** link `VerityTesting` on the app target rather than separately on the test bundle (do **not** link `Verity` in the app and `VerityTesting` in the test bundle, or Xcode will embed two copies of `Verity` across the host and test binaries). With dead-code stripping enabled (`-dead_strip`), unreferenced `VerityTesting` / `VerityCore` symbols are stripped from Release builds.

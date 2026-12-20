@@ -58,6 +58,16 @@ public struct IntentSink<Intent: Sendable>: Sendable {
         guard shouldDeliver else { return }
         await (_finish ?? _send)(intent)
     }
+
+    /// Returns a child `IntentSink` that maps both intermediate emissions and `finish(with:)` into `self`.
+    public func map<ChildIntent: Sendable>(
+        _ transform: @escaping @Sendable (ChildIntent) -> Intent
+    ) -> IntentSink<ChildIntent> {
+        IntentSink<ChildIntent>(
+            send: { childIntent in await self(transform(childIntent)) },
+            finish: { childIntent in await finish(with: transform(childIntent)) }
+        )
+    }
 }
 
 /// Auto-cancelling subscription token returned by `ViewModel.observe(...)` and `ScopedViewModel.observe(...)`.
@@ -200,6 +210,7 @@ public final class ViewModel<M: StateMachine>: Observable {
     /// Services captured when the `ViewModel` was created; re-established inside every work task
     /// (layered under whatever `withServices` overrides are active at `send` time).
     private let baseServices: ServiceValues
+    private let capturedWorkContext: WorkContextBridge.Runner = ServiceValues.current.workContext.capture()
 
     /// Key paths `@ObservableState` tracks per field.
     private let trackedFieldPaths: Set<AnyKeyPath>
@@ -852,22 +863,25 @@ public final class ViewModel<M: StateMachine>: Observable {
         let task: Task<Void, Never>
         let debounce = machine.workMetadata(for: work).debounce
         let activeClock = clock
-        // `Task.detached` drops task-locals, so carry `withServices` overrides into the work task.
         let services = baseServices.merging(ServiceValues.current)
+        let workContext = capturedWorkContext
         switch executor {
         case .background(let priority):
-            // Detached task guarantees execution OFF @MainActor even under Swift 6.2 approachable concurrency.
-            task = Task.detached(priority: priority) {
-                await ServiceValues.$current.withValue(services) {
-                    if let debounce, debounce > .zero {
-                        do {
-                            try await activeClock.sleep(for: debounce)
-                        } catch {
-                            return
+            // Spawning via a `nonisolated` function runs OFF `@MainActor` on the global cooperative
+            // executor while preserving caller `@TaskLocal`s (unlike `Task.detached`, which strips them).
+            task = Self.launchOffMainActor(priority: priority) {
+                await workContext {
+                    await ServiceValues.$current.withValue(services) {
+                        if let debounce, debounce > .zero {
+                            do {
+                                try await activeClock.sleep(for: debounce)
+                            } catch {
+                                return
+                            }
                         }
-                    }
-                    if !Task.isCancelled {
-                        await runner(work, sink)
+                        if !Task.isCancelled {
+                            await runner(work, sink)
+                        }
                     }
                 }
                 await finish()
@@ -881,19 +895,21 @@ public final class ViewModel<M: StateMachine>: Observable {
                 )
             }
             task = Task { @MainActor in
-                await ServiceValues.$current.withValue(services) {
-                    if let debounce, debounce > .zero {
-                        do {
-                            try await activeClock.sleep(for: debounce)
-                        } catch {
-                            return
+                await workContext {
+                    await ServiceValues.$current.withValue(services) {
+                        if let debounce, debounce > .zero {
+                            do {
+                                try await activeClock.sleep(for: debounce)
+                            } catch {
+                                return
+                            }
                         }
-                    }
-                    if !Task.isCancelled {
-                        if let uiRunner {
-                            await uiRunner(work, sink)
-                        } else {
-                            await runner(work, sink)
+                        if !Task.isCancelled {
+                            if let uiRunner {
+                                await uiRunner(work, sink)
+                            } else {
+                                await runner(work, sink)
+                            }
                         }
                     }
                 }
@@ -908,6 +924,15 @@ public final class ViewModel<M: StateMachine>: Observable {
             task: task
         )
         refreshInFlightSet()
+    }
+
+    private nonisolated static func launchOffMainActor(
+        priority: TaskPriority?,
+        operation: @escaping @Sendable () async -> Void
+    ) -> Task<Void, Never> {
+        Task(priority: priority) {
+            await operation()
+        }
     }
 
     private func commitState(from oldState: M.State, to nextState: M.State, changedBoxes: Set<ObjectIdentifier>) {
@@ -1174,6 +1199,44 @@ public final class ScopedViewModel<State: Equatable & Sendable, Intent: Hashable
                 }
             },
             fieldTracker: childTracker
+        )
+    }
+
+    /// Creates a dismissal-safe grandchild projection when `state[keyPath: statePath]` is non-`nil`.
+    ///
+    /// Retains the last non-`nil` state if the parent clears the optional during dismissal animations.
+    public func scopeIfPresent<GrandchildState: Equatable & Sendable, GrandchildIntent: Hashable & Sendable>(
+        state statePath: KeyPath<State, GrandchildState?>,
+        intent embedIntent: @escaping @Sendable (GrandchildIntent) -> Intent
+    ) -> ScopedViewModel<GrandchildState, GrandchildIntent>? {
+        guard let initial = state[keyPath: statePath] else { return nil }
+        let cache = StateCache(initial)
+        let getParentState = _getState
+        let sendToParent = _send
+        let cancelInParent = _cancel
+        let observeParent = _observe
+        return ScopedViewModel<GrandchildState, GrandchildIntent>(
+            getState: {
+                if let live = getParentState()[keyPath: statePath] {
+                    cache.last = live
+                }
+                return cache.last
+            },
+            send: { grandchildIntent in sendToParent(embedIntent(grandchildIntent)) },
+            cancel: { grandchildIntent in cancelInParent(embedIntent(grandchildIntent)) },
+            observe: { deliverInitial, onFinish, handler in
+                var lastDelivered: GrandchildState? = deliverInitial
+                    ? nil
+                    : (getParentState()[keyPath: statePath] ?? cache.last)
+                return observeParent(deliverInitial, onFinish) { parentState in
+                    guard let next = parentState[keyPath: statePath] else { return }
+                    cache.last = next
+                    if !PresentationContext.isUnchanged(lastDelivered, next) {
+                        lastDelivered = next
+                        handler(next)
+                    }
+                }
+            }
         )
     }
 }

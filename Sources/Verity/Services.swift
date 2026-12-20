@@ -140,6 +140,53 @@ public enum RuntimeIssueReporterKey: ServiceKey {
     }
 }
 
+/// Bridges external `@TaskLocal` context (such as `swift-dependencies` or distributed tracing)
+/// from `ViewModel` / `TestDriver` initialization into every spawned work task.
+///
+/// Register a default bridge once at app or test startup (for example wrapping `withEscapedDependencies`),
+/// or override `ServiceValues.workContext` per scope with ``withServices(_:operation:)``.
+public struct WorkContextBridge: Sendable {
+    public typealias Runner = @Sendable (@escaping @Sendable () async -> Void) async -> Void
+    public typealias Capture = @Sendable () -> Runner
+
+    private let _capture: Capture
+
+    public init(capture: @escaping Capture) {
+        _capture = capture
+    }
+
+    public func capture() -> Runner {
+        _capture()
+    }
+
+    /// No-op bridge that leaves ambient task locals unchanged.
+    public static let none = Self {
+        { body in await body() }
+    }
+
+    private static let defaultBridge = Locked<Self?>(nil)
+
+    /// Registers a process-wide default bridge used whenever `ServiceValues.workContext` is not overridden.
+    public static func registerDefault(_ bridge: Self?) {
+        defaultBridge.withLock { $0 = bridge }
+    }
+
+    static var activeDefault: Self {
+        defaultBridge.withLock { $0 } ?? .none
+    }
+}
+
+/// Built-in ``ServiceKey`` for ``WorkContextBridge``.
+public enum WorkContextBridgeKey: ServiceKey {
+    public static var liveValue: WorkContextBridge {
+        WorkContextBridge.activeDefault
+    }
+
+    public static var testValue: WorkContextBridge {
+        WorkContextBridge.activeDefault
+    }
+}
+
 public extension ServiceValues {
     var runtimeIssue: RuntimeIssueReporter {
         get { self[RuntimeIssueReporterKey.self] }
@@ -154,6 +201,11 @@ public extension ServiceValues {
     var dismiss: DismissEffect {
         get { self[DismissServiceKey.self] }
         set { self[DismissServiceKey.self] = newValue }
+    }
+
+    var workContext: WorkContextBridge {
+        get { self[WorkContextBridgeKey.self] }
+        set { self[WorkContextBridgeKey.self] = newValue }
     }
 }
 

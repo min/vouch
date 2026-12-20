@@ -902,3 +902,98 @@ public extension StateMachine {
         )
     }
 }
+
+// MARK: - ExecutableStateMachine Child Composition Helpers
+
+public extension ExecutableStateMachine {
+    /// Runs this child's `reduce` on `state` and lifts every returned `AsyncWork` into a parent
+    /// `(ParentOperation, ParentIntent)` domain.
+    func reduceMapped<ParentOperation: Hashable & Sendable, ParentIntent: Hashable & Sendable>(
+        _ state: inout State,
+        intent: Intent,
+        operation transformOperation: (Operation) -> ParentOperation,
+        intent transformIntent: (Intent) -> ParentIntent,
+        cancelGroupPrefix: String? = nil
+    ) -> [AsyncWork<ParentOperation, ParentIntent>] {
+        reduce(&state, intent: intent).map { work in
+            work.map(
+                operation: transformOperation,
+                intent: transformIntent,
+                cancelGroupPrefix: cancelGroupPrefix
+            )
+        }
+    }
+
+    /// Runs this child's `reduce` when `state` is non-`nil` and lifts returned `AsyncWork` into the
+    /// parent domain. Returns `[]` when `state` is `nil`.
+    func reduceOptional<ParentOperation: Hashable & Sendable, ParentIntent: Hashable & Sendable>(
+        _ state: inout State?,
+        intent: Intent,
+        operation transformOperation: (Operation) -> ParentOperation,
+        intent transformIntent: (Intent) -> ParentIntent,
+        cancelGroupPrefix: String? = nil
+    ) -> [AsyncWork<ParentOperation, ParentIntent>] {
+        guard var unwrapped = state else { return [] }
+        let work = reduceMapped(
+            &unwrapped,
+            intent: intent,
+            operation: transformOperation,
+            intent: transformIntent,
+            cancelGroupPrefix: cancelGroupPrefix
+        )
+        state = unwrapped
+        return work
+    }
+
+    /// Evaluates this child's `shouldCancel` for a parent `AsyncWork` item whose `operation` belongs
+    /// to this child, stripping `cancelGroupPrefix` if present.
+    func shouldCancelMapped(
+        _ parentWork: AsyncWork<some Hashable & Sendable, some Hashable & Sendable>,
+        childOperation: Operation,
+        on childIntent: Intent,
+        state: State,
+        cancelGroupPrefix: String? = nil
+    ) -> Bool {
+        let strippedGroup: String? = if let prefix = cancelGroupPrefix, let group = parentWork.cancelGroup {
+            group.hasPrefix("\(prefix).") ? String(group.dropFirst(prefix.count + 1)) : group
+        } else {
+            parentWork.cancelGroup
+        }
+        let childKind: AsyncWork<Operation, Intent>.Kind = parentWork.isStreaming ? .dynamicStream : .dynamic
+        let reconstructed = AsyncWork<Operation, Intent>(
+            operation: childOperation,
+            kind: childKind,
+            executor: parentWork.executor,
+            cancelGroup: strippedGroup,
+            cancelsPreviousInGroup: parentWork.cancelsPreviousInGroup,
+            debounceDuration: parentWork.debounceDuration
+        )
+        return shouldCancel(reconstructed, on: childIntent, state: state)
+    }
+
+    /// Executes `operation` on this child and maps any returned `Intent` into `ParentIntent`.
+    func executeMapped<ParentIntent: Hashable & Sendable>(
+        _ operation: Operation,
+        intent transformIntent: (Intent) -> ParentIntent
+    ) async -> ParentIntent? {
+        await execute(operation).map(transformIntent)
+    }
+
+    /// Streams `operation` on this child, mapping emitted and terminal intents into `send`.
+    func streamMapped<ParentIntent: Hashable & Sendable>(
+        _ operation: Operation,
+        send: IntentSink<ParentIntent>,
+        intent transformIntent: @escaping @Sendable (Intent) -> ParentIntent
+    ) async throws {
+        try await stream(operation, send: send.map(transformIntent))
+    }
+
+    /// Executes a `@MainActor` `operation` on this child and maps any returned `Intent` into `ParentIntent`.
+    @MainActor
+    func executeOnMainActorMapped<ParentIntent: Hashable & Sendable>(
+        _ operation: Operation,
+        intent transformIntent: (Intent) -> ParentIntent
+    ) async -> ParentIntent? {
+        await executeOnMainActor(operation).map(transformIntent)
+    }
+}

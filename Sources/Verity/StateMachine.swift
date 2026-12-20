@@ -37,17 +37,23 @@ public struct WorkMetadata: Hashable, Sendable {
     public var cancelsPreviousInGroup: Bool
     public var debounce: Duration?
     public var isStreaming: Bool
+    /// `true` when this work item intentionally omits finite declared outcomes (`.dynamic` / `.dynamicStream`).
+    /// `.verify()` refuses to treat unverified work as fire-and-forget unless the proof explicitly supplies
+    /// outcomes via `sliceWork`, `ignoreWork`, or `onWork`.
+    public var hasUnverifiedOutcomes: Bool
 
     public init(
         cancelGroup: String? = nil,
         cancelsPreviousInGroup: Bool = false,
         debounce: Duration? = nil,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        hasUnverifiedOutcomes: Bool = false
     ) {
         self.cancelGroup = cancelGroup
         self.cancelsPreviousInGroup = cancelsPreviousInGroup
         self.debounce = debounce
         self.isStreaming = isStreaming
+        self.hasUnverifiedOutcomes = hasUnverifiedOutcomes
     }
 
     /// Metadata for work that declares none.
@@ -60,7 +66,8 @@ public struct WorkMetadata: Hashable, Sendable {
                 cancelGroup: described.autoCancelGroup,
                 cancelsPreviousInGroup: described.cancelsSameGroupOnSpawn,
                 debounce: described.debounceDuration,
-                isStreaming: described.isStreaming
+                isStreaming: described.isStreaming,
+                hasUnverifiedOutcomes: described.hasUnverifiedOutcomes
             )
         } else {
             self.init()

@@ -639,6 +639,7 @@ public extension StateMachine {
             actionRules: nil,
             outcomeOverride: nil,
             terminalOutcomeOverride: nil,
+            hasOutcomeOverride: nil,
             invariants: invariants + extraInvariants,
             transitionInvariants: [],
             liveness: liveness + extraLiveness,
@@ -655,6 +656,7 @@ func runProofPlan<M: StateMachine>(machine: M, plan: ProofPlan<M>) -> Verificati
         actionRules: plan.actionRules.isEmpty ? nil : plan.actionRules,
         outcomeOverride: plan.outcomeOverride,
         terminalOutcomeOverride: plan.terminalOutcomeOverride,
+        hasOutcomeOverride: plan.hasOutcomeOverride,
         invariants: plan.invariants,
         transitionInvariants: plan.transitionInvariants,
         liveness: plan.liveness,
@@ -839,12 +841,16 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var streamCapReached = false
         /// At least one `cancellationIntent` was skipped because `exploreExternalCancellations == false`.
         var skippedExternalCancellation = false
+        /// First unverified `.dynamic` / `.dynamicStream` work item encountered without a `sliceWork` / `ignoreWork`
+        /// override.
+        var unverifiedWork: M.Work?
     }
 
     let machine: M
     let actionRules: [ProofPlan<M>.ActionRule]?
     let outcomeOverride: (@Sendable (M.Work) -> [M.Intent])?
     let terminalOutcomeOverride: (@Sendable (M.Work) -> [M.Intent])?
+    let hasOutcomeOverride: (@Sendable (M.Work) -> Bool)?
     let invariants: [Invariant<M.State>]
     let transitionInvariants: [TransitionInvariant<M>]
     let liveness: [Liveness<M.State>]
@@ -1014,6 +1020,20 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             expanded[curId] = true
 
             if firstExpansion {
+                if let unverified = expansion.unverifiedWork {
+                    let message =
+                        "Unverified dynamic work '\(unverified)' has no declared outcomes — "
+                            + "declare finite outcomes on AsyncWork, or provide sliceWork / ignoreWork in this proof."
+                    return VerificationResult(
+                        machineName: name,
+                        passed: false,
+                        counterexample: VerificationTrace(
+                            kind: .invariant, propertyName: message, steps: trace(to: curId)
+                        ),
+                        statistics: stats(transitions: transitionsExplored, maxDepth: maxDepthReached, hitLimit: false),
+                        coverage: makeCoverage()
+                    )
+                }
                 if expansion.droppedByInFlightCap { inFlightCapHit = true }
                 if expansion.streamCapReached { streamCapHit = true }
                 if expansion.skippedExternalCancellation { externalCancellationSkipped = true }
@@ -1430,6 +1450,11 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
 
         // 3. Any in-flight async effect completing (or streaming work emitting / finishing) in ANY order
         for entry in snap.entries.distinctEntries {
+            if machine.workMetadata(for: entry.work).hasUnverifiedOutcomes,
+               !(hasOutcomeOverride?(entry.work) ?? false) {
+                result.unverifiedWork = entry.work
+                return result
+            }
             // A late result after cancellation is a single delivery, even for a stream.
             let isStream = isStreaming(entry.work) && !entry.lateAfterCancel
             let outcomeIntents = outcomeOverride?(entry.work) ?? machine.outcomes(of: entry.work)

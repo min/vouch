@@ -53,27 +53,31 @@ public final class TestDriver<M: StateMachine> {
 
     private let machine: M
     private let clock: any VerityClock
+    private let baseServices: ServiceValues
     private let workRunner: (@Sendable (M.Work, IntentSink<M.Intent>) async -> Void)?
+    private let mainActorRunner: (@MainActor (M.Work, IntentSink<M.Intent>) async -> Void)?
     private var running: [UUID: RunningEntry] = [:]
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         _ machine: M,
-        clock: any VerityClock = ImmediateClock(),
+        clock: (any VerityClock)? = nil,
         exhaustivity: TestExhaustivity = .full,
         stream workRunner: (@Sendable (M.Work, IntentSink<M.Intent>) async -> Void)? = nil
     ) {
         self.machine = machine
         state = machine.initialState
-        self.clock = clock
+        self.clock = clock ?? ServiceValues.current.clock
+        baseServices = ServiceValues.current
         self.exhaustivity = exhaustivity
         self.workRunner = workRunner
+        mainActorRunner = nil
     }
 
     /// Convenience initializer for `StateMachine`s using self-describing ``AsyncWork``.
     public init<Operation: Hashable & Sendable>(
         _ machine: M,
-        clock: any VerityClock = ImmediateClock(),
+        clock: (any VerityClock)? = nil,
         exhaustivity: TestExhaustivity = .full,
         onStream: (@Sendable (Operation, IntentSink<M.Intent>) async -> Void)? = nil,
         onBranch: (@Sendable (Operation) async -> M.Intent?)? = nil,
@@ -81,8 +85,10 @@ public final class TestDriver<M: StateMachine> {
     ) where M.Work == AsyncWork<Operation, M.Intent> {
         self.machine = machine
         state = machine.initialState
-        self.clock = clock
+        self.clock = clock ?? ServiceValues.current.clock
+        baseServices = ServiceValues.current
         self.exhaustivity = exhaustivity
+        mainActorRunner = nil
         workRunner = { work, sink in
             switch work.kind {
             case .run(let onComplete):
@@ -160,15 +166,40 @@ public final class TestDriver<M: StateMachine> {
     /// concrete completion `Intent` (such as carrying runtime data inside ``ProofIgnored``).
     public init<Operation: Hashable & Sendable>(
         _ machine: M,
-        clock: any VerityClock = ImmediateClock(),
+        clock: (any VerityClock)? = nil,
         exhaustivity: TestExhaustivity = .full,
+        onMainActor: (@MainActor (Operation) async -> M.Intent?)? = nil,
         onStream: (@Sendable (Operation, IntentSink<M.Intent>) async throws -> Void)? = nil,
         execute operationHandler: @escaping @Sendable (Operation) async -> M.Intent?
     ) where M.Work == AsyncWork<Operation, M.Intent> {
         self.machine = machine
         state = machine.initialState
-        self.clock = clock
+        self.clock = clock ?? ServiceValues.current.clock
+        baseServices = ServiceValues.current
         self.exhaustivity = exhaustivity
+        let runStream: @Sendable (M.Work, StreamCompletion<M.Intent>?, IntentSink<M.Intent>) async
+            -> Void = { work, completion, sink in
+                if let onStream {
+                    do {
+                        try await onStream(work.operation, sink)
+                        guard !Task.isCancelled, !sink.hasFinished, let completion else { return }
+                        switch completion {
+                        case .complete(let intent), .throwing(let intent, _):
+                            await sink.finish(with: intent)
+                        case .branching(let outcomes):
+                            if outcomes.count == 1, let only = outcomes.first {
+                                await sink.finish(with: only)
+                            }
+                        }
+                    } catch {
+                        if !Task.isCancelled, !sink.hasFinished, case .throwing(_, let onFailure)? = completion {
+                            await sink.finish(with: onFailure)
+                        }
+                    }
+                } else if let chosen = await operationHandler(work.operation), !Task.isCancelled {
+                    await sink.finish(with: chosen)
+                }
+            }
         workRunner = { work, sink in
             switch work.kind {
             case .run, .throwing, .branching:
@@ -178,35 +209,46 @@ public final class TestDriver<M: StateMachine> {
                     await sink.finish(with: chosen)
                 }
             case .stream:
-                if let onStream {
-                    try? await onStream(work.operation, sink)
-                } else if let chosen = await operationHandler(work.operation), !Task.isCancelled {
-                    await sink.finish(with: chosen)
-                }
+                await runStream(work, nil, sink)
             case .finiteStream(_, let completion):
-                if let onStream {
-                    do {
-                        try await onStream(work.operation, sink)
-                        if !Task.isCancelled {
-                            switch completion {
-                            case .complete(let intent), .throwing(let intent, _):
-                                await sink.finish(with: intent)
-                            case .branching(let outcomes):
-                                if outcomes.count == 1, let only = outcomes.first {
-                                    await sink.finish(with: only)
-                                }
-                            }
-                        }
-                    } catch {
-                        if !Task.isCancelled, case .throwing(_, let onFailure) = completion {
-                            await sink.finish(with: onFailure)
-                        }
-                    }
-                } else if let chosen = await operationHandler(work.operation), !Task.isCancelled {
-                    await sink.finish(with: chosen)
-                }
+                await runStream(work, completion, sink)
             }
         }
+        if let onMainActor {
+            mainActorRunner = { work, sink in
+                switch work.kind {
+                case .run, .throwing, .branching:
+                    if let chosen = await onMainActor(work.operation),
+                       work.autoOutcomes.contains(chosen),
+                       !Task.isCancelled {
+                        await sink.finish(with: chosen)
+                    }
+                case .stream:
+                    await runStream(work, nil, sink)
+                case .finiteStream(_, let completion):
+                    await runStream(work, completion, sink)
+                }
+            }
+        } else {
+            mainActorRunner = nil
+        }
+    }
+
+    /// Creates a `TestDriver` directly from an ``ExecutableStateMachine`` using its built-in
+    /// `execute`, `stream`, and `executeOnMainActor` methods — override dependencies via `withServices`.
+    public convenience init(
+        _ machine: M,
+        clock: (any VerityClock)? = nil,
+        exhaustivity: TestExhaustivity = .full
+    ) where M: ExecutableStateMachine {
+        self.init(
+            machine,
+            clock: clock,
+            exhaustivity: exhaustivity,
+            onMainActor: { op in await machine.executeOnMainActor(op) },
+            onStream: { op, sink in try await machine.stream(op, send: sink) },
+            execute: { op in await machine.execute(op) }
+        )
     }
 
     /// Currently active in-flight work items.
@@ -351,11 +393,15 @@ public final class TestDriver<M: StateMachine> {
     }
 
     private func launchAll(_ works: [M.Work]) {
-        guard let runner = workRunner else { return }
+        guard workRunner != nil || mainActorRunner != nil else { return }
+        let effectiveServices = baseServices.merging(ServiceValues.current)
         for work in works {
             let taskID = UUID()
             let debounce = machine.workMetadata(for: work).debounce
+            let executor = machine.executor(for: work)
             let activeClock = clock
+            let runner = workRunner
+            let mainRunner = mainActorRunner
             let sink = IntentSink<M.Intent> { [weak self] intent in
                 await MainActor.run { [weak self] in
                     guard let driver = self, driver.running[taskID] != nil else { return }
@@ -364,23 +410,29 @@ public final class TestDriver<M: StateMachine> {
                 }
             }
             let task = Task {
-                if let debounce, debounce > .zero {
-                    do {
-                        try await activeClock.sleep(for: debounce)
-                    } catch {
-                        await MainActor.run { [weak self] in
-                            self?.running.removeValue(forKey: taskID)
-                            self?.wakeWaiters()
+                await ServiceValues.$current.withValue(effectiveServices) {
+                    if let debounce, debounce > .zero {
+                        do {
+                            try await activeClock.sleep(for: debounce)
+                        } catch {
+                            await MainActor.run { [weak self] in
+                                self?.running.removeValue(forKey: taskID)
+                                self?.wakeWaiters()
+                            }
+                            return
                         }
-                        return
                     }
-                }
-                if !Task.isCancelled {
-                    await runner(work, sink)
-                }
-                await MainActor.run { [weak self] in
-                    self?.running.removeValue(forKey: taskID)
-                    self?.wakeWaiters()
+                    if !Task.isCancelled {
+                        if case .mainActor = executor, let mainRunner {
+                            await mainRunner(work, sink)
+                        } else if let runner {
+                            await runner(work, sink)
+                        }
+                    }
+                    await MainActor.run { [weak self] in
+                        self?.running.removeValue(forKey: taskID)
+                        self?.wakeWaiters()
+                    }
                 }
             }
             running[taskID] = RunningEntry(work: work, task: task)
@@ -425,34 +477,85 @@ public final class TestDriver<M: StateMachine> {
     }
 
     private func formatDiff(expected: M.State, actual: M.State) -> String {
-        let expFields = reflectFields(expected)
-        let actFields = reflectFields(actual)
-        guard let expFields, let actFields else {
-            return "  expected: \(expected)\n  actual:   \(actual)"
-        }
-        let expMap = Dictionary(uniqueKeysWithValues: expFields)
         var lines: [String] = []
-        for (name, actVal) in actFields {
-            let expVal = expMap[name] ?? "<missing>"
-            if expVal != actVal {
-                lines.append("  * \(name): expected \(expVal), got \(actVal)")
-            }
-        }
+        collectDiffs(path: "", expected: expected, actual: actual, depth: 0, into: &lines)
         if lines.isEmpty {
             return "  expected: \(expected)\n  actual:   \(actual)"
         }
         return lines.joined(separator: "\n")
     }
 
-    private func reflectFields(_ value: M.State) -> [(String, String)]? {
-        let mirror = Mirror(reflecting: value)
-        guard mirror.displayStyle == .struct, !mirror.children.isEmpty else { return nil }
-        var out: [(String, String)] = []
-        for child in mirror.children {
-            if child.value is ProofIgnoredProtocol { continue }
-            guard let label = child.label else { continue }
-            out.append((label, "\(child.value)"))
+    private func collectDiffs(
+        path: String,
+        expected: Any,
+        actual: Any,
+        depth: Int,
+        into lines: inout [String]
+    ) {
+        let expStr = "\(expected)"
+        let actStr = "\(actual)"
+        if expStr == actStr { return }
+
+        let maxDepth = 5
+        guard depth < maxDepth else {
+            let label = path.isEmpty ? "state" : path
+            lines.append("  * \(label): expected \(expStr), got \(actStr)")
+            return
         }
-        return out.isEmpty ? nil : out
+
+        let expMirror = Mirror(reflecting: expected)
+        let actMirror = Mirror(reflecting: actual)
+
+        if expMirror.displayStyle == .optional, actMirror.displayStyle == .optional {
+            let expSome = expMirror.children.first?.value
+            let actSome = actMirror.children.first?.value
+            if let expSome, let actSome {
+                collectDiffs(path: path, expected: expSome, actual: actSome, depth: depth + 1, into: &lines)
+                return
+            }
+            let label = path.isEmpty ? "state" : path
+            lines.append("  * \(label): expected \(expStr), got \(actStr)")
+            return
+        }
+
+        if expMirror.displayStyle == .struct, actMirror.displayStyle == .struct,
+           !expMirror.children.isEmpty, !actMirror.children.isEmpty {
+            let expFields = Dictionary(
+                uniqueKeysWithValues: expMirror.children.compactMap { child -> (String, Any)? in
+                    guard let label = child.label else { return nil }
+                    return (label, child.value)
+                }
+            )
+            var matchedAny = false
+            for child in actMirror.children {
+                guard let label = child.label, let expVal = expFields[label] else { continue }
+                matchedAny = true
+                let childPath = path.isEmpty ? label : "\(path).\(label)"
+                collectDiffs(path: childPath, expected: expVal, actual: child.value, depth: depth + 1, into: &lines)
+            }
+            if matchedAny { return }
+        }
+
+        if expMirror.displayStyle == .collection, actMirror.displayStyle == .collection {
+            let expItems = expMirror.children.map(\.value)
+            let actItems = actMirror.children.map(\.value)
+            let prefix = path.isEmpty ? "state" : path
+            if expItems.count != actItems.count {
+                lines.append("  * \(prefix).count: expected \(expItems.count), got \(actItems.count)")
+            }
+            for idx in 0..<min(expItems.count, actItems.count) {
+                collectDiffs(
+                    path: "\(prefix)[\(idx)]",
+                    expected: expItems[idx],
+                    actual: actItems[idx],
+                    depth: depth + 1,
+                    into: &lines
+                )
+            }
+            return
+        }
+
+        let label = path.isEmpty ? "state" : path
+        lines.append("  * \(label): expected \(expStr), got \(actStr)")
     }
 }

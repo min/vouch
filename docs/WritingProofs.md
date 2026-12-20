@@ -106,7 +106,7 @@ On real background threads, a task can finish and queue its result right as `can
 
 ## Scripted Scenario Testing (`TestDriver`)
 
-To complement exhaustive `.verify { ... }` proofs with step-by-step integration tests, use `TestDriver` (supports both `.full` strict mode and `.off` non-exhaustive mode, plus `CaseLens` matching via `receive(case:)`):
+To complement exhaustive `.verify { ... }` proofs with step-by-step integration tests, use `TestDriver` (supports both `.full` strict mode and `.off` non-exhaustive mode, recursive nested field diffs on failure, `ServiceValues` propagation, `ExecutableStateMachine` zero-closure init, and `CaseLens` matching via `receive(case:)`):
 
 ```swift
 let driver = TestDriver(ProfileMachine(), clock: TestClock()) { op in

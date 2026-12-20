@@ -287,9 +287,59 @@ public struct Reduce<
     }
 }
 
+// MARK: - Composite ProofKey (Auto-Lifted from Composed Children)
+
+/// A `Hashable & Sendable` proof key assembled automatically from an optional parent projection
+/// and the `proofKey(for:)` projections of composed child `StateMachine`s.
+public struct CompositeProofKey: Hashable, Sendable, CustomStringConvertible {
+    public struct ChildKey: Hashable, Sendable, CustomStringConvertible {
+        public let label: String
+        public let key: AnyProofKey
+
+        public init(label: String, key: AnyProofKey) {
+            self.label = label
+            self.key = key
+        }
+
+        public var description: String {
+            "\(label): \(key)"
+        }
+    }
+
+    public let parent: AnyProofKey?
+    public let children: [ChildKey]
+
+    public init(parent: AnyProofKey? = nil, children: [ChildKey]) {
+        self.parent = parent
+        self.children = children
+    }
+
+    public var description: String {
+        var parts: [String] = []
+        if let parent {
+            parts.append("parent: \(parent)")
+        }
+        parts.append(contentsOf: children.map(\.description))
+        return "CompositeProofKey(\(parts.joined(separator: ", ")))"
+    }
+
+    static func from<State>(
+        components: [StateMachineComponent<State, some Any, some Any>],
+        state: State,
+        parent: AnyProofKey? = nil
+    ) -> Self {
+        let childKeys = components.compactMap { component -> ChildKey? in
+            guard let contribution = component.proofKeyContribution else { return nil }
+            return ChildKey(label: contribution.label, key: contribution.project(state))
+        }
+        return Self(parent: parent, children: childKeys)
+    }
+}
+
 // MARK: - Result Builder & Composed StateMachine
 
-/// A composable component operating on `(State, Intent, Work)` used inside `Compose(initialState:) { ... }`.
+/// A composable component operating on `(State, Intent, Work)` used inside `Compose(initialState:) { ... }`
+/// or ``ComposedStateMachine/body``.
 public struct StateMachineComponent<
     State: Equatable & Sendable,
     Intent: Hashable & Sendable,
@@ -306,6 +356,7 @@ public struct StateMachineComponent<
     let terminalOutcomes: @Sendable (Work) -> [Intent]
     let invariants: [Invariant<State>]
     let liveness: [Liveness<State>]
+    let proofKeyContribution: (label: String, project: @Sendable (State) -> AnyProofKey)?
 
     public init<M: StateMachine>(_ machine: M) where M.State == State, M.Intent == Intent, M.Work == Work {
         reduce = { state, intent in machine.reduce(&state, intent: intent) }
@@ -321,6 +372,7 @@ public struct StateMachineComponent<
         terminalOutcomes = { work in machine.terminalOutcomes(of: work) }
         invariants = machine.invariants
         liveness = machine.liveness
+        proofKeyContribution = (String(describing: M.self), { AnyProofKey(machine.proofKey(for: $0)) })
     }
 
     init(
@@ -333,7 +385,8 @@ public struct StateMachineComponent<
         outcomes: @escaping @Sendable (Work) -> [Intent] = { _ in [] },
         terminalOutcomes: @escaping @Sendable (Work) -> [Intent] = { _ in [] },
         invariants: [Invariant<State>] = [],
-        liveness: [Liveness<State>] = []
+        liveness: [Liveness<State>] = [],
+        proofKeyContribution: (label: String, project: @Sendable (State) -> AnyProofKey)? = nil
     ) {
         self.reduce = reduce
         self.metadata = metadata
@@ -345,6 +398,7 @@ public struct StateMachineComponent<
         self.terminalOutcomes = terminalOutcomes
         self.invariants = invariants
         self.liveness = liveness
+        self.proofKeyContribution = proofKeyContribution
     }
 }
 
@@ -416,7 +470,8 @@ public struct Scope<
                 return child.terminalOutcomes(of: cw).map(intentLens.embed)
             },
             invariants: liftedInvariants,
-            liveness: liftedLiveness
+            liveness: liftedLiveness,
+            proofKeyContribution: (prefix, { AnyProofKey(child.proofKey(for: $0[keyPath: statePath])) })
         )
     }
 
@@ -461,7 +516,8 @@ public struct Scope<
             },
             outcomes: { _ in [] },
             invariants: liftedInvariants,
-            liveness: liftedLiveness
+            liveness: liftedLiveness,
+            proofKeyContribution: (prefix, { AnyProofKey(child.proofKey(for: $0[keyPath: statePath])) })
         )
     }
 }
@@ -556,6 +612,51 @@ public struct Compose<
         components = build()
     }
 
+    /// Composes child machines and automatically combines `parentProofKey(state)` with every child
+    /// component's `proofKey(for:)` projection into a ``CompositeProofKey`` — no manual wiring of
+    /// child `proofKey(for:)` calls needed.
+    public init(
+        initialState: State,
+        parentProofKey: @escaping @Sendable (State) -> some Hashable & Sendable,
+        @StateMachineBuilder<State, Intent, Work> _ build: () -> [StateMachineComponent<State, Intent, Work>]
+    ) {
+        let built = build()
+        self.initialState = initialState
+        components = built
+        _proofKey = { state in
+            AnyProofKey(
+                CompositeProofKey.from(
+                    components: built,
+                    state: state,
+                    parent: AnyProofKey(parentProofKey(state))
+                )
+            )
+        }
+    }
+
+    /// Composes child machines whose `ParentState` holds only the scoped child states (no extra
+    /// parent control fields), automatically projecting each child's `proofKey(for:)` into a
+    /// ``CompositeProofKey``.
+    public static func autoProjected(
+        initialState: State,
+        @StateMachineBuilder<State, Intent, Work> _ build: () -> [StateMachineComponent<State, Intent, Work>]
+    ) -> Self {
+        let built = build()
+        return Self(initialState: initialState, components: built) { state in
+            AnyProofKey(CompositeProofKey.from(components: built, state: state))
+        }
+    }
+
+    private init(
+        initialState: State,
+        components: [StateMachineComponent<State, Intent, Work>],
+        proofKey: @escaping @Sendable (State) -> AnyProofKey
+    ) {
+        self.initialState = initialState
+        self.components = components
+        _proofKey = proofKey
+    }
+
     public func proofKey(for state: State) -> AnyProofKey {
         _proofKey(state)
     }
@@ -638,6 +739,104 @@ public struct Compose<
 
     public var liveness: [Liveness<State>] {
         components.flatMap(\.liveness)
+    }
+}
+
+// MARK: - Declarative `body`-Style ComposedStateMachine
+
+/// Declarative `body`-style composite `StateMachine` (analogous to TCA's `@Reducer var body`),
+/// letting you declare child `Scope`, `IfPresent`, `IfCase`, `ForEachChild`, `ForEachStack`, and
+/// `Reduce` blocks directly as a computed `body` property.
+public protocol ComposedStateMachine: StateMachine {
+    @StateMachineBuilder<State, Intent, Work>
+    var body: [StateMachineComponent<State, Intent, Work>] { get }
+}
+
+public extension ComposedStateMachine {
+    func reduce(_ state: inout State, intent: Intent) -> [Work] {
+        var allWork: [Work] = []
+        for component in body {
+            allWork.append(contentsOf: component.reduce(&state, intent))
+        }
+        return allWork
+    }
+
+    func shouldCancel(_ work: Work, on intent: Intent, state: State) -> Bool {
+        body.contains { $0.shouldCancel(work, intent, state) }
+    }
+
+    func cancellationIntent(for intent: Intent) -> Intent? {
+        for component in body {
+            if let cancel = component.cancellationIntent(intent) {
+                return cancel
+            }
+        }
+        return nil
+    }
+
+    func executor(for work: Work) -> Executor {
+        for component in body {
+            if let exec = component.explicitExecutor(work) {
+                return exec
+            }
+        }
+        return .background(priority: nil)
+    }
+
+    func workMetadata(for work: Work) -> WorkMetadata {
+        for component in body {
+            if let described = component.metadata(work) {
+                return described
+            }
+        }
+        return WorkMetadata(describing: work)
+    }
+
+    func userIntents(in state: State) -> [Intent] {
+        var seen: Set<Intent> = []
+        var result: [Intent] = []
+        for component in body {
+            for intent in component.userIntents(state) where seen.insert(intent).inserted {
+                result.append(intent)
+            }
+        }
+        return result
+    }
+
+    func outcomes(of work: Work) -> [Intent] {
+        var seen: Set<Intent> = []
+        var result: [Intent] = []
+        for component in body {
+            for intent in component.outcomes(work) where seen.insert(intent).inserted {
+                result.append(intent)
+            }
+        }
+        return result
+    }
+
+    func terminalOutcomes(of work: Work) -> [Intent] {
+        var seen: Set<Intent> = []
+        var result: [Intent] = []
+        for component in body {
+            for intent in component.terminalOutcomes(work) where seen.insert(intent).inserted {
+                result.append(intent)
+            }
+        }
+        return result
+    }
+
+    var invariants: [Invariant<State>] {
+        body.flatMap(\.invariants)
+    }
+
+    var liveness: [Liveness<State>] {
+        body.flatMap(\.liveness)
+    }
+}
+
+public extension ComposedStateMachine where ProofKey == CompositeProofKey {
+    func proofKey(for state: State) -> CompositeProofKey {
+        CompositeProofKey.from(components: body, state: state)
     }
 }
 

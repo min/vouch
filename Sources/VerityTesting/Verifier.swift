@@ -545,15 +545,7 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
     }
 
     private func reflectStructFields(_ value: Any) -> [(String, String)]? {
-        let mirror = Mirror(reflecting: value)
-        guard mirror.displayStyle == .struct, !mirror.children.isEmpty else { return nil }
-        var fields: [(String, String)] = []
-        for child in mirror.children {
-            if child.value is ProofIgnoredProtocol { continue }
-            guard let label = child.label else { continue }
-            fields.append((label, formatTraceLabel("\(child.value)", machineName: machineName)))
-        }
-        return fields.isEmpty ? nil : fields
+        reflectKeyFields(value, machineName: machineName)
     }
 
     /// Generates a deterministic `swift-testing` regression test reproducing the counterexample trace.
@@ -652,6 +644,42 @@ private func unwrapProofKey(_ value: Any) -> Any {
         return erased.underlyingValue
     }
     return value
+}
+
+/// Extracts `(label, formattedValue)` pairs from a struct or ``CompositeProofKey``.
+private func reflectKeyFields(_ value: Any, machineName: String) -> [(String, String)]? {
+    let unwrapped = unwrapProofKey(value)
+    if let composite = unwrapped as? CompositeProofKey {
+        var fields: [(String, String)] = []
+        if let parent = composite.parent {
+            let inner = unwrapProofKey(parent)
+            if let parentFields = reflectKeyFields(inner, machineName: machineName) {
+                fields.append(contentsOf: parentFields)
+            } else {
+                fields.append(("parent", formatTraceLabel("\(inner)", machineName: machineName)))
+            }
+        }
+        for child in composite.children {
+            let inner = unwrapProofKey(child.key)
+            if let childFields = reflectKeyFields(inner, machineName: machineName) {
+                for (name, val) in childFields {
+                    fields.append(("\(child.label).\(name)", val))
+                }
+            } else {
+                fields.append((child.label, formatTraceLabel("\(inner)", machineName: machineName)))
+            }
+        }
+        return fields.isEmpty ? nil : fields
+    }
+    let mirror = Mirror(reflecting: unwrapped)
+    guard mirror.displayStyle == .struct, !mirror.children.isEmpty else { return nil }
+    var fields: [(String, String)] = []
+    for child in mirror.children {
+        if child.value is ProofIgnoredProtocol { continue }
+        guard let label = child.label else { continue }
+        fields.append((label, formatTraceLabel("\(child.value)", machineName: machineName)))
+    }
+    return fields.isEmpty ? nil : fields
 }
 
 /// Strips verbose enclosing `<Module>.<MachineName>.` and Swift private-context qualifiers so
@@ -1163,12 +1191,9 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var idx = 0
         while idx < snapshots.count {
             let snap = snapshots[idx]
-            let mirror = Mirror(reflecting: unwrapProofKey(snap.key.proofKey))
-            if mirror.displayStyle == .struct {
-                for child in mirror.children {
-                    if child.value is ProofIgnoredProtocol { continue }
-                    guard let label = child.label else { continue }
-                    distinctByField[label, default: []].insert("\(child.value)")
+            if let fields = reflectKeyFields(snap.key.proofKey, machineName: machineName) {
+                for (label, val) in fields {
+                    distinctByField[label, default: []].insert(val)
                 }
             }
             distinctBags.insert(snap.entries)

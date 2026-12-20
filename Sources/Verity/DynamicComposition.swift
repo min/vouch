@@ -84,7 +84,10 @@ public struct IfPresent<
                 return child.terminalOutcomes(of: childWork).map(intentLens.embed)
             },
             invariants: liftedInvariants,
-            liveness: liftedLiveness
+            liveness: liftedLiveness,
+            proofKeyContribution: (prefix, { parentState in
+                AnyProofKey(parentState[keyPath: statePath].map { child.proofKey(for: $0) })
+            })
         )
     }
 
@@ -128,7 +131,10 @@ public struct IfPresent<
             },
             outcomes: { _ in [] },
             invariants: liftedInvariants,
-            liveness: []
+            liveness: [],
+            proofKeyContribution: (prefix, { parentState in
+                AnyProofKey(parentState[keyPath: statePath].map { child.proofKey(for: $0) })
+            })
         )
     }
 }
@@ -216,7 +222,10 @@ public struct IfCase<
                 return child.terminalOutcomes(of: childWork).map(intentLens.embed)
             },
             invariants: liftedInvariants,
-            liveness: liftedLiveness
+            liveness: liftedLiveness,
+            proofKeyContribution: (prefix, { parentState in
+                AnyProofKey(stateLens.extract(parentState[keyPath: enumPath]).map { child.proofKey(for: $0) })
+            })
         )
     }
 
@@ -286,7 +295,14 @@ public struct IfCase<
                 return child.terminalOutcomes(of: childWork).map(intentLens.embed)
             },
             invariants: liftedInvariants,
-            liveness: []
+            liveness: [],
+            proofKeyContribution: (prefix, { parentState in
+                AnyProofKey(
+                    parentState[keyPath: enumPath]
+                        .flatMap(stateLens.extract)
+                        .map { child.proofKey(for: $0) }
+                )
+            })
         )
     }
 }
@@ -377,7 +393,10 @@ public struct ForEachChild<
                 return child.terminalOutcomes(of: childWork).map { intentLens.embed((id, $0)) }
             },
             invariants: liftedInvariants,
-            liveness: []
+            liveness: [],
+            proofKeyContribution: (prefix, { parentState in
+                AnyProofKey(parentState[keyPath: listPath].map { child.proofKey(for: $0) })
+            })
         )
     }
 }
@@ -486,9 +505,22 @@ public struct ForEachStack<
                 }
             },
             invariants: liftedInvariants,
-            liveness: []
+            liveness: [],
+            proofKeyContribution: (prefix, { parentState in
+                AnyProofKey(parentState[keyPath: stackPath].map { entry in
+                    StackEntryProofKey(
+                        id: entry.id,
+                        key: AnyProofKey(child.proofKey(for: entry.element))
+                    )
+                })
+            })
         )
     }
+}
+
+private struct StackEntryProofKey: Hashable, Sendable {
+    let id: StackElementID
+    let key: AnyProofKey
 }
 
 // MARK: - StateMachineBuilder Integration

@@ -241,6 +241,54 @@ public extension StateMachine where ProofKey == State {
     }
 }
 
+/// Opt-in protocol conformed to by `State` structs (typically via `@ProofKey` in `VerityMacros`)
+/// that know how to project themselves onto a compact `Hashable` `ProofKey`.
+public protocol ProofKeyProjectable: Equatable, Sendable {
+    associatedtype ProofKey: Hashable & Sendable
+    var proofKey: ProofKey { get }
+}
+
+public extension StateMachine where State: ProofKeyProjectable, ProofKey == State.ProofKey {
+    func proofKey(for state: State) -> State.ProofKey {
+        state.proofKey
+    }
+}
+
+/// A `StateMachine` that also provides its own live runtime execution handlers (`execute`, `stream`,
+/// `executeOnMainActor`), allowing `ViewModel(machine)` and `TestDriver(machine)` to launch with zero
+/// external runtime-factory boilerplate while `.verify()` remains 100% pure (never calling these hooks).
+///
+/// Dependencies can be read directly via `@Service(\.myClient)` inside the execution methods, and
+/// overridden per test with `withServices { $0.myClient = mock }`.
+public protocol ExecutableStateMachine: StateMachine where Work == AsyncWork<Operation, Intent> {
+    associatedtype Operation: Hashable & Sendable
+
+    /// Executes a single-shot background `AsyncWork` operation and returns its completion `Intent`
+    /// (or `nil` to deliver nothing). Defaults to returning `nil`.
+    func execute(_ operation: Operation) async -> Intent?
+
+    /// Executes a streaming `AsyncWork` operation, emitting zero or more intents via `send`
+    /// (and optionally calling `send.finish(with:)` for finite streams). Defaults to a no-op.
+    func stream(_ operation: Operation, send: IntentSink<Intent>) async throws
+
+    /// Executes an `AsyncWork` operation whose `executor` is `.mainActor`. Defaults to returning `nil`.
+    @MainActor
+    func executeOnMainActor(_ operation: Operation) async -> Intent?
+}
+
+public extension ExecutableStateMachine {
+    func execute(_ operation: Operation) async -> Intent? {
+        nil
+    }
+
+    func stream(_ operation: Operation, send: IntentSink<Intent>) async throws {}
+
+    @MainActor
+    func executeOnMainActor(_ operation: Operation) async -> Intent? {
+        nil
+    }
+}
+
 public extension StateMachine where Work == Never {
     func outcomes(of work: Never) -> [Intent] {}
 }

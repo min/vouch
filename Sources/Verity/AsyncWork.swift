@@ -13,6 +13,7 @@ package protocol ProofIgnoredProtocol {}
 /// dispatch that changes only a `@ProofIgnored` payload still notifies `observe`, `states`, slices and
 /// SwiftUI. Payloads are compared with their own `==` when `Equatable`; a non-`Equatable` payload is
 /// treated as changed on every dispatch.
+@dynamicMemberLookup
 @propertyWrapper
 public struct ProofIgnored<Value: Sendable>: Hashable, Sendable, CustomStringConvertible, ProofIgnoredProtocol {
     public var wrappedValue: Value
@@ -25,6 +26,15 @@ public struct ProofIgnored<Value: Sendable>: Hashable, Sendable, CustomStringCon
     /// (e.g. `.historyLoaded(.init(messages))` or `.historyLoaded(ProofIgnored(messages))`).
     public init(_ value: Value) {
         wrappedValue = value
+    }
+
+    public subscript<T>(dynamicMember keyPath: KeyPath<Value, T>) -> T {
+        wrappedValue[keyPath: keyPath]
+    }
+
+    public subscript<T>(dynamicMember keyPath: WritableKeyPath<Value, T>) -> T {
+        get { wrappedValue[keyPath: keyPath] }
+        set { wrappedValue[keyPath: keyPath] = newValue }
     }
 
     public static func == (lhs: ProofIgnored<Value>, rhs: ProofIgnored<Value>) -> Bool {
@@ -224,6 +234,24 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
         Self(
             operation: operation,
             kind: .throwing(onSuccess: onSuccess, onFailure: onFailure),
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious
+        )
+    }
+
+    /// Creates a multi-outcome work item from an explicit list of possible completion intents
+    /// without needing to define a separate `CaseIterable` outcome enum.
+    public static func branching(
+        _ operation: Operation,
+        outcomes: [Intent],
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = false
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .branching(outcomes: outcomes),
             executor: executor,
             cancelGroup: cancelGroup,
             cancelsPreviousInGroup: cancelsPrevious

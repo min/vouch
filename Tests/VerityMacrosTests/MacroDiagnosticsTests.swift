@@ -45,4 +45,29 @@ struct MacroDiagnosticsTests {
         #expect(generated.contains("isDefault"))
         #expect(generated.contains("customLens"))
     }
+
+    private func expandProofKey(_ source: String) throws -> [DeclSyntax] {
+        let decl = try firstDecl(source)
+        let group = try #require(decl.asProtocol(DeclGroupSyntax.self))
+        let attribute: AttributeSyntax = "@ProofKey"
+        return try ProofKeyMacro.expansion(
+            of: attribute,
+            providingMembersOf: group,
+            conformingTo: [],
+            in: BasicMacroExpansionContext()
+        )
+    }
+
+    @Test("@ProofKey diagnoses non-structs and uninferable property types")
+    func proofKeyDiagnostics() {
+        #expect(throws: ProofKeyMacroError.self) {
+            _ = try expandProofKey("enum NotAStruct { case a }")
+        }
+        #expect(throws: ProofKeyMacroError.self) {
+            _ = try expandProofKey("struct S { var weird = computeValue() }")
+        }
+        #expect(throws: ProofKeyMacroError.self) {
+            _ = try expandProofKey(#"struct S { @ProofProjected(.isNonEmpty, as: "") var items: [Int] = [] }"#)
+        }
+    }
 }

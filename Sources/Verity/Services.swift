@@ -53,7 +53,7 @@ public struct ServiceValues: Sendable {
     }
 
     /// Returns `self` with every override from `other` layered on top (`other` wins on conflicts).
-    func merging(_ other: Self) -> Self {
+    package func merging(_ other: Self) -> Self {
         var merged = self
         merged.overrides.merge(other.overrides) { _, newer in newer }
         merged.useTestValues = other.useTestValues
@@ -155,6 +155,52 @@ public extension ServiceValues {
         get { self[DismissServiceKey.self] }
         set { self[DismissServiceKey.self] = newValue }
     }
+}
+
+/// Error thrown by ``unimplementedService(_:file:line:)`` when a test invokes a service that was
+/// not overridden via ``withServices(_:operation:)``.
+public struct UnimplementedServiceError: Error, CustomStringConvertible, Sendable, Equatable {
+    public let name: String
+    public let file: String
+    public let line: UInt
+
+    public init(name: String, file: String, line: UInt) {
+        self.name = name
+        self.file = file
+        self.line = line
+    }
+
+    public var description: String {
+        "Unimplemented service '\(name)' called at \(file):\(line). Override it with withServices { ... }."
+    }
+}
+
+/// Reports an unmocked test dependency via `ServiceValues.current.runtimeIssue` and returns `fallback`.
+///
+/// Use inside a ``ServiceKey/testValue`` endpoint so tests that forget to override a dependency via
+/// ``withServices(_:operation:)`` fail loudly instead of silently executing production code.
+public func unimplementedService<T>(
+    _ name: String,
+    returning fallback: T,
+    file: StaticString = #fileID,
+    line: UInt = #line
+) -> T {
+    ServiceValues.current.runtimeIssue(
+        "Unimplemented service '\(name)' called at \(file):\(line). Override it with withServices { ... }."
+    )
+    return fallback
+}
+
+/// Reports an unmocked test dependency via `ServiceValues.current.runtimeIssue` and throws
+/// ``UnimplementedServiceError``.
+public func unimplementedService(
+    _ name: String,
+    file: StaticString = #fileID,
+    line: UInt = #line
+) throws -> Never {
+    let error = UnimplementedServiceError(name: name, file: "\(file)", line: line)
+    ServiceValues.current.runtimeIssue(error.description)
+    throw error
 }
 
 /// Convenience helper binding a child dismiss closure into `@Service(\.dismiss)` for `operation`.

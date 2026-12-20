@@ -26,7 +26,7 @@ public struct IntentSink<Intent: Sendable>: Sendable {
     }
 
     /// `true` once ``finish(with:)`` has been invoked on this sink.
-    var hasFinished: Bool {
+    package var hasFinished: Bool {
         finished.withLock { $0 }
     }
 
@@ -560,6 +560,23 @@ public final class ViewModel<M: StateMachine>: Observable {
             self.mainActorRunner = nil
         }
         self.finishInit()
+    }
+
+    /// Creates a `ViewModel` directly from an ``ExecutableStateMachine`` whose runtime runners
+    /// (`execute`, `stream`, `executeOnMainActor`) live on the machine itself — no external factory needed.
+    public convenience init(
+        _ machine: M,
+        clock: (any VerityClock)? = nil,
+        onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil
+    ) where M: ExecutableStateMachine {
+        self.init(
+            machine,
+            clock: clock,
+            onInvariantViolation: onInvariantViolation,
+            onMainActor: { op in await machine.executeOnMainActor(op) },
+            onStream: { op, sink in try await machine.stream(op, send: sink) },
+            execute: { op in await machine.execute(op) }
+        )
     }
 
     deinit {

@@ -46,6 +46,21 @@ func proofKey(for state: State) -> ProofKey {
 
 With `ProofKey`, your reducer branches directly on real production fields (`!state.draft.isEmpty`, `!state.messages.isEmpty`) with no shadow booleans, `ViewModel` gets full per-field `Equatable` observation tracking on every payload field, and `VerityTesting` deduplicates BFS strictly on `ProofKey` while running `reduce` and all invariants on full `State`.
 
+If you link the optional `VerityMacros` target, `@ProofKey` generates the nested `struct ProofKey`, `var proofKey`, and `ProofKeyProjectable` conformance automatically so you don't hand-write mechanical 1-to-1 field copies:
+
+```swift
+@ProofKey
+struct State: Equatable, Sendable {
+    var isLoading = false
+    var generation = 0
+    @ProofProjected(.isNonEmpty, as: "hasMessages") var messages: [ChatMessage] = []
+    @ProofProjected(.isPresent, as: "isWorking") var workingLine: String?
+    @ProofExcluded var conversationId = ""
+}
+// In your StateMachine:
+typealias ProofKey = State.ProofKey // `proofKey(for:)` is provided automatically!
+```
+
 For simpler features whose `State` is already `Hashable` and only carries one or two opaque runtime fields (`Date`, error descriptions), you can also wrap individual fields in `@ProofIgnored`:
 
 ```swift
@@ -56,7 +71,7 @@ struct State: Hashable, Sendable {
 }
 ```
 
-`ProofIgnored` supports unlabeled initialization (`ProofIgnored(items)` / `.init(items)`) and nil, string, array, boolean, and integer literals so `Intent` cases can carry runtime payloads ergonomically (`case loaded(items: ProofIgnored<[Order]> = [])`). Use `ViewModel(machine, onStream: ..., execute: { op in ... })` (and the matching `TestDriver(..., execute:)` initializer) to return payload-carrying intents directly from a single closure while Verity validates at runtime that every returned intent matches a declared outcome.
+`ProofIgnored` supports `@dynamicMemberLookup`, unlabeled initialization (`ProofIgnored(items)` / `.init(items)`), and nil, string, array, boolean, and integer literals so `Intent` cases can carry runtime payloads ergonomically (`case loaded(items: ProofIgnored<[Order]> = [])`). Use `ViewModel(machine, onStream: ..., execute: { op in ... })` (and the matching `TestDriver(..., execute:)` initializer), or conform your machine to `ExecutableStateMachine` to co-locate `execute(_:)`, `stream(_:send:)`, and `executeOnMainActor(_:)` right on the feature using `@Service` and launch with `ViewModel(MyMachine())` / `TestDriver(MyMachine())`.
 
 ## Self-Describing Async Work (`AsyncWork`)
 
@@ -77,17 +92,17 @@ return [
 ]
 ```
 
-## Feature Composition & Navigation (`Compose`, `Scope`, `IfPresent`, `IfCase`, `ForEachChild`, `ForEachStack`)
+## Feature Composition & Navigation (`Compose`, `ComposedStateMachine`, `Scope`, `IfPresent`, `IfCase`, `ForEachChild`, `ForEachStack`)
 
-Compose independent child `StateMachine`s into a parent domain with `Compose` and cross-feature `Reduce` blocks:
+Compose independent child `StateMachine`s into a parent domain with `Compose` or declarative `ComposedStateMachine` (`var body: [StateMachineComponent<State, Intent, Work>]`) and cross-feature `Reduce` blocks:
 
 - **`Scope`**: Static child feature always present on parent state.
 - **`IfPresent`**: Optional child (`Child.State?`, e.g., sheets/modals/alerts) — automatically cancels all in-flight child work on dismissal and conditionally lifts child invariants and liveness properties.
 - **`IfCase`**: Enum destination switching (`Destination.editor(Editor.State)`) — automatically cancels old case work when switching cases and conditionally lifts child invariants and liveness properties.
 - **`ForEachChild`**: Dynamic collections backed by `IdentifiedList<Child.State>` — automatically cancels removed row work while leaving sibling rows untouched. `IdentifiedList` keeps IDs unique, so it is a `RandomAccessCollection` but not a `MutableCollection`; reorder it with its own `sort(by:)`, `reverse()`, `swapAt`, `shuffle()`, `partition(by:)`, and `move(fromOffsets:toOffset:)`.
-- **Work metadata survives composition**: a child's debounce, cancel group, and streaming flag are lifted through `Scope`/`IfPresent`/`IfCase`/`ForEachChild`/`ForEachStack` (via `StateMachine.workMetadata(for:)`), and cancel groups are namespaced per child and per element.
+- **Work metadata & `ProofKey`s survive composition**: a child's debounce, cancel group, streaming flag, and `proofKey(for:)` projection are lifted automatically through `Scope`/`IfPresent`/`IfCase`/`ForEachChild`/`ForEachStack` (`Compose.autoProjected`, `Compose(initialState:parentProofKey:)`, and `ComposedStateMachine where ProofKey == CompositeProofKey`).
 - **`ForEachStack`**: Push/pop navigation stacks backed by `NavigationPathState<Child.State>` and `StackIntent` — automatically cancels popped screen work.
-- **Optional `VerityMacros` (`@CaseLenses`, `@ObservableState`)**: `@CaseLenses` synthesizes `static var <case>Lens` and `var is<Case>: Bool` on `enum`s; `@ObservableState` synthesizes per-field `Observation` invalidation so SwiftUI views only re-render when fields they actually read change.
+- **Optional `VerityMacros` (`@CaseLenses`, `@ObservableState`, `@ProofKey`)**: `@CaseLenses` synthesizes `static var <case>Lens` and `var is<Case>: Bool` on `enum`s; `@ObservableState` synthesizes per-field `Observation` invalidation; `@ProofKey` synthesizes nested `ProofKey` projections with `@ProofProjected` and `@ProofExcluded`.
 
 ## Streaming Work, Debounce & Testable Clock
 
@@ -96,11 +111,11 @@ Compose independent child `StateMachine`s into a parent domain with `Compose` an
   - Finite streams (`AsyncWork.stream(_:emits:onComplete:)`, `onSuccess:onFailure:`, `onFinish:`, e.g., SSE replies, chunked uploads) emit zero or more intermediate events and terminate with a declared completion outcome that removes the stream from in-flight work. Terminal outcomes remain enabled even after `maxStreamEmissions`, are treated as fair completions under liveness, and auto-deliver `onComplete`/`onSuccess`/`onFailure` when `onStream` returns or throws unless `sink.finish(with:)` was already called.
 - **`AsyncWork.debounced`**: Waits a `Duration` on `ViewModel`'s `VerityClock` (defaults automatically to `@Service(\.clock)`) and automatically cancels superseded work in its `cancelGroup`.
 - **`TestClock`**: Virtual time for tests. Work started by `ViewModel` runs on another executor, so call `await clock.waitForSleepers()` before `await clock.advance(by:)` to be sure the debounce has reached its sleep.
-- **`AsyncWork.branching`**: Work with several declared outcomes. Proofs explore every outcome; at runtime either `execute:` or `onBranch:` performs the operation and returns which outcome happened. Without one, multi-outcome work delivers nothing and reports an issue — the runtime never guesses.
+- **`AsyncWork.branching`**: Work with several declared outcomes (from either an explicit `[Intent]` array or a `CaseIterable` enum). Proofs explore every outcome; at runtime `ExecutableStateMachine.execute`, `execute:`, or `onBranch:` performs the operation and returns which outcome happened. Without one, multi-outcome work delivers nothing and reports an issue — the runtime never guesses.
 
 ## App Ecosystem (`@Service`, `SharedBox`, `@SharedValue`, Alerts & Instrumentation)
 
-- **Task-local DI (`ServiceKey`, `ServiceValues`, `@Service`, `withServices`)**: Zero-dependency `@TaskLocal` dependency injection with built-in `\.clock` and `\.dismiss` (`DismissEffect` / `withDismiss`) services.
+- **Task-local DI (`ServiceKey`, `ServiceValues`, `@Service`, `withServices`, `unimplementedService`)**: Zero-dependency `@TaskLocal` dependency injection with built-in `\.clock` and `\.dismiss` (`DismissEffect` / `withDismiss`) services, plus `unimplementedService(_:)` / `unimplementedService(_:returning:)` helpers for `testValue` endpoints that fail loudly via `\.runtimeIssue` when a test forgets `withServices`.
 - **Shared & Persisted State (`SharedBox`, `@SharedValue`)**: Thread-safe reactive shared state (`values: AsyncStream<Value>`) backed by `InMemoryPersistence`, `UserDefaultsPersistence`, or atomic `FilePersistence`, plus `@SharedValue` for embedding in `State` structs with pure value semantics during proofs. A `ViewModel` whose state embeds a box re-notifies its observers when that box changes, whether the write came from its own reducer or from elsewhere.
 - **Alerts & Confirmation Dialogs**: Value-type `AlertState`, `ConfirmationDialogState`, `DialogButton`, and `DialogIntent` with SwiftUI `.verityAlert` / `.verityConfirmationDialog` modifiers.
 - **Debug & Profiling Wrappers**: Chain `.printChanges("Feature")` for field-level console diffs or `.signpost()` for `OSSignposter` Instruments intervals on any `StateMachine`.

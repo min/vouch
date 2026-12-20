@@ -49,3 +49,28 @@ jobs:
           for example in Examples/FeedViewModel.swift Examples/DashboardHydrationViewModel.swift; do
             swiftc -typecheck -swift-version 6 -I "$module_dir" "$example"
           done
+
+  tca-adapter:
+    # The Composable Architecture adapter is its own package, so the core package keeps no
+    # third-party runtime dependencies. Its tests include the ViewModel-vs-reducer conformance check.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift version
+        run: swift --version
+      - name: Build and test VerityTCA (Swift 6 warnings-as-errors)
+        working-directory: Adapters/VerityTCA
+        run: swift test -Xswiftc -warnings-as-errors
+
+  examples:
+    # Complete example features: proofs and runtime tests on macOS, then an iOS build so the UIKit
+    # screens are compiled too.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test examples
+        working-directory: Examples/Apps
+        run: swift test -Xswiftc -warnings-as-errors
+      - name: Build examples for iOS (UIKit screens)
+        working-directory: Examples/Apps
+        run: xcodebuild -scheme VerityExamples -destination 'generic/platform=iOS Simulator' build -quiet

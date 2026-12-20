@@ -200,13 +200,20 @@ public final class TestDriver<M: StateMachine> {
                     await sink.finish(with: chosen)
                 }
             }
+        let reportIssue = ServiceValues.current.runtimeIssue
         workRunner = { work, sink in
             switch work.kind {
             case .run, .throwing, .branching:
-                if let chosen = await operationHandler(work.operation),
-                   work.autoOutcomes.contains(chosen),
-                   !Task.isCancelled {
-                    await sink.finish(with: chosen)
+                if let chosen = await operationHandler(work.operation), !Task.isCancelled {
+                    if work.autoOutcomes.contains(chosen) {
+                        await sink.finish(with: chosen)
+                    } else {
+                        // Mirrors `ViewModel(execute:)`, which reports the same mismatch at runtime.
+                        reportIssue(
+                            "execute returned \(chosen) for \(work.operation), which is not one of its declared "
+                                + "outcomes \(work.autoOutcomes); it was not delivered."
+                        )
+                    }
                 }
             case .stream:
                 await runStream(work, nil, sink)
@@ -218,10 +225,15 @@ public final class TestDriver<M: StateMachine> {
             mainActorRunner = { work, sink in
                 switch work.kind {
                 case .run, .throwing, .branching:
-                    if let chosen = await onMainActor(work.operation),
-                       work.autoOutcomes.contains(chosen),
-                       !Task.isCancelled {
-                        await sink.finish(with: chosen)
+                    if let chosen = await onMainActor(work.operation), !Task.isCancelled {
+                        if work.autoOutcomes.contains(chosen) {
+                            await sink.finish(with: chosen)
+                        } else {
+                            reportIssue(
+                                "execute returned \(chosen) for \(work.operation), which is not one of its "
+                                    + "declared outcomes \(work.autoOutcomes); it was not delivered."
+                            )
+                        }
                     }
                 case .stream:
                     await runStream(work, nil, sink)

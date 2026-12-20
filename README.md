@@ -208,10 +208,10 @@ and a proof that declares `allow(.refresh).unless(\.phase == .loading).upTo(1)`.
 From every snapshot, Verity generates each possible next step by calling your code:
 
 1. **An allowed intent fires.** For each `allow(...)` rule whose `.when` / `.unless` holds and whose `.upTo` budget remains, it calls `reduce(&state, intent:)`. The work items `reduce` returns are added to the in-flight bag, and anything your machine's `shouldCancel` or a cancel group supersedes is removed, exactly as `ViewModel` does at runtime.
-2. **An in-flight work item completes.** For each item in the bag and each outcome it declares (`onSuccess` and `onFailure` above), it removes the item and calls `reduce` with that outcome. Any item can complete at any time, which is what produces late and out-of-order responses.
+2. **An in-flight work item completes.** For each item in the bag and each outcome it declares (`onSuccess` and `onFailure` above), it removes the item and calls `reduce` with that outcome. Any item can complete at any time, which is what produces late and out-of-order responses. A stream emits without leaving the bag; a *finite* stream (`.stream(_:emits:onSuccess:onFailure:)`, for example a server-sent reply) also has terminal outcomes that end it.
 3. **An in-flight intent is cancelled.** If the machine declares a `cancellationIntent`, it drops that intent's work and dispatches it. `simulateCancelRaces()` adds the case where the result was already on its way when the cancel landed.
 
-Two snapshots that are equal (`Hashable`) are the same node, so the search ends when no step produces a new snapshot. Your rules are then evaluated on that graph:
+Two snapshots with equal keys are the same node, so the search ends when no step produces a new snapshot. The key is the state itself when `State` is `Hashable`, or the compact `ProofKey` you project it onto when it is not (see below). Your rules are then evaluated on that graph:
 
 - **Safety** (`always`, `never`, `whenever(...).mustHold`) is checked on every generated state, and **transition rules** (`neverDecreases`, `onEveryTransition`) on every edge. The default breadth-first search finds the shortest path to a violation.
 - **Liveness** (`mustEventually`, `eventuallyFinishes`, `eventually`, `alwaysEventually`) is checked by finding cycles (Tarjan SCC) and dead ends that never satisfy the property. A cycle only counts if it is *fair*: ordinary work that stays in flight is assumed to complete eventually, so a loop that merely ignores a pending response is not a counterexample.
@@ -225,10 +225,12 @@ The standalone engine works the same way one level down: for a Swift `actor` spe
 
 - **A pass is exhaustive or it is not a pass.** If `maxStates`, `maxDepth`, or `maxInFlightWork` cuts the search short, `result.passed` is `false` and liveness is reported as not checked. Opt in with `allowBoundedExploration()` to accept a bounded check; the report is then headed `PASS (BOUNDED CHECK - NOT A PROOF)`. The CLI prints `INCOMPLETE` and exits with code 3.
 - **Only declared behaviour is explored.** An intent you did not `allow`, or an outcome your work does not declare, is not part of the proof.
+- **A sliced proof proves the slice.** `ignoreWork`, `sliceWork`, `sliceTerminalWork`, and `ignoreExternalCancellations()` let a large machine be proved in focused parts by leaving out completions or cancellations. The result then has `isExhaustive == false` and the report carries a `NOTE` naming what was left out.
+- **A `ProofKey` is an abstraction you vouch for.** For data-heavy state (message lists, free text) you can give the machine a compact `ProofKey` so `State` only needs `Equatable`. States with the same key are explored once, so the key must hold everything the reducer branches on. When states that differ were merged under one key, the report says how many (`result.projectedStatesMerged`).
 - **`@ProofIgnored` fields are outside the proof.** They are excluded from state identity. Invariants that read them are still evaluated on every generated state, but if your reducer *branches* on an ignored field, only the first value seen is explored. Keep control flow on ordinary fields.
 - **Streams are not assumed to emit.** A liveness rule that depends on a stream delivering something fails. Stream emissions are explored up to `maxStreamEmissions` (default 2) per stream, which the report notes.
 - **Cancelling without a `cancellationIntent`** (`cancelAllWork()`, or `cancel(_:)` on a machine that declares none) is explored only when you add `simulateSilentCancellation()`.
-- **The work itself is not executed.** The proof covers your state logic for every outcome; that your network call really produces one of the declared outcomes is up to the handler you pass to `ViewModel`.
+- **The work itself is not executed.** The proof covers your state logic for every outcome; that your network call really produces one of the declared outcomes is up to the handler you pass to `ViewModel`. Where the runtime can see a handler break that contract (an undeclared outcome, single-shot work or a finite stream that ends without delivering one), it reports a runtime issue through `\.runtimeIssue` instead of staying silent.
 - **The actor transpiler accepts a subset of Swift** and rejects everything else with an error instead of guessing. See [CLI, Swift Actors & TLA+](docs/CLIAndTLA.md) for the list.
 
 ---
@@ -246,6 +248,30 @@ Verity is split into focused SwiftPM products — most apps only need **`Verity`
 | **`VerityTranspiler`** | Standalone engine (experimental) | Swift-to-TLA+ transpiler (`struct`, `enum`, `actor`, `choose`/`either`) with automatic `actor` `async`/`await` reentrancy splitting | `VerityCore` |
 | **`VerityChecker`** | Standalone engine (experimental) | High-level verification API (`VerityCheck.checkSwift`, `checkTLA`, `transpileSwift`) + `EmbeddedModelChecker` | `VerityCore`, `VerityTranspiler` |
 | **`verity`** | CLI (experimental) | Command-line tool (`check`, `transpile`, `--coverage`, `--emit-tla`, `--emit-test`, `--format json`) | `VerityCore`, `VerityTranspiler`, `VerityChecker` |
+
+---
+
+## Complete examples
+
+[`Examples/Apps`](Examples/Apps) holds two full features, each with a `StateMachine`, a SwiftUI screen, a UIKit screen on the same view model, proofs, and runtime tests:
+
+- **Search** — debounce, pagination, pull-to-refresh, and stale responses. Writing it, the proof caught a real bug in the first draft (re-submitting the same query left the screen stuck on "Searching…").
+- **Checkout** — authorize, bank challenge, capture, with cancel-and-retry. The proof shows that a cancelled attempt's late authorization can never be charged, and finds the exact trace when the guard is removed.
+
+---
+
+## Using Verity inside a Composable Architecture app
+
+You do not have to adopt Verity's `ViewModel` to use its proofs. [`Adapters/VerityTCA`](Adapters/VerityTCA) hosts a `StateMachine` as a TCA reducer, so an existing TCA app can write one risky feature as a `StateMachine`, prove it, and run it in the store it already has:
+
+```swift
+let store = Store(initialState: StateMachineFeature<FeedMachine>.State(FeedMachine())) {
+    StateMachineFeature(FeedMachine(), run: { operation in try await api.perform(operation) })
+}
+store.send(.intent(.refresh))
+```
+
+The reducer follows the same dispatch and cancellation rules as `ViewModel`, which are the rules proofs model. A conformance test drives both runtimes with the same random event scripts and requires identical results after every event. The adapter is a separate package, so the core package keeps no third-party runtime dependencies. See its [README](Adapters/VerityTCA/README.md).
 
 ---
 

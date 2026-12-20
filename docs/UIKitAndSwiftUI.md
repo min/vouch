@@ -33,7 +33,7 @@ struct DashboardView: View {
 
 ## UIKit (`UIViewController` & `UIView`) & AppKit (`NSViewController` & `NSView`)
 
-Call `observeState { ... }` directly on any `UIViewController` / `UIView` (or `NSViewController` / `NSView`) to track every property your render method reads — including computed properties, multiple `ViewModel`s, `ScopedViewModel`s, and `@ProofIgnored` fields — with automatic per-field granularity, same-turn coalescing, and automatic cancellation on `deinit`:
+Call `observeState { ... }` directly on any `UIViewController` / `UIView` (or `NSViewController` / `NSView`) to track every property your render method reads — including computed properties, multiple `ViewModel`s, `ScopedViewModel`s, and `@ProofIgnored` fields — with automatic per-field granularity, same-turn coalescing, and automatic cancellation on `deinit`. Capture `self` weakly in the closure, as below: the observation is owned by the view or controller, so a strong capture is a retain cycle and `deinit` never runs.
 
 ```swift
 final class DashboardViewController: UIViewController {

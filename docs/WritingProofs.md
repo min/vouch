@@ -74,6 +74,8 @@ Any boolean or comparison expression over `State` KeyPaths builds a `Sendable` `
 | `sliceWork { op in ... }` / `sliceTerminalWork { ... }` | Partially override outcomes for selected work (return `nil` to keep defaults); composable |
 | `ignoreWork(.poll)` / `ignoreWork(where:)` | Silence orthogonal work items (both emissions and terminal outcomes) in a focused proof slice |
 
+A proof that uses `sliceWork`, `sliceTerminalWork`, or `ignoreWork` no longer explores every completion the machine declares. It can still pass, but `result.isExhaustive` is `false`, `result.boundsHit` contains `.workOutcomesSliced`, and the report carries a `NOTE` saying it proves the slice only. Cover the left-out work in another proof.
+
 ### Safety, Transition, Liveness & Anti-Vacuity Rules
 | Primitive | Kind | Meaning |
 |---|---|---|
@@ -126,7 +128,7 @@ try await driver.finish() // fails if unasserted intents or leaked tasks remain
 
 A proof calls your machine's own `reduce` on every state the feature can reach. Nothing is translated or generated.
 
-**Snapshots.** Each node of the search graph is keyed by a snapshot key: `machine.proofKey(for: state)` (which defaults to `state` itself when `State: Hashable`), the bag of in-flight work (a multiset, so two identical requests in flight are two entries, each remembering the intent that started it), and how much of each `.upTo` budget has been used. Two snapshots with equal keys are the same node; the full `State` is preserved for `reduce`, invariants, and liveness.
+**Snapshots.** Each node of the search graph is keyed by a snapshot key: `machine.proofKey(for: state)` (which defaults to `state` itself when `State: Hashable`), the bag of in-flight work (a multiset, so two identical requests in flight are two entries, each remembering the intent that started it), and how much of each `.upTo` budget has been used. Two snapshots with equal keys are the same node. `reduce` and invariants run on the full `State` of every generated successor; liveness, `mustReach`, and further exploration use the first `State` seen for each key.
 
 **Steps.** From each snapshot, Verity generates every possible next step:
 
@@ -165,4 +167,5 @@ Both custom `ProofKey` projections (`func proofKey(for state: State) -> ProofKey
 
 - **Prefer `ProofKey` for data-heavy features** where `State` holds non-`Hashable` models or fields whose presence/emptiness drives reducer control flow (`!state.messages.isEmpty`, `!state.draft.isEmpty`, `state.working != nil`). `State` only needs `Equatable & Sendable`, the reducer reads real production fields directly without shadow booleans, and `ViewModel` keeps full per-field `Equatable` observation tracking.
 - **Use `@ProofIgnored` for small opaque fields** on a `Hashable` `State` (e.g. timestamps or debug metadata) or for payload-carrying `Intent` associated values (`case loaded(items: ProofIgnored<[Item]> = [])`).
-- **Soundness rule:** Invariants are evaluated on every generated successor before deduplication, so an invariant reading unprojected fields is checked on each one. However, if two states share the same `ProofKey`, only the first is explored further — so include every predicate the reducer branches on in `ProofKey` (and never mark a field `@ProofIgnored` if the reducer branches on it).
+- **Soundness rule:** Invariants are evaluated on every generated successor before deduplication, so an invariant reading unprojected fields is checked on each one. However, if two states share the same `ProofKey`, only the first is explored further — so include every predicate the reducer branches on in `ProofKey` (and never mark a field `@ProofIgnored` if the reducer branches on it). Liveness and `mustReach` predicates are evaluated on that first state too, so they should read only what the key holds.
+- **The report tells you when a key merged states.** `result.projectedStatesMerged` counts generated states that shared a key with an already-explored state while differing as a full `State`, and a passing report carries a `NOTE` with that count. A non-zero count is expected for a data-heavy feature; it is the reminder that the pass depends on the key being faithful. The verifier cannot check that for you.

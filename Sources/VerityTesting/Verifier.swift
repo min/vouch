@@ -33,6 +33,10 @@ public struct VerificationOptions: Sendable {
     /// `false` (via `ignoreExternalCancellations()`) when slicing a focused sub-proof; the report
     /// notes that external cancellations were excluded.
     public var exploreExternalCancellations: Bool
+    /// Set by `sliceWork`, `sliceTerminalWork` and `ignoreWork`: the proof replaced the machine's declared
+    /// outcomes for some work, so completions the machine declares may not have been explored. The
+    /// report says so, and `isExhaustive` is `false`.
+    public var workOutcomesSliced = false
 
     public init(
         maxStates: Int = 100_000,
@@ -75,14 +79,17 @@ public enum ExplorationBound: Sendable, Hashable, CustomStringConvertible {
     case maxStreamEmissions(Int)
     /// External `cancellationIntent` transitions were excluded via `ignoreExternalCancellations()`.
     case externalCancellationsExcluded
+    /// `sliceWork`, `sliceTerminalWork` or `ignoreWork` replaced the machine's declared outcomes for
+    /// some work, so this is a proof of the sliced model only.
+    case workOutcomesSliced
 
     /// `true` when hitting this bound leaves reachable behaviour unchecked in a way that voids the proof.
-    /// `maxStreamEmissions` and `externalCancellationsExcluded` are declared modelling choices, so they
-    /// are reported but do not fail the run.
+    /// `maxStreamEmissions`, `externalCancellationsExcluded` and `workOutcomesSliced` are declared
+    /// modelling choices, so they are reported but do not fail the run.
     public var truncatesProof: Bool {
         switch self {
         case .maxStates, .maxDepth, .maxInFlightWork: true
-        case .maxStreamEmissions, .externalCancellationsExcluded: false
+        case .maxStreamEmissions, .externalCancellationsExcluded, .workOutcomesSliced: false
         }
     }
 
@@ -93,6 +100,7 @@ public enum ExplorationBound: Sendable, Hashable, CustomStringConvertible {
         case .maxInFlightWork(let limit): "maxInFlightWork limit (\(limit)) discarded transitions"
         case .maxStreamEmissions(let limit): "maxStreamEmissions limit (\(limit)) reached"
         case .externalCancellationsExcluded: "external cancellations (cancellationIntent) were excluded"
+        case .workOutcomesSliced: "work outcomes were sliced (sliceWork / ignoreWork)"
         }
     }
 }
@@ -352,6 +360,10 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
     /// `false` when liveness properties were declared but skipped because exploration was truncated
     /// (liveness cannot be decided on a partial graph).
     public let livenessChecked: Bool
+    /// How many generated successor states had the same ``StateMachine/ProofKey`` as an already-explored
+    /// state while differing from it as a full `State`. Those states had their invariants checked but were
+    /// not explored further. Always `0` when `ProofKey` is the state itself. Counted on passing runs.
+    public let projectedStatesMerged: Int
 
     /// `true` when no bound of any kind cut the exploration short.
     public var isExhaustive: Bool {
@@ -372,8 +384,10 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
         coverage: StateMachineCoverage = StateMachineCoverage(),
         stateSpaceDiagnostics: StateSpaceDiagnostics = StateSpaceDiagnostics(),
         boundsHit: [ExplorationBound] = [],
-        livenessChecked: Bool = true
+        livenessChecked: Bool = true,
+        projectedStatesMerged: Int = 0
     ) {
+        self.projectedStatesMerged = projectedStatesMerged
         self.boundsHit = boundsHit
         self.livenessChecked = livenessChecked
         self.machineName = machineName
@@ -411,7 +425,19 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
                     lines.append(
                         "      NOTE: external cancellations (cancellationIntent) were excluded from this proof."
                     )
+                case .workOutcomesSliced:
+                    lines.append(
+                        "      NOTE: work outcomes were overridden by sliceWork / ignoreWork; completions the "
+                            + "machine declares for that work were NOT all explored. This proves the slice only."
+                    )
                 }
+            }
+            if projectedStatesMerged > 0 {
+                lines.append(
+                    "      NOTE: state identity uses a custom ProofKey; \(projectedStatesMerged) generated "
+                        + "state(s) differed from an already-explored state with the same key and were not "
+                        + "explored separately. Sound only if the key holds everything the reducer branches on."
+                )
             }
             if !livenessChecked {
                 lines.append("      NOTE: liveness properties were NOT checked (exploration was truncated).")
@@ -839,8 +865,14 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         // `true` while a node sits in the frontier waiting to be (re)processed.
         var queued: [Bool] = []
 
+        let usesCustomProofKey = M.ProofKey.self != M.State.self
+        var projectedStatesMerged = 0
+
         func intern(_ snap: Snapshot, d: Int, p: (Int, Event)? = nil) -> (Int, Bool) {
-            if let id = snapshotToId[snap.key] { return (id, false) }
+            if let id = snapshotToId[snap.key] {
+                if usesCustomProofKey, snapshots[id].state != snap.state { projectedStatesMerged += 1 }
+                return (id, false)
+            }
             let id = snapshots.count
             snapshots.append(snap)
             snapshotToId[snap.key] = id
@@ -1090,6 +1122,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         if inFlightCapHit { boundsHit.append(.maxInFlightWork(options.maxInFlightWork)) }
         if streamCapHit { boundsHit.append(.maxStreamEmissions(options.maxStreamEmissions)) }
         if externalCancellationSkipped { boundsHit.append(.externalCancellationsExcluded) }
+        if options.workOutcomesSliced { boundsHit.append(.workOutcomesSliced) }
         let truncated = boundsHit.contains(where: \.truncatesProof)
         let livenessChecked = !(needEdges && truncated)
 
@@ -1176,7 +1209,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             coverage: finalCoverage,
             stateSpaceDiagnostics: analyzeStateSpace(snapshots: snapshots),
             boundsHit: boundsHit,
-            livenessChecked: livenessChecked
+            livenessChecked: livenessChecked,
+            projectedStatesMerged: projectedStatesMerged
         )
     }
 

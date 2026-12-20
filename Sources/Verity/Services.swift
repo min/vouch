@@ -53,7 +53,7 @@ public struct ServiceValues: Sendable {
     }
 
     /// Returns `self` with every override from `other` layered on top (`other` wins on conflicts).
-    package func merging(_ other: Self) -> Self {
+    public func merging(_ other: Self) -> Self {
         var merged = self
         merged.overrides.merge(other.overrides) { _, newer in newer }
         merged.useTestValues = other.useTestValues

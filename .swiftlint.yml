@@ -1,6 +1,7 @@
 excluded:
   - DerivedData
   - .build
+  - Adapters/VerityTCA/.build
   - .swiftpm
   - build
   - .build-artifacts

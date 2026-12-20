@@ -1008,6 +1008,9 @@ struct ProofPlan<M: StateMachine>: Sendable {
                 mutate(&options)
             }
         }
+        if !partialOutcomes.isEmpty || !partialTerminals.isEmpty {
+            options.workOutcomesSliced = true
+        }
         if !partialOutcomes.isEmpty {
             let base = outcomeOverride
             let slices = partialOutcomes

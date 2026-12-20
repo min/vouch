@@ -17,7 +17,13 @@ public struct IntentSink<Intent: Sendable>: Sendable {
         _finish = nil
     }
 
-    init(
+    /// Creates a sink for a runtime that hosts a `StateMachine`.
+    ///
+    /// - Parameters:
+    ///   - send: Delivers an intermediate intent while the work stays in flight.
+    ///   - finish: Delivers the work's final intent and deregisters the work in the same step, so a
+    ///     cancellation arriving afterwards can no longer find it.
+    public init(
         send: @escaping @Sendable (Intent) async -> Void,
         finish: @escaping @Sendable (Intent) async -> Void
     ) {
@@ -26,7 +32,7 @@ public struct IntentSink<Intent: Sendable>: Sendable {
     }
 
     /// `true` once ``finish(with:)`` has been invoked on this sink.
-    package var hasFinished: Bool {
+    public var hasFinished: Bool {
         finished.withLock { $0 }
     }
 
@@ -328,141 +334,14 @@ public final class ViewModel<M: StateMachine>: Observable {
         self.trackedFieldPaths = Self.trackedFieldPaths()
         self.onInvariantViolation = onInvariantViolation
         let reportIssue = ServiceValues.current.runtimeIssue
-        typealias BranchDelivery = @Sendable (M.Work, [M.Intent], IntentSink<M.Intent>) async -> Void
-        let deliverBranch: BranchDelivery = { work, outcomes, send in
-            if let onBranch {
-                guard let chosen = await onBranch(work.operation) else { return }
-                if !outcomes.contains(chosen) {
-                    reportIssue(
-                        "onBranch returned \(chosen) for \(work.operation), which is not one of its declared "
-                            + "outcomes \(outcomes); proofs did not explore this completion."
-                    )
-                }
-                await send.finish(with: chosen)
-            } else if outcomes.count == 1 {
-                await send.finish(with: outcomes[0])
-            } else {
-                reportIssue(
-                    "Branching work \(work.operation) declares \(outcomes.count) outcomes but the ViewModel "
-                        + "has no onBranch: handler to choose one; no outcome was delivered."
-                )
-            }
-        }
-        self.workRunner = { work, send in
-            switch work.kind {
-            case .run(let onComplete):
-                try? await operationHandler(work.operation)
-                await send.finish(with: onComplete)
-            case .throwing(let onSuccess, let onFailure):
-                do {
-                    try await operationHandler(work.operation)
-                    await send.finish(with: onSuccess)
-                } catch {
-                    await send.finish(with: onFailure)
-                }
-            case .branching(let outcomes):
-                if onBranch == nil {
-                    try? await operationHandler(work.operation)
-                }
-                await deliverBranch(work, outcomes, send)
-            case .stream:
-                if let onStream {
-                    await onStream(work.operation, send)
-                } else {
-                    try? await operationHandler(work.operation)
-                }
-            case .finiteStream(_, let completion):
-                if let onStream {
-                    await onStream(work.operation, send)
-                    if !send.hasFinished {
-                        switch completion {
-                        case .complete(let intent), .throwing(let intent, _):
-                            await send.finish(with: intent)
-                        case .branching(let outcomes):
-                            if outcomes.count == 1, let only = outcomes.first {
-                                await send.finish(with: only)
-                            }
-                        }
-                    }
-                } else {
-                    switch completion {
-                    case .complete(let intent):
-                        try? await operationHandler(work.operation)
-                        await send.finish(with: intent)
-                    case .throwing(let onSuccess, let onFailure):
-                        do {
-                            try await operationHandler(work.operation)
-                            await send.finish(with: onSuccess)
-                        } catch {
-                            await send.finish(with: onFailure)
-                        }
-                    case .branching(let outcomes):
-                        try? await operationHandler(work.operation)
-                        if outcomes.count == 1, let only = outcomes.first {
-                            await send.finish(with: only)
-                        }
-                    }
-                }
-            }
-        }
+        self.workRunner = AsyncWorkRunner.run(
+            onStream: onStream, onBranch: onBranch, reportIssue: reportIssue, run: operationHandler
+        )
         if let onMainActor {
-            self.mainActorRunner = { work, send in
-                switch work.kind {
-                case .run(let onComplete):
-                    try? await onMainActor(work.operation)
-                    await send.finish(with: onComplete)
-                case .throwing(let onSuccess, let onFailure):
-                    do {
-                        try await onMainActor(work.operation)
-                        await send.finish(with: onSuccess)
-                    } catch {
-                        await send.finish(with: onFailure)
-                    }
-                case .branching(let outcomes):
-                    if onBranch == nil {
-                        try? await onMainActor(work.operation)
-                    }
-                    await deliverBranch(work, outcomes, send)
-                case .stream:
-                    if let onStream {
-                        await onStream(work.operation, send)
-                    } else {
-                        try? await onMainActor(work.operation)
-                    }
-                case .finiteStream(_, let completion):
-                    if let onStream {
-                        await onStream(work.operation, send)
-                        if !send.hasFinished {
-                            switch completion {
-                            case .complete(let intent), .throwing(let intent, _):
-                                await send.finish(with: intent)
-                            case .branching(let outcomes):
-                                if outcomes.count == 1, let only = outcomes.first {
-                                    await send.finish(with: only)
-                                }
-                            }
-                        }
-                    } else {
-                        switch completion {
-                        case .complete(let intent):
-                            try? await onMainActor(work.operation)
-                            await send.finish(with: intent)
-                        case .throwing(let onSuccess, let onFailure):
-                            do {
-                                try await onMainActor(work.operation)
-                                await send.finish(with: onSuccess)
-                            } catch {
-                                await send.finish(with: onFailure)
-                            }
-                        case .branching(let outcomes):
-                            try? await onMainActor(work.operation)
-                            if outcomes.count == 1, let only = outcomes.first {
-                                await send.finish(with: only)
-                            }
-                        }
-                    }
-                }
-            }
+            self.mainActorRunner = AsyncWorkRunner.run(
+                onStream: onStream, onBranch: onBranch, reportIssue: reportIssue,
+                run: { operation in try await onMainActor(operation) }
+            )
         } else {
             self.mainActorRunner = nil
         }
@@ -493,69 +372,14 @@ public final class ViewModel<M: StateMachine>: Observable {
         self.trackedFieldPaths = Self.trackedFieldPaths()
         self.onInvariantViolation = onInvariantViolation
         let reportIssue = ServiceValues.current.runtimeIssue
-
-        let deliverValidated: @Sendable (M.Work, M.Intent, [M.Intent], IntentSink<M.Intent>) async
-            -> Void = { work, chosen, declared, send in
-                if !declared.isEmpty, !declared.contains(chosen) {
-                    reportIssue(
-                        "execute returned \(chosen) for \(work.operation), which is not one of its declared "
-                            + "outcomes \(declared); proofs did not explore this completion."
-                    )
-                }
-                await send.finish(with: chosen)
-            }
-
-        let runStream: @Sendable (M.Work, StreamCompletion<M.Intent>?, IntentSink<M.Intent>) async
-            -> Void = { work, completion, send in
-                guard let onStream else {
-                    if let chosen = await operationHandler(work.operation) {
-                        let allowed = work.autoOutcomes + work.autoTerminalOutcomes
-                        await deliverValidated(work, chosen, allowed, send)
-                    }
-                    return
-                }
-                do {
-                    try await onStream(work.operation, send)
-                    guard !send.hasFinished, let completion else { return }
-                    switch completion {
-                    case .complete(let intent), .throwing(let intent, _):
-                        await send.finish(with: intent)
-                    case .branching(let outcomes):
-                        if outcomes.count == 1, let only = outcomes.first {
-                            await send.finish(with: only)
-                        }
-                    }
-                } catch {
-                    guard !Task.isCancelled, !send.hasFinished else { return }
-                    if case .throwing(_, let onFailure)? = completion {
-                        await send.finish(with: onFailure)
-                    }
-                }
-            }
-
-        self.workRunner = { work, send in
-            switch work.kind {
-            case .run, .throwing, .branching:
-                guard let chosen = await operationHandler(work.operation) else { return }
-                await deliverValidated(work, chosen, work.autoOutcomes, send)
-            case .stream:
-                await runStream(work, nil, send)
-            case .finiteStream(_, let completion):
-                await runStream(work, completion, send)
-            }
-        }
+        self.workRunner = AsyncWorkRunner.execute(
+            onStream: onStream, reportIssue: reportIssue, execute: operationHandler
+        )
         if let onMainActor {
-            self.mainActorRunner = { work, send in
-                switch work.kind {
-                case .run, .throwing, .branching:
-                    guard let chosen = await onMainActor(work.operation) else { return }
-                    await deliverValidated(work, chosen, work.autoOutcomes, send)
-                case .stream:
-                    await runStream(work, nil, send)
-                case .finiteStream(_, let completion):
-                    await runStream(work, completion, send)
-                }
-            }
+            self.mainActorRunner = AsyncWorkRunner.execute(
+                onStream: onStream, reportIssue: reportIssue,
+                execute: { operation in await onMainActor(operation) }
+            )
         } else {
             self.mainActorRunner = nil
         }

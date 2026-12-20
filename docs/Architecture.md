@@ -15,9 +15,38 @@
 2. **Async tasks run off `@MainActor` by default** via `Task.detached(priority:)` (`Executor.background`), keeping heavy CPU or network work from stalling UI frames. Use `Executor.mainActor` (or `AsyncWork.mainActor`) for quick UI-only effects like haptics or focus; this requires passing an `onMainActor:` handler to `ViewModel`, otherwise the runtime reports an issue and runs the work with the background handler.
 3. **Results come back one at a time on `@MainActor`:** Multiple background tasks can run in parallel, never mutate `State` directly, and deliver their completion results serially through your state update function.
 
-## Keeping Production Payloads Out of BFS (`@ProofIgnored` & `execute:`)
+## Keeping Production Payloads Out of BFS (`ProofKey`, `@ProofIgnored`, & `execute:`)
 
-Wrap runtime-only data (`[Order]`, `Date`, error descriptions) in `@ProofIgnored` so `ViewModel` keeps the real values at runtime while `VerityTesting` excludes them from `Equatable`/`Hashable` during state-space exploration:
+`StateMachine.State` only requires `Equatable & Sendable`. When `State` is `Hashable`, `ProofKey` defaults to `State` automatically. For data-heavy screens holding non-`Hashable` or unbounded runtime payloads (`[ChatMessage]`, arbitrary `String` drafts, `String?` status lines), define a compact `ProofKey: Hashable & Sendable` and implement `proofKey(for:)`:
+
+```swift
+struct State: Equatable, Sendable {
+    var messages: [ChatMessage] = []
+    var draft = ""
+    var isLoading = false
+    var generation = 0
+}
+
+struct ProofKey: Hashable, Sendable {
+    let hasMessages: Bool
+    let hasDraft: Bool
+    let isLoading: Bool
+    let generation: Int
+}
+
+func proofKey(for state: State) -> ProofKey {
+    ProofKey(
+        hasMessages: !state.messages.isEmpty,
+        hasDraft: !state.draft.isEmpty,
+        isLoading: state.isLoading,
+        generation: state.generation
+    )
+}
+```
+
+With `ProofKey`, your reducer branches directly on real production fields (`!state.draft.isEmpty`, `!state.messages.isEmpty`) with no shadow booleans, `ViewModel` gets full per-field `Equatable` observation tracking on every payload field, and `VerityTesting` deduplicates BFS strictly on `ProofKey` while running `reduce` and all invariants on full `State`.
+
+For simpler features whose `State` is already `Hashable` and only carries one or two opaque runtime fields (`Date`, error descriptions), you can also wrap individual fields in `@ProofIgnored`:
 
 ```swift
 struct State: Hashable, Sendable {

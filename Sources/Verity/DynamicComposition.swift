@@ -11,7 +11,7 @@ import Foundation
 /// - Child invariants are lifted and checked whenever the child state is present.
 public struct IfPresent<
     Child: StateMachine,
-    ParentState: Hashable & Sendable,
+    ParentState: Equatable & Sendable,
     ParentIntent: Hashable & Sendable,
     ParentWork: Hashable & Sendable
 >: Sendable {
@@ -143,13 +143,13 @@ public struct IfPresent<
 ///   all in-flight `Child.Work` for this case is automatically cancelled.
 public struct IfCase<
     Child: StateMachine,
-    ParentState: Hashable & Sendable,
+    ParentState: Equatable & Sendable,
     ParentIntent: Hashable & Sendable,
     ParentWork: Hashable & Sendable
 >: Sendable {
     let component: StateMachineComponent<ParentState, ParentIntent, ParentWork>
 
-    public init<EnumState: Hashable & Sendable>(
+    public init<EnumState: Equatable & Sendable>(
         state enumPath: WritableKeyPath<ParentState, EnumState> & Sendable,
         case stateLens: CaseLens<EnumState, Child.State>,
         intent intentLens: CaseLens<ParentIntent, Child.Intent>,
@@ -221,7 +221,7 @@ public struct IfCase<
     }
 
     /// Convenience initializer when the destination property on `ParentState` is itself optional (`EnumState?`).
-    public init<EnumState: Hashable & Sendable>(
+    public init<EnumState: Equatable & Sendable>(
         state enumPath: WritableKeyPath<ParentState, EnumState?> & Sendable,
         case stateLens: CaseLens<EnumState, Child.State>,
         intent intentLens: CaseLens<ParentIntent, Child.Intent>,
@@ -302,10 +302,10 @@ public struct IfCase<
 /// - Lifts child invariants to hold for every element currently in the list.
 public struct ForEachChild<
     Child: StateMachine,
-    ParentState: Hashable & Sendable,
+    ParentState: Equatable & Sendable,
     ParentIntent: Hashable & Sendable,
     ParentWork: Hashable & Sendable
->: Sendable where Child.State: Identifiable, Child.State.ID: Hashable & Sendable {
+>: Sendable where Child.State: Identifiable & Hashable, Child.State.ID: Hashable & Sendable {
     public typealias ElementID = Child.State.ID
 
     let component: StateMachineComponent<ParentState, ParentIntent, ParentWork>
@@ -392,10 +392,10 @@ public struct ForEachChild<
 ///   in-flight work (verified both at runtime and in formal proofs).
 public struct ForEachStack<
     Child: StateMachine,
-    ParentState: Hashable & Sendable,
+    ParentState: Equatable & Sendable,
     ParentIntent: Hashable & Sendable,
     ParentWork: Hashable & Sendable
->: Sendable {
+>: Sendable where Child.State: Hashable {
     let component: StateMachineComponent<ParentState, ParentIntent, ParentWork>
 
     public init(

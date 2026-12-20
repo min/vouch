@@ -25,12 +25,15 @@ public struct CaseLens<Parent: Sendable, Child: Sendable>: Sendable {
 
 /// Type-erased `StateMachine` wrapper used internally by `@StateMachineBuilder` and `Compose`.
 public struct AnyStateMachine<
-    State: Hashable & Sendable,
+    State: Equatable & Sendable,
     Intent: Hashable & Sendable,
     Work: Hashable & Sendable
 >: StateMachine {
+    public typealias ProofKey = AnyProofKey
+
     public let initialState: State
 
+    private let _proofKey: @Sendable (State) -> AnyProofKey
     private let _reduce: @Sendable (inout State, Intent) -> [Work]
     private let _shouldCancel: @Sendable (Work, Intent, State) -> Bool
     private let _cancellationIntent: @Sendable (Intent) -> Intent?
@@ -44,6 +47,7 @@ public struct AnyStateMachine<
 
     public init<M: StateMachine>(_ machine: M) where M.State == State, M.Intent == Intent, M.Work == Work {
         initialState = machine.initialState
+        _proofKey = { state in AnyProofKey(machine.proofKey(for: state)) }
         _reduce = { state, intent in machine.reduce(&state, intent: intent) }
         _shouldCancel = { work, intent, state in machine.shouldCancel(work, on: intent, state: state) }
         _cancellationIntent = { intent in machine.cancellationIntent(for: intent) }
@@ -58,6 +62,7 @@ public struct AnyStateMachine<
 
     init(
         initialState: State,
+        proofKey: @escaping @Sendable (State) -> AnyProofKey,
         reduce: @escaping @Sendable (inout State, Intent) -> [Work],
         shouldCancel: @escaping @Sendable (Work, Intent, State) -> Bool = { _, _, _ in false },
         cancellationIntent: @escaping @Sendable (Intent) -> Intent? = { _ in nil },
@@ -70,6 +75,7 @@ public struct AnyStateMachine<
         liveness: [Liveness<State>] = []
     ) {
         self.initialState = initialState
+        _proofKey = proofKey
         _metadata = metadata
         _reduce = reduce
         _shouldCancel = shouldCancel
@@ -80,6 +86,10 @@ public struct AnyStateMachine<
         _terminalOutcomes = terminalOutcomes
         self.invariants = invariants
         self.liveness = liveness
+    }
+
+    public func proofKey(for state: State) -> AnyProofKey {
+        _proofKey(state)
     }
 
     public func reduce(_ state: inout State, intent: Intent) -> [Work] {
@@ -126,11 +136,14 @@ public struct AnyStateMachine<
 /// invariants, and liveness properties.
 public struct ScopedStateMachine<
     Child: StateMachine,
-    ParentState: Hashable & Sendable,
+    ParentState: Equatable & Sendable,
     ParentIntent: Hashable & Sendable,
     ParentWork: Hashable & Sendable
 >: StateMachine {
+    public typealias ProofKey = AnyProofKey
+
     public let initialState: ParentState
+    private let _proofKey: @Sendable (ParentState) -> AnyProofKey
     private let child: Child
     private let statePath: WritableKeyPath<ParentState, Child.State> & Sendable
     private let intentLens: CaseLens<ParentIntent, Child.Intent>
@@ -144,13 +157,36 @@ public struct ScopedStateMachine<
         intent intentLens: CaseLens<ParentIntent, Child.Intent>,
         work workLens: CaseLens<ParentWork, Child.Work>,
         label: String? = nil
-    ) {
+    ) where ParentState: Hashable {
         self.child = child
         initialState = initialParentState
+        _proofKey = { AnyProofKey($0) }
         self.statePath = statePath
         self.intentLens = intentLens
         self.workLens = workLens
         self.label = label ?? String(describing: Child.self)
+    }
+
+    public init(
+        child: Child,
+        initialParentState: ParentState,
+        proofKey: @escaping @Sendable (ParentState) -> some Hashable & Sendable,
+        state statePath: WritableKeyPath<ParentState, Child.State> & Sendable,
+        intent intentLens: CaseLens<ParentIntent, Child.Intent>,
+        work workLens: CaseLens<ParentWork, Child.Work>,
+        label: String? = nil
+    ) {
+        self.child = child
+        initialState = initialParentState
+        _proofKey = { AnyProofKey(proofKey($0)) }
+        self.statePath = statePath
+        self.intentLens = intentLens
+        self.workLens = workLens
+        self.label = label ?? String(describing: Child.self)
+    }
+
+    public func proofKey(for state: ParentState) -> AnyProofKey {
+        _proofKey(state)
     }
 
     public func reduce(_ state: inout ParentState, intent: ParentIntent) -> [ParentWork] {
@@ -240,7 +276,7 @@ public struct ScopedStateMachine<
 
 /// Lightweight reducer component for cross-feature glue logic inside `Compose { ... }`.
 public struct Reduce<
-    State: Hashable & Sendable,
+    State: Equatable & Sendable,
     Intent: Hashable & Sendable,
     Work: Hashable & Sendable
 >: Sendable {
@@ -255,7 +291,7 @@ public struct Reduce<
 
 /// A composable component operating on `(State, Intent, Work)` used inside `Compose(initialState:) { ... }`.
 public struct StateMachineComponent<
-    State: Hashable & Sendable,
+    State: Equatable & Sendable,
     Intent: Hashable & Sendable,
     Work: Hashable & Sendable
 >: Sendable {
@@ -315,7 +351,7 @@ public struct StateMachineComponent<
 /// Scopes a child `StateMachine` directly into a `StateMachineComponent` for use inside `Compose { ... }`.
 public struct Scope<
     Child: StateMachine,
-    ParentState: Hashable & Sendable,
+    ParentState: Equatable & Sendable,
     ParentIntent: Hashable & Sendable,
     ParentWork: Hashable & Sendable
 >: Sendable {
@@ -432,7 +468,7 @@ public struct Scope<
 
 @resultBuilder
 public enum StateMachineBuilder<
-    State: Hashable & Sendable,
+    State: Equatable & Sendable,
     Intent: Hashable & Sendable,
     Work: Hashable & Sendable
 > {
@@ -489,19 +525,39 @@ public enum StateMachineBuilder<
 /// Composes multiple child `StateMachine`s (`Scope(...)`) and cross-feature `Reduce` blocks
 /// into a single unified `StateMachine` that works identically in `ViewModel` and `.verify()`.
 public struct Compose<
-    State: Hashable & Sendable,
+    State: Equatable & Sendable,
     Intent: Hashable & Sendable,
     Work: Hashable & Sendable
 >: StateMachine {
+    public typealias ProofKey = AnyProofKey
+
     public let initialState: State
+    private let _proofKey: @Sendable (State) -> AnyProofKey
     private let components: [StateMachineComponent<State, Intent, Work>]
 
     public init(
         initialState: State,
         @StateMachineBuilder<State, Intent, Work> _ build: () -> [StateMachineComponent<State, Intent, Work>]
+    ) where State: Hashable {
+        self.initialState = initialState
+        _proofKey = { AnyProofKey($0) }
+        components = build()
+    }
+
+    /// Composes child machines into a parent whose `State` is `Equatable & Sendable` (not necessarily
+    /// `Hashable`) using an explicit `proofKey` projection for state-space deduplication.
+    public init(
+        initialState: State,
+        proofKey: @escaping @Sendable (State) -> some Hashable & Sendable,
+        @StateMachineBuilder<State, Intent, Work> _ build: () -> [StateMachineComponent<State, Intent, Work>]
     ) {
         self.initialState = initialState
+        _proofKey = { AnyProofKey(proofKey($0)) }
         components = build()
+    }
+
+    public func proofKey(for state: State) -> AnyProofKey {
+        _proofKey(state)
     }
 
     public func reduce(_ state: inout State, intent: Intent) -> [Work] {
@@ -595,6 +651,7 @@ public extension StateMachine {
     ) -> AnyStateMachine<State, Intent, Work> {
         AnyStateMachine(
             initialState: initialState,
+            proofKey: { AnyProofKey(self.proofKey(for: $0)) },
             reduce: { s, i in self.reduce(&s, intent: i) },
             shouldCancel: { w, i, s in self.shouldCancel(w, on: i, state: s) },
             cancellationIntent: { i in self.cancellationIntent(for: i) },
@@ -612,6 +669,7 @@ public extension StateMachine {
     func liveness(_ property: Liveness<State>) -> AnyStateMachine<State, Intent, Work> {
         AnyStateMachine(
             initialState: initialState,
+            proofKey: { AnyProofKey(self.proofKey(for: $0)) },
             reduce: { s, i in self.reduce(&s, intent: i) },
             shouldCancel: { w, i, s in self.shouldCancel(w, on: i, state: s) },
             cancellationIntent: { i in self.cancellationIntent(for: i) },
@@ -631,6 +689,7 @@ public extension StateMachine {
     ) -> AnyStateMachine<State, Intent, Work> {
         AnyStateMachine(
             initialState: initialState,
+            proofKey: { AnyProofKey(self.proofKey(for: $0)) },
             reduce: { s, i in self.reduce(&s, intent: i) },
             shouldCancel: { w, i, s in self.shouldCancel(w, on: i, state: s) || rule(w, i, s) },
             cancellationIntent: { i in self.cancellationIntent(for: i) },

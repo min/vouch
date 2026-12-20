@@ -157,6 +157,8 @@ public struct VerificationStep<M: StateMachine>: Sendable {
     public let stepIndex: Int
     public let event: VerificationEvent<M.Intent, M.Work>
     public let state: M.State
+    /// The projected `ProofKey` recorded for this step, when supplied by the verifier.
+    public let proofKey: M.ProofKey?
     public let inFlight: Set<M.Work>
     /// How many identical instances of each work item are in flight (the runtime tracks a multiset).
     public let inFlightCounts: [M.Work: Int]
@@ -166,11 +168,13 @@ public struct VerificationStep<M: StateMachine>: Sendable {
         event: VerificationEvent<M.Intent, M.Work>,
         state: M.State,
         inFlight: Set<M.Work>,
-        inFlightCounts: [M.Work: Int]? = nil
+        inFlightCounts: [M.Work: Int]? = nil,
+        proofKey: M.ProofKey? = nil
     ) {
         self.stepIndex = stepIndex
         self.event = event
         self.state = state
+        self.proofKey = proofKey
         self.inFlight = inFlight
         self.inFlightCounts = inFlightCounts ?? Dictionary(uniqueKeysWithValues: inFlight.map { ($0, 1) })
     }
@@ -313,7 +317,9 @@ public struct StateSpaceDiagnostics: Sendable, Equatable {
             let width = fieldCardinalities.map(\.field.count).max() ?? 10
             for item in fieldCardinalities.prefix(8) {
                 let padded = item.field.padding(toLength: width, withPad: " ", startingAt: 0)
-                let hint = item.distinctValues >= 10 ? "  <-- high growth (consider @ProofIgnored or tighter .upTo)" : ""
+                let hint = item.distinctValues >= 10
+                    ? "  <-- high growth (consider ProofKey, @ProofIgnored, or tighter .upTo)"
+                    : ""
                 lines.append("  \(padded)  \(item.distinctValues) distinct values\(hint)")
             }
         }
@@ -471,14 +477,21 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
 
         var prevFields: [(String, String)]?
         var prevStateDesc: String?
+        var prevState: M.State?
         var prevInFlight: [M.Work: Int]?
+        let usesCustomProofKey = M.ProofKey.self != M.State.self
 
         for (idx, step) in ce.steps.enumerated() {
             let loopTag = ce.loopStartIndex == idx ? "  <-- cycle starts here" : ""
             let formattedEvent = formatTraceLabel("\(step.event)", machineName: machineName)
             lines.append("  State \(idx + 1): <\(formattedEvent)>\(loopTag)")
 
-            let curFields = reflectStructFields(step.state)
+            let displayValue: Any = if usesCustomProofKey, let key = step.proofKey {
+                unwrapProofKey(key)
+            } else {
+                step.state
+            }
+            let curFields = reflectStructFields(displayValue)
             if let curFields {
                 if let prevFields {
                     let prevMap = Dictionary(uniqueKeysWithValues: prevFields)
@@ -490,7 +503,11 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
                         }
                     }
                     if !anyDiff {
-                        lines.append("     (state unchanged)")
+                        if usesCustomProofKey, let prevState, prevState != step.state {
+                            lines.append("     (proofKey unchanged; state changed)")
+                        } else {
+                            lines.append("     (state unchanged)")
+                        }
                     }
                 } else {
                     for (name, val) in curFields {
@@ -499,11 +516,12 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
                 }
                 prevFields = curFields
             } else {
-                let desc = formatTraceLabel("\(step.state)", machineName: machineName)
+                let desc = formatTraceLabel("\(displayValue)", machineName: machineName)
                 let changed = prevStateDesc != nil && prevStateDesc != desc
                 lines.append("   \(changed ? "*" : " ") state = \(desc)")
                 prevStateDesc = desc
             }
+            prevState = step.state
 
             if !step.inFlight.isEmpty || prevInFlight?.isEmpty == false {
                 let fxChanged = prevInFlight != nil && prevInFlight != step.inFlightCounts
@@ -526,7 +544,7 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
         return lines.joined(separator: "\n")
     }
 
-    private func reflectStructFields(_ value: M.State) -> [(String, String)]? {
+    private func reflectStructFields(_ value: Any) -> [(String, String)]? {
         let mirror = Mirror(reflecting: value)
         guard mirror.displayStyle == .struct, !mirror.children.isEmpty else { return nil }
         var fields: [(String, String)] = []
@@ -587,11 +605,11 @@ public extension StateMachine {
     ///   work and can fire without limit makes the state space unbounded; give it a guard or `.upTo(n)`.
     /// - Liveness assumes only that non-streaming work with at least one outcome eventually completes.
     ///   User intents, cancellations, and stream emissions are never assumed to happen.
-    /// - `@ProofIgnored` fields are excluded from state identity. Invariants are evaluated on every
-    ///   generated successor, so an invariant that reads an ignored field is checked on each one, but
-    ///   two states that differ only in ignored fields are explored once: behaviour that depends on an
-    ///   ignored value (a reducer branching on it) is only explored for the first value seen. Do not
-    ///   mark a field `@ProofIgnored` if the reducer reads it.
+    /// - `@ProofIgnored` fields and custom ``StateMachine/ProofKey`` projections narrow state identity
+    ///   for deduplication. Invariants are evaluated on every generated successor before deduplication,
+    ///   so an invariant reading unprojected fields is checked on each successor, but two states with
+    ///   the same `ProofKey` are explored once: include every control-flow predicate the reducer
+    ///   branches on inside `ProofKey` (and do not mark a field `@ProofIgnored` if the reducer reads it).
     /// - Counterexamples are shortest only under `.bfs` (the default).
     func verify(
         invariants extraInvariants: [Invariant<State>] = [],
@@ -626,6 +644,14 @@ func runProofPlan<M: StateMachine>(machine: M, plan: ProofPlan<M>) -> Verificati
         options: plan.options
     )
     return verifier.run()
+}
+
+/// Unwraps `AnyProofKey` so reflection inspects the concrete `ProofKey` fields rather than the box.
+private func unwrapProofKey(_ value: Any) -> Any {
+    if let erased = value as? AnyProofKey {
+        return erased.underlyingValue
+    }
+    return value
 }
 
 /// Strips verbose enclosing `<Module>.<MachineName>.` and Swift private-context qualifiers so
@@ -715,13 +741,30 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         }
     }
 
-    struct Snapshot: Hashable, Sendable {
-        let state: M.State
+    struct SnapshotKey: Hashable, Sendable {
+        let proofKey: M.ProofKey
         let entries: InFlightBag
         /// Tracks how many times each budgeted `Action(..., maxTimes:)` rule has fired.
         let actionCounts: [Int]
         /// Tracks emissions per active streaming `AsyncWork.stream` item (empty when no streams exist).
         let streamCounts: [M.Work: Int]
+    }
+
+    struct Snapshot: Sendable {
+        let state: M.State
+        let key: SnapshotKey
+
+        var entries: InFlightBag {
+            key.entries
+        }
+
+        var actionCounts: [Int] {
+            key.actionCounts
+        }
+
+        var streamCounts: [M.Work: Int] {
+            key.streamCounts
+        }
     }
 
     struct Transition {
@@ -759,7 +802,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         let name = String(describing: M.self)
 
         var snapshots: [Snapshot] = []
-        var snapshotToId: [Snapshot: Int] = [:]
+        var snapshotToId: [SnapshotKey: Int] = [:]
         var edges: [[Edge]] = []
         var parent: [Int: (from: Int, event: Event)] = [:]
         var depth: [Int] = []
@@ -769,10 +812,10 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var queued: [Bool] = []
 
         func intern(_ snap: Snapshot, d: Int, p: (Int, Event)? = nil) -> (Int, Bool) {
-            if let id = snapshotToId[snap] { return (id, false) }
+            if let id = snapshotToId[snap.key] { return (id, false) }
             let id = snapshots.count
             snapshots.append(snap)
-            snapshotToId[snap] = id
+            snapshotToId[snap.key] = id
             edges.append([])
             depth.append(d)
             expanded.append(false)
@@ -787,7 +830,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 event: event,
                 state: snap.state,
                 inFlight: snap.entries.distinctWork,
-                inFlightCounts: snap.entries.workCounts
+                inFlightCounts: snap.entries.workCounts,
+                proofKey: snap.key.proofKey
             )
         }
 
@@ -816,9 +860,12 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         let initialCounts = Array(repeating: 0, count: actionRules?.count ?? 0)
         let initSnap = Snapshot(
             state: machine.initialState,
-            entries: InFlightBag(),
-            actionCounts: initialCounts,
-            streamCounts: [:]
+            key: SnapshotKey(
+                proofKey: machine.proofKey(for: machine.initialState),
+                entries: InFlightBag(),
+                actionCounts: initialCounts,
+                streamCounts: [:]
+            )
         )
         let (initId, _) = intern(initSnap, d: 0)
 
@@ -939,7 +986,9 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                         // An intent only counts as covered when it actually did something: an enabled
                         // intent the reducer ignores must not satisfy `requireFullCoverage`.
                         let label = cleanLabel(intent)
-                        let effective = nextSnap.state != curSnap.state || nextSnap.entries != curSnap.entries
+                        let effective = nextSnap.key.proofKey != curSnap.key.proofKey
+                            || nextSnap.state != curSnap.state
+                            || nextSnap.entries != curSnap.entries
                         userEnabled.insert(label)
                         userHits[label, default: 0] += effective ? 1 : 0
                         if effective, let ruleIdx = transition.ruleIndex, dynamicRuleEffective[ruleIdx] != nil {
@@ -983,7 +1032,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                     }
                 }
 
-                if snapshotToId[nextSnap] == nil, snapshots.count >= options.maxStates {
+                if snapshotToId[nextSnap.key] == nil, snapshots.count >= options.maxStates {
                     hitLimit = true
                     break
                 }
@@ -1114,7 +1163,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var idx = 0
         while idx < snapshots.count {
             let snap = snapshots[idx]
-            let mirror = Mirror(reflecting: snap.state)
+            let mirror = Mirror(reflecting: unwrapProofKey(snap.key.proofKey))
             if mirror.displayStyle == .struct {
                 for child in mirror.children {
                     if child.value is ProofIgnoredProtocol { continue }
@@ -1191,14 +1240,18 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 result.droppedByInFlightCap = true
                 return
             }
+            let prunedStreams = pruneStreamCounts(streamCounts, keeping: entries)
             result.transitions.append(
                 Transition(
                     event: event,
                     next: Snapshot(
                         state: state,
-                        entries: entries,
-                        actionCounts: actionCounts,
-                        streamCounts: pruneStreamCounts(streamCounts, keeping: entries)
+                        key: SnapshotKey(
+                            proofKey: machine.proofKey(for: state),
+                            entries: entries,
+                            actionCounts: actionCounts,
+                            streamCounts: prunedStreams
+                        )
                     ),
                     ruleIndex: ruleIndex,
                     isTerminal: isTerminal

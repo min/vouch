@@ -77,15 +77,85 @@ public struct WorkMetadata: Hashable, Sendable {
     }
 }
 
+/// Type-erased `Hashable & Sendable` proof-state key used by ``AnyStateMachine`` and ``Compose``
+/// when lifting `StateMachine`s with custom ``StateMachine/ProofKey`` projections.
+public struct AnyProofKey: Hashable, Sendable, CustomStringConvertible {
+    private protocol Box: Sendable {
+        var valueDescription: String { get }
+        var underlyingValue: Any { get }
+        func hashValue(into hasher: inout Hasher)
+        func isEqual(to other: any Box) -> Bool
+    }
+
+    private struct ConcreteBox<Value: Hashable & Sendable>: Box {
+        let value: Value
+
+        var valueDescription: String {
+            "\(value)"
+        }
+
+        var underlyingValue: Any {
+            value
+        }
+
+        func hashValue(into hasher: inout Hasher) {
+            hasher.combine(ObjectIdentifier(Value.self))
+            hasher.combine(value)
+        }
+
+        func isEqual(to other: any Box) -> Bool {
+            guard let typed = other as? Self else { return false }
+            return typed.value == value
+        }
+    }
+
+    private let box: any Box
+
+    public init(_ key: some Hashable & Sendable) {
+        if let already = key as? Self {
+            box = already.box
+        } else {
+            box = ConcreteBox(value: key)
+        }
+    }
+
+    package var underlyingValue: Any {
+        box.underlyingValue
+    }
+
+    public var description: String {
+        box.valueDescription
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.box.isEqual(to: rhs.box)
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        box.hashValue(into: &hasher)
+    }
+}
+
 /// A pure, deterministic MVI state machine that drives a SwiftUI / UIKit `ViewModel` at runtime
 /// and can be exhaustively model-checked with `.verify()` in test targets via `VerityTesting`.
+///
+/// `State` only needs `Equatable & Sendable`. When `State` is also `Hashable`, `ProofKey` defaults
+/// to `State` automatically. For data-heavy features holding non-`Hashable` or unbounded runtime
+/// payloads (such as `[ChatMessage]` or arbitrary `String` drafts), define a compact `ProofKey`
+/// and implement ``proofKey(for:)`` so the reducer operates directly on real `State` without shadow
+/// booleans or `@ProofIgnored` mirrors.
 public protocol StateMachine: Sendable {
-    associatedtype State: Hashable & Sendable
+    associatedtype State: Equatable & Sendable
+    associatedtype ProofKey: Hashable & Sendable = State
     associatedtype Intent: Hashable & Sendable
     associatedtype Work: Hashable & Sendable = Never
 
     /// Starting state of the machine.
     var initialState: State { get }
+
+    /// Projects `state` onto the finite, `Hashable` key used for state-space deduplication in proofs.
+    /// Defaults to returning `state` unchanged when `ProofKey == State`.
+    func proofKey(for state: State) -> ProofKey
 
     /// Pure state transition function returning any async work items to spawn.
     func reduce(_ state: inout State, intent: Intent) -> [Work]
@@ -162,6 +232,12 @@ public extension StateMachine {
 
     var liveness: [Liveness<State>] {
         []
+    }
+}
+
+public extension StateMachine where ProofKey == State {
+    func proofKey(for state: State) -> State {
+        state
     }
 }
 

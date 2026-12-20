@@ -87,7 +87,7 @@ private struct SendableHashableBox<Value: Hashable & Sendable>: AnySendableHasha
 ///     }
 /// }
 /// ```
-public struct BindingUpdate<State: Hashable & Sendable>: Hashable, Sendable, CustomStringConvertible {
+public struct BindingUpdate<State: Equatable & Sendable>: Hashable, Sendable, CustomStringConvertible {
     private let keyPath: PartialKeyPath<State> & Sendable
     private let box: any AnySendableHashableBox
     private let applier: @Sendable (inout State) -> Void

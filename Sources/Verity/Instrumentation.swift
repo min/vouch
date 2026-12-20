@@ -13,6 +13,7 @@ import Foundation
 /// Mirrors TCA's `_printChanges()` while preserving full `StateMachine` composability and formal verification.
 public struct LoggingStateMachine<Base: StateMachine>: StateMachine {
     public typealias State = Base.State
+    public typealias ProofKey = Base.ProofKey
     public typealias Intent = Base.Intent
     public typealias Work = Base.Work
 
@@ -32,6 +33,10 @@ public struct LoggingStateMachine<Base: StateMachine>: StateMachine {
 
     public var initialState: State {
         base.initialState
+    }
+
+    public func proofKey(for state: State) -> ProofKey {
+        base.proofKey(for: state)
     }
 
     public func reduce(_ state: inout State, intent: Intent) -> [Work] {
@@ -123,6 +128,7 @@ public struct LoggingStateMachine<Base: StateMachine>: StateMachine {
 /// for Instruments profiling on Apple platforms.
 public struct SignpostStateMachine<Base: StateMachine>: StateMachine {
     public typealias State = Base.State
+    public typealias ProofKey = Base.ProofKey
     public typealias Intent = Base.Intent
     public typealias Work = Base.Work
 
@@ -138,6 +144,10 @@ public struct SignpostStateMachine<Base: StateMachine>: StateMachine {
 
     public var initialState: State {
         base.initialState
+    }
+
+    public func proofKey(for state: State) -> ProofKey {
+        base.proofKey(for: state)
     }
 
     public func reduce(_ state: inout State, intent: Intent) -> [Work] {

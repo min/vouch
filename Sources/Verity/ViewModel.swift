@@ -892,7 +892,7 @@ public final class ViewModel<M: StateMachine>: Observable {
     ///
     /// The projection holds the parent weakly. If the parent is deallocated first, reads return the last
     /// state the projection saw, `send` / `cancel` become no-ops, and `states` finishes.
-    public func scope<ChildState: Hashable & Sendable, ChildIntent: Hashable & Sendable>(
+    public func scope<ChildState: Equatable & Sendable, ChildIntent: Hashable & Sendable>(
         state statePath: KeyPath<M.State, ChildState>,
         intent embedIntent: @escaping @Sendable (ChildIntent) -> M.Intent
     ) -> ScopedViewModel<ChildState, ChildIntent> {
@@ -1202,7 +1202,7 @@ final class SharedBoxInbox: Sendable {
 /// the projection saw, `send` / `cancel` do nothing, and `states` finishes.
 @MainActor
 @dynamicMemberLookup
-public final class ScopedViewModel<State: Hashable & Sendable, Intent: Hashable & Sendable> {
+public final class ScopedViewModel<State: Equatable & Sendable, Intent: Hashable & Sendable> {
     typealias ObserveCore = @MainActor (
         _ deliverInitial: Bool,
         _ onFinish: (@Sendable () -> Void)?,
@@ -1309,7 +1309,7 @@ public final class ScopedViewModel<State: Hashable & Sendable, Intent: Hashable 
     /// The grandchild is built from this projection's own accessors rather than from the projection
     /// object, so it keeps working even when nothing retains the intermediate `ScopedViewModel`
     /// (as in `viewModel.scope(...).scope(...)`).
-    public func scope<GrandchildState: Hashable & Sendable, GrandchildIntent: Hashable & Sendable>(
+    public func scope<GrandchildState: Equatable & Sendable, GrandchildIntent: Hashable & Sendable>(
         state statePath: KeyPath<State, GrandchildState>,
         intent embedIntent: @escaping @Sendable (GrandchildIntent) -> Intent
     ) -> ScopedViewModel<GrandchildState, GrandchildIntent> {

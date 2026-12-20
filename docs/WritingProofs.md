@@ -126,7 +126,7 @@ try await driver.finish() // fails if unasserted intents or leaked tasks remain
 
 A proof calls your machine's own `reduce` on every state the feature can reach. Nothing is translated or generated.
 
-**Snapshots.** Each node of the search graph is a snapshot: your `State`, the bag of in-flight work (a multiset, so two identical requests in flight are two entries, each remembering the intent that started it), and how much of each `.upTo` budget has been used. Two snapshots that compare equal are the same node.
+**Snapshots.** Each node of the search graph is keyed by a snapshot key: `machine.proofKey(for: state)` (which defaults to `state` itself when `State: Hashable`), the bag of in-flight work (a multiset, so two identical requests in flight are two entries, each remembering the intent that started it), and how much of each `.upTo` budget has been used. Two snapshots with equal keys are the same node; the full `State` is preserved for `reduce`, invariants, and liveness.
 
 **Steps.** From each snapshot, Verity generates every possible next step:
 
@@ -159,6 +159,10 @@ A proof calls your machine's own `reduce` on every state the feature can reach. 
 
 `result.isExhaustive`, `result.boundsHit`, `result.truncatingBounds`, and `result.livenessChecked` say what happened. To accept a bounded check deliberately, add `allowBoundedExploration()`: the run can then pass, and its report is headed `PASS (BOUNDED CHECK - NOT A PROOF)`. When `maxStates` is hit the report includes a field-cardinality advisory showing which fields drove the growth.
 
-## `@ProofIgnored` and What It Costs
+## `ProofKey`, `@ProofIgnored`, and What Projection Costs
 
-`@ProofIgnored` fields are left out of state identity so large payloads don't multiply the state space. Invariants that read them are still evaluated on every generated state. But if two states differ only in an ignored field, only the first is explored further, so a reducer that *branches* on an ignored field is only partly covered. Keep anything that drives control flow in ordinary fields.
+Both custom `ProofKey` projections (`func proofKey(for state: State) -> ProofKey`) and `@ProofIgnored` fields narrow state identity so large or unbounded payloads don't multiply the state space.
+
+- **Prefer `ProofKey` for data-heavy features** where `State` holds non-`Hashable` models or fields whose presence/emptiness drives reducer control flow (`!state.messages.isEmpty`, `!state.draft.isEmpty`, `state.working != nil`). `State` only needs `Equatable & Sendable`, the reducer reads real production fields directly without shadow booleans, and `ViewModel` keeps full per-field `Equatable` observation tracking.
+- **Use `@ProofIgnored` for small opaque fields** on a `Hashable` `State` (e.g. timestamps or debug metadata) or for payload-carrying `Intent` associated values (`case loaded(items: ProofIgnored<[Item]> = [])`).
+- **Soundness rule:** Invariants are evaluated on every generated successor before deduplication, so an invariant reading unprojected fields is checked on each one. However, if two states share the same `ProofKey`, only the first is explored further — so include every predicate the reducer branches on in `ProofKey` (and never mark a field `@ProofIgnored` if the reducer branches on it).

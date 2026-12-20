@@ -7,7 +7,7 @@ import Foundation
 /// Identifiable wrapper around a ``ScopedViewModel`` suitable for SwiftUI `.sheet(item:)`,
 /// `.popover(item:)`, `.fullScreenCover(item:)`, and `.navigationDestination(item:)`.
 public struct PresentedViewModel<
-    State: Hashable & Sendable,
+    State: Equatable & Sendable,
     Intent: Hashable & Sendable
 >: Identifiable {
     public let id: AnyHashable
@@ -26,7 +26,7 @@ public extension ViewModel {
     ///
     /// Caches the last non-nil child value so SwiftUI dismissal animations that read `state` for one
     /// extra frame after the parent sets the optional to `nil` never trap.
-    func scopeIfPresent<ChildState: Hashable & Sendable, ChildIntent: Hashable & Sendable>(
+    func scopeIfPresent<ChildState: Equatable & Sendable, ChildIntent: Hashable & Sendable>(
         state statePath: KeyPath<M.State, ChildState?>,
         intent embedIntent: @escaping @Sendable (ChildIntent) -> M.Intent
     ) -> ScopedViewModel<ChildState, ChildIntent>? {
@@ -65,8 +65,8 @@ public extension ViewModel {
 
     /// Returns a ``ScopedViewModel`` when the enum at `enumPath` currently matches `stateLens`.
     func scopeIfCase<
-        EnumState: Hashable & Sendable,
-        ChildState: Hashable & Sendable,
+        EnumState: Equatable & Sendable,
+        ChildState: Equatable & Sendable,
         ChildIntent: Hashable & Sendable
     >(
         state enumPath: KeyPath<M.State, EnumState>,
@@ -206,7 +206,7 @@ public extension ViewModel {
     #if canImport(SwiftUI)
         /// Two-way SwiftUI `Binding` for `.sheet(item:)`, `.popover(item:)`, `.fullScreenCover(item:)`,
         /// or `.navigationDestination(item:)` backed by an optional child state slice.
-        func presentationBinding<ChildState: Hashable & Sendable, ChildIntent: Hashable & Sendable>(
+        func presentationBinding<ChildState: Equatable & Sendable, ChildIntent: Hashable & Sendable>(
             state statePath: KeyPath<M.State, ChildState?>,
             intent embedIntent: @escaping @Sendable (ChildIntent) -> M.Intent,
             onDismiss dismissIntent: M.Intent,

@@ -195,9 +195,35 @@ public final class ViewModel<M: StateMachine>: Observable {
     /// (layered under whatever `withServices` overrides are active at `send` time).
     private let baseServices: ServiceValues
 
-    /// Key paths `@ObservableState` tracks per field. Every other key path (computed properties,
-    /// `@ProofIgnored` / `@SharedValue` fields) falls back to whole-state observation.
+    /// Key paths `@ObservableState` tracks per field.
     private let trackedFieldPaths: Set<AnyKeyPath>
+
+    private final class DynamicKeyPathTracker {
+        let evaluateChange: @MainActor (M.State) -> Bool
+        let commitSnapshot: @MainActor (M.State) -> Void
+        let willSet: @MainActor (ViewModel<M>) -> Void
+        let didSet: @MainActor (ViewModel<M>) -> Void
+
+        init(
+            evaluateChange: @escaping @MainActor (M.State) -> Bool,
+            commitSnapshot: @escaping @MainActor (M.State) -> Void,
+            willSet: @escaping @MainActor (ViewModel<M>) -> Void,
+            didSet: @escaping @MainActor (ViewModel<M>) -> Void
+        ) {
+            self.evaluateChange = evaluateChange
+            self.commitSnapshot = commitSnapshot
+            self.willSet = willSet
+            self.didSet = didSet
+        }
+    }
+
+    private static var maxDynamicObservedKeyPaths: Int {
+        256
+    }
+
+    /// Per-field Observation trackers created lazily on first `Equatable` dynamic-member read,
+    /// giving SwiftUI and UIKit `observe { ... }` fine-grained invalidation without macros.
+    private var dynamicObservedKeyPaths: [AnyKeyPath: DynamicKeyPathTracker] = [:]
 
     private var runningTasks: [UUID: RunningTask] = [:]
 
@@ -551,11 +577,28 @@ public final class ViewModel<M: StateMachine>: Observable {
         }
     }
 
-    /// Direct read access to `state` properties (e.g. `viewModel.phase`).
-    /// When `M.State` conforms to ``FieldObservableState`` (via `@ObservableState`), SwiftUI tracks
-    /// this specific field key path so unrelated mutations do not invalidate the reading view.
-    /// Key paths the macro does not track per field — computed properties and `@ProofIgnored` /
-    /// `@SharedValue` fields — are observed through the whole state, so they never go stale.
+    /// Direct read access to `Equatable` properties on `state` (stored, computed, `@ProofIgnored`,
+    /// or `@SharedValue`), automatically tracking per-field `Observation` dependencies with zero macros.
+    ///
+    /// SwiftUI views and UIKit `observe { ... }` closures reading `viewModel.isLoading` or
+    /// `viewModel.showsThinkingRow` only invalidate when that property's value actually changes.
+    public subscript<Value: Equatable>(dynamicMember keyPath: KeyPath<M.State, Value>) -> Value {
+        if trackedFieldPaths.contains(keyPath) {
+            observationRegistrar.access(self, keyPath: (\ViewModel<M>.state).appending(path: keyPath))
+        } else if dynamicObservedKeyPaths[keyPath] != nil
+            || dynamicObservedKeyPaths.count < Self.maxDynamicObservedKeyPaths {
+            if dynamicObservedKeyPaths[keyPath] == nil {
+                registerDynamicKeyPath(keyPath)
+            }
+            observationRegistrar.access(self, keyPath: (\ViewModel<M>.state).appending(path: keyPath))
+        } else {
+            observationRegistrar.access(self, keyPath: \.state)
+        }
+        return _state[keyPath: keyPath]
+    }
+
+    /// Direct read access to non-`Equatable` properties on `state` (falls back to whole-state tracking
+    /// unless covered by `@ObservableState`).
     public subscript<Value>(dynamicMember keyPath: KeyPath<M.State, Value>) -> Value {
         if trackedFieldPaths.contains(keyPath) {
             observationRegistrar.access(self, keyPath: (\ViewModel<M>.state).appending(path: keyPath))
@@ -563,6 +606,26 @@ public final class ViewModel<M: StateMachine>: Observable {
             observationRegistrar.access(self, keyPath: \.state)
         }
         return _state[keyPath: keyPath]
+    }
+
+    private func registerDynamicKeyPath<Value: Equatable>(_ keyPath: KeyPath<M.State, Value>) {
+        let fullPath = (\ViewModel<M>.state).appending(path: keyPath)
+        var lastValue: Value = _state[keyPath: keyPath]
+        dynamicObservedKeyPaths[keyPath] = DynamicKeyPathTracker(
+            evaluateChange: { nextState in
+                let nextValue = nextState[keyPath: keyPath]
+                return !PresentationContext.isUnchanged(lastValue, nextValue)
+            },
+            commitSnapshot: { nextState in
+                lastValue = nextState[keyPath: keyPath]
+            },
+            willSet: { viewModel in
+                viewModel.observationRegistrar.willSet(viewModel, keyPath: fullPath)
+            },
+            didSet: { viewModel in
+                viewModel.observationRegistrar.didSet(viewModel, keyPath: fullPath)
+            }
+        )
     }
 
     // MARK: - Dispatch & Cancellation
@@ -609,9 +672,16 @@ public final class ViewModel<M: StateMachine>: Observable {
         let previousState = _state
         var nextState = _state
         let spawnedWork = machine.reduce(&nextState, intent: intent)
-        commitState(from: previousState, to: nextState)
         // Drain box notifications now: every write up to this point is already visible in `nextState`.
         let changedBoxes = sharedBoxChanges(in: nextState)
+        // `==` is proof identity: `@ProofIgnored` payloads and box-backed `@SharedValue`s are invisible
+        // to it, so also check what observers would actually render differently.
+        let didChange = nextState != previousState
+            || !changedBoxes.isEmpty
+            || PresentationDiff.differs(previousState, nextState)
+        if didChange {
+            commitState(from: previousState, to: nextState, changedBoxes: changedBoxes)
+        }
         checkRuntimeInvariants()
 
         // Cancel any in-flight tasks matching `shouldCancel` or a superseding cancellation group
@@ -643,11 +713,7 @@ public final class ViewModel<M: StateMachine>: Observable {
             launch(item, intentID: intentID, originIntent: intent)
         }
 
-        // `==` is proof identity: `@ProofIgnored` payloads and box-backed `@SharedValue`s are invisible
-        // to it, so also check what observers would actually render differently.
-        if nextState != previousState
-            || !changedBoxes.isEmpty
-            || PresentationDiff.differs(previousState, nextState) {
+        if didChange {
             notifyObservers(nextState, changedBoxes: changedBoxes)
         }
     }
@@ -663,8 +729,9 @@ public final class ViewModel<M: StateMachine>: Observable {
     private func drainSharedBoxChanges() {
         let changedBoxes = sharedBoxChanges(in: _state)
         guard !changedBoxes.isEmpty else { return }
-        // Box-backed fields read through to the box, so the state is already current: re-announce it.
-        observationRegistrar.withMutation(of: self, keyPath: \.state) {}
+        // Box-backed fields read through to the box, so the state is already current: re-announce it
+        // along with any dynamically observed key paths whose value changed.
+        commitState(from: _state, to: _state, changedBoxes: changedBoxes)
         notifyObservers(_state, changedBoxes: changedBoxes)
     }
 
@@ -830,6 +897,7 @@ public final class ViewModel<M: StateMachine>: Observable {
         intent embedIntent: @escaping @Sendable (ChildIntent) -> M.Intent
     ) -> ScopedViewModel<ChildState, ChildIntent> {
         let cache = StateCache(_state[keyPath: statePath])
+        let tracker = scoped(along: statePath) { cache.last }
         return ScopedViewModel(
             getState: { [weak self] in
                 if let self {
@@ -856,7 +924,8 @@ public final class ViewModel<M: StateMachine>: Observable {
                     cache.last = child
                     handler(child)
                 }
-            }
+            },
+            fieldTracker: tracker
         )
     }
 
@@ -1000,28 +1069,45 @@ public final class ViewModel<M: StateMachine>: Observable {
         refreshInFlightSet()
     }
 
-    private func commitState(from oldState: M.State, to nextState: M.State) {
-        if let fieldObs = M.State.self as? any FieldObservableState.Type {
-            commitFieldObservable(fieldObs, from: oldState, to: nextState)
-        } else {
-            observationRegistrar.withMutation(of: self, keyPath: \.state) {
-                _state = nextState
+    private func commitState(from oldState: M.State, to nextState: M.State, changedBoxes: Set<ObjectIdentifier>) {
+        let outerChangedBoxes = PresentationContext.changedBoxes
+        PresentationContext.changedBoxes = changedBoxes
+        let changedDynamic = dynamicObservedKeyPaths.values.filter { tracker in
+            tracker.evaluateChange(nextState)
+        }
+        PresentationContext.changedBoxes = outerChangedBoxes
+
+        let applyMutation: () -> Void = {
+            for tracker in changedDynamic {
+                tracker.willSet(self)
             }
+            self._state = nextState
+            for tracker in changedDynamic {
+                tracker.commitSnapshot(nextState)
+            }
+            for tracker in changedDynamic {
+                tracker.didSet(self)
+            }
+        }
+
+        if let fieldObs = M.State.self as? any FieldObservableState.Type {
+            commitFieldObservable(fieldObs, from: oldState, to: nextState, mutate: applyMutation)
+        } else {
+            observationRegistrar.withMutation(of: self, keyPath: \.state, applyMutation)
         }
     }
 
     private func commitFieldObservable<T: FieldObservableState>(
         _: T.Type,
         from oldState: M.State,
-        to nextState: M.State
+        to nextState: M.State,
+        mutate: () -> Void
     ) {
         let rawStatePath: PartialKeyPath<ViewModel<M>> = \.state
         guard let oldTyped = oldState as? T,
               let newTyped = nextState as? T,
               let statePath = rawStatePath as? KeyPath<ViewModel<M>, T> else {
-            observationRegistrar.withMutation(of: self, keyPath: \.state) {
-                _state = nextState
-            }
+            observationRegistrar.withMutation(of: self, keyPath: \.state, mutate)
             return
         }
         T.withChangedFieldNotifications(
@@ -1029,10 +1115,9 @@ public final class ViewModel<M: StateMachine>: Observable {
             to: newTyped,
             on: self,
             statePath: statePath,
-            registrar: observationRegistrar
-        ) {
-            _state = nextState
-        }
+            registrar: observationRegistrar,
+            mutate: mutate
+        )
     }
 
     private func refreshInFlightSet() {
@@ -1128,22 +1213,34 @@ public final class ScopedViewModel<State: Hashable & Sendable, Intent: Hashable 
     private let _send: @MainActor (Intent) -> IntentHandle
     private let _cancel: @MainActor (Intent) -> Void
     private let _observe: ObserveCore
+    private let fieldTracker: (any StateFieldTracking<State>)?
 
     init(
         getState: @escaping @MainActor () -> State,
         send: @escaping @MainActor (Intent) -> IntentHandle,
         cancel: @escaping @MainActor (Intent) -> Void,
-        observe: @escaping ObserveCore
+        observe: @escaping ObserveCore,
+        fieldTracker: (any StateFieldTracking<State>)? = nil
     ) {
         self._getState = getState
         self._send = send
         self._cancel = cancel
         self._observe = observe
+        self.fieldTracker = fieldTracker
     }
 
     /// Current slice of parent state (reading inside SwiftUI `body` automatically tracks `@Observable` updates).
     public var state: State {
         _getState()
+    }
+
+    /// Direct read access to `Equatable` properties on this child slice with fine-grained per-field
+    /// `Observation` tracking through the root `ViewModel`.
+    public subscript<Value: Equatable>(dynamicMember keyPath: KeyPath<State, Value>) -> Value {
+        if let fieldTracker {
+            return fieldTracker.trackEquatable(keyPath)
+        }
+        return state[keyPath: keyPath]
     }
 
     public subscript<Value>(dynamicMember keyPath: KeyPath<State, Value>) -> Value {
@@ -1220,6 +1317,7 @@ public final class ScopedViewModel<State: Hashable & Sendable, Intent: Hashable 
         let sendToParent = _send
         let cancelInParent = _cancel
         let observeParent = _observe
+        let childTracker = fieldTracker?.scoped(along: statePath) { getParentState()[keyPath: statePath] }
         return ScopedViewModel<GrandchildState, GrandchildIntent>(
             getState: { getParentState()[keyPath: statePath] },
             send: { grandchildIntent in sendToParent(embedIntent(grandchildIntent)) },
@@ -1233,7 +1331,59 @@ public final class ScopedViewModel<State: Hashable & Sendable, Intent: Hashable 
                         handler(next)
                     }
                 }
-            }
+            },
+            fieldTracker: childTracker
         )
+    }
+}
+
+// MARK: - Internal Per-Field Tracking Bridge for ScopedViewModel
+
+@MainActor
+protocol StateFieldTracking<TrackedState>: AnyObject {
+    associatedtype TrackedState
+    func trackEquatable<Value: Equatable>(_ keyPath: KeyPath<TrackedState, Value>) -> Value
+    func scoped<Child>(
+        along path: KeyPath<TrackedState, Child>,
+        fallback: @escaping @MainActor () -> Child
+    ) -> any StateFieldTracking<Child>
+}
+
+extension StateFieldTracking {
+    func scoped<Child>(
+        along path: KeyPath<TrackedState, Child>,
+        fallback: @escaping @MainActor () -> Child
+    ) -> any StateFieldTracking<Child> {
+        ScopedFieldTracker(parent: self, statePath: path, fallback: fallback)
+    }
+}
+
+extension ViewModel: StateFieldTracking {
+    func trackEquatable<Value: Equatable>(_ keyPath: KeyPath<M.State, Value>) -> Value {
+        self[dynamicMember: keyPath]
+    }
+}
+
+@MainActor
+private final class ScopedFieldTracker<Parent: StateFieldTracking, ChildState>: StateFieldTracking {
+    private weak var parent: Parent?
+    private let statePath: KeyPath<Parent.TrackedState, ChildState>
+    private let fallback: @MainActor () -> ChildState
+
+    init(
+        parent: Parent,
+        statePath: KeyPath<Parent.TrackedState, ChildState>,
+        fallback: @escaping @MainActor () -> ChildState
+    ) {
+        self.parent = parent
+        self.statePath = statePath
+        self.fallback = fallback
+    }
+
+    func trackEquatable<Value: Equatable>(_ keyPath: KeyPath<ChildState, Value>) -> Value {
+        if let parent {
+            return parent.trackEquatable(statePath.appending(path: keyPath))
+        }
+        return fallback()[keyPath: keyPath]
     }
 }

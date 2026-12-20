@@ -4,7 +4,7 @@
 
 ## SwiftUI (iOS 17+ / macOS 14+)
 
-`ViewModel` conforms to `@Observable`, so reading properties inside `body` automatically tracks fine-grained dependencies:
+`ViewModel` conforms to `@Observable` and tracks every `Equatable` property you read via `vm.someField` (stored properties, computed properties, `@ProofIgnored` payloads, and `@SharedValue` boxes) **per field automatically with zero macros**, so reading `vm.isLoading` does not re-render `body` when `vm.draft` changes:
 
 ```swift
 struct DashboardView: View {
@@ -31,25 +31,26 @@ struct DashboardView: View {
 }
 ```
 
-## UIKit (`UIViewController` & `UIView`)
+## UIKit (`UIViewController` & `UIView`) & AppKit (`NSViewController` & `NSView`)
 
-Use `observe(_:)` for deduplicated `@MainActor` slice updates, `ObservationToken.store(in:)` for automatic cleanup on `deinit`, and `IntentHandle.cancel()` for view lifecycle cancellation:
+Call `observeState { ... }` directly on any `UIViewController` / `UIView` (or `NSViewController` / `NSView`) to track every property your render method reads — including computed properties, multiple `ViewModel`s, `ScopedViewModel`s, and `@ProofIgnored` fields — with automatic per-field granularity, same-turn coalescing, and automatic cancellation on `deinit`:
 
 ```swift
 final class DashboardViewController: UIViewController {
     private let viewModel: ViewModel<DashboardMachine>
-    private var observations: Set<ObservationToken> = []
     private var refreshHandle: IntentHandle?
 
     override func viewDidLoad() {
         super.viewDidLoad()
 
-        // Fires immediately and only re-fires when `phase` actually changes
-        viewModel.observe(\.phase) { [weak self] phase in
-            self?.render(phase)
-        }.store(in: &observations)
+        // Re-runs on @MainActor ONLY when `phase` or `canRefresh` actually change;
+        // automatically cancelled when this view controller deallocates.
+        observeState { [weak self] in
+            guard let self else { return }
+            self.render(phase: self.viewModel.phase, canRefresh: self.viewModel.canRefresh)
+        }
 
-        // Pass a focused slice to a reusable UIView
+        // Pass a focused slice to a reusable UIView (also preserves per-field tracking)
         let filterView = FilterBarView(
             viewModel: viewModel.scope(state: \.filter, intent: DashboardMachine.Intent.selectFilter)
         )
@@ -68,14 +69,14 @@ final class DashboardViewController: UIViewController {
 }
 ```
 
-You can also consume state changes asynchronously via `for await state in viewModel.states { ... }`.
+Outside a view/controller, use the top-level `observeState { ... }` function (store the returned `ObservationToken` via `.store(in: &observations)`), explicit `viewModel.observe(\.phase) { ... }`, or `for await state in viewModel.states { ... }`.
 
 ## Navigation, Alerts, Form Bindings & Granular Observation
 
 - **Presentation & Stack Bindings (SwiftUI)**: Use `vm.presentationBinding(state:intent:onDismiss:)` with `.sheet(item:)` / `.popover(item:)` / `.fullScreenCover(item:)`, `vm.stackPathBinding(state:popToCount:)` with `NavigationStack(path:)`, and `vm.scopeIfPresent` / `vm.scopeIfCase` / `vm.scopeForEach` / `vm.scopeStackElement` for dynamic child projections.
 - **Alerts & Confirmation Dialogs**: Drive SwiftUI alerts and action sheets from `AlertState` / `ConfirmationDialogState` using `vm.alertBinding(_:onDismiss:)`, `vm.confirmationDialogBinding(_:onDismiss:)`, `.verityAlert(_:onAction:)`, and `.verityConfirmationDialog(_:onAction:)`.
 - **Single-Intent Form Bindings (`BindingUpdate`)**: Route any number of form fields through one `case binding(BindingUpdate<State>)` intent with `vm.binding(\.name, via: Intent.binding)` while staying `Hashable & Sendable` for formal proofs.
-- **Granular Per-Field Observation (`@ObservableState` / `StateSlice`)**: Annotate `State` with `@ObservableState` (from `VerityMacros`) so reading `vm.title` automatically ignores unrelated mutations, or use zero-dep `let slice = vm.slice(\.field)`.
+- **Granular Per-Field Observation (Zero Macros Built In)**: Reading any `Equatable` property on `ViewModel` or `ScopedViewModel` (stored, computed, `@ProofIgnored`, or `@SharedValue`) automatically tracks per-field dependencies with zero macros. Optional `@ObservableState` (from `VerityMacros`) and `vm.slice(\.field)` (`StateSlice`) remain supported as well.
 
 ## Scoped View Models
 

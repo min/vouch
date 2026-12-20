@@ -71,6 +71,8 @@ Any boolean or comparison expression over `State` KeyPaths builds a `Sendable` `
 | `allowIntents { state in ... }` | Compute dynamic `Intent`s from the current state |
 | `.when(...)` / `.unless(...)` / `.upTo(n)` | Chainable preconditions and per-path invocation budgets |
 | `onWork { work in ... }` | Override `StateMachine.outcomes(of:)` inside a proof |
+| `sliceWork { op in ... }` / `sliceTerminalWork { ... }` | Partially override outcomes for selected work (return `nil` to keep defaults); composable |
+| `ignoreWork(.poll)` / `ignoreWork(where:)` | Silence orthogonal work items (both emissions and terminal outcomes) in a focused proof slice |
 
 ### Safety, Transition, Liveness & Anti-Vacuity Rules
 | Primitive | Kind | Meaning |
@@ -88,7 +90,7 @@ Any boolean or comparison expression over `State` KeyPaths builds a `Sendable` `
 
 ### Composing Proofs & Options
 - **`ProofGroup<Machine> { ... }`**: Extract shared safety invariants or action sets and drop them directly into multiple `machine.verify { ... }` blocks.
-- **Composable modifiers**: `simulateCancelRaces()`, `simulateSilentCancellation()`, `requireFullCoverage()`, `maxStates(n)`, `maxDepth(n)`, `maxInFlightWork(n)`, `maxStreamEmissions(n)`, `allowBoundedExploration()`, `checkDeadlock()`, `checkLiveness()`, `searchStrategy(.bfs / .dfs)`.
+- **Composable modifiers**: `simulateCancelRaces()`, `simulateSilentCancellation()`, `ignoreExternalCancellations()` / `exploreExternalCancellations(_:)`, `requireFullCoverage()`, `maxStates(n)`, `maxDepth(n)`, `maxInFlightWork(n)`, `maxStreamEmissions(n)`, `allowBoundedExploration()`, `checkDeadlock()`, `checkLiveness()`, `searchStrategy(.bfs / .dfs)`.
 - **Classic UpperCamelCase aliases**: `Action`, `Always`, `Never`, `Eventually`, `LeadsTo`, `AlwaysEventually`, `UserIntents`, `OnWork`, and `Options` remain fully supported for backwards compatibility.
 
 ## Reading Counterexamples & Coverage Reports

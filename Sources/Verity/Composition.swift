@@ -38,6 +38,7 @@ public struct AnyStateMachine<
     private let _metadata: @Sendable (Work) -> WorkMetadata
     private let _userIntents: @Sendable (State) -> [Intent]
     private let _outcomes: @Sendable (Work) -> [Intent]
+    private let _terminalOutcomes: @Sendable (Work) -> [Intent]
     public let invariants: [Invariant<State>]
     public let liveness: [Liveness<State>]
 
@@ -50,6 +51,7 @@ public struct AnyStateMachine<
         _metadata = { work in machine.workMetadata(for: work) }
         _userIntents = { state in machine.userIntents(in: state) }
         _outcomes = { work in machine.outcomes(of: work) }
+        _terminalOutcomes = { work in machine.terminalOutcomes(of: work) }
         invariants = machine.invariants
         liveness = machine.liveness
     }
@@ -63,6 +65,7 @@ public struct AnyStateMachine<
         metadata: @escaping @Sendable (Work) -> WorkMetadata = { WorkMetadata(describing: $0) },
         userIntents: @escaping @Sendable (State) -> [Intent] = { _ in [] },
         outcomes: @escaping @Sendable (Work) -> [Intent] = { _ in [] },
+        terminalOutcomes: @escaping @Sendable (Work) -> [Intent] = { _ in [] },
         invariants: [Invariant<State>] = [],
         liveness: [Liveness<State>] = []
     ) {
@@ -74,6 +77,7 @@ public struct AnyStateMachine<
         _executor = executor
         _userIntents = userIntents
         _outcomes = outcomes
+        _terminalOutcomes = terminalOutcomes
         self.invariants = invariants
         self.liveness = liveness
     }
@@ -108,6 +112,10 @@ public struct AnyStateMachine<
 
     public func outcomes(of work: Work) -> [Intent] {
         _outcomes(work)
+    }
+
+    public func terminalOutcomes(of work: Work) -> [Intent] {
+        _terminalOutcomes(work)
     }
 }
 
@@ -193,6 +201,11 @@ public struct ScopedStateMachine<
         return child.outcomes(of: childWork).map(intentLens.embed)
     }
 
+    public func terminalOutcomes(of work: ParentWork) -> [ParentIntent] {
+        guard let childWork = workLens.extract(work) else { return [] }
+        return child.terminalOutcomes(of: childWork).map(intentLens.embed)
+    }
+
     public var invariants: [Invariant<ParentState>] {
         let path = statePath
         let prefix = label
@@ -254,6 +267,7 @@ public struct StateMachineComponent<
     let metadata: @Sendable (Work) -> WorkMetadata?
     let userIntents: @Sendable (State) -> [Intent]
     let outcomes: @Sendable (Work) -> [Intent]
+    let terminalOutcomes: @Sendable (Work) -> [Intent]
     let invariants: [Invariant<State>]
     let liveness: [Liveness<State>]
 
@@ -268,6 +282,7 @@ public struct StateMachineComponent<
         }
         userIntents = { state in machine.userIntents(in: state) }
         outcomes = { work in machine.outcomes(of: work) }
+        terminalOutcomes = { work in machine.terminalOutcomes(of: work) }
         invariants = machine.invariants
         liveness = machine.liveness
     }
@@ -280,6 +295,7 @@ public struct StateMachineComponent<
         explicitExecutor: @escaping @Sendable (Work) -> Executor? = { _ in nil },
         userIntents: @escaping @Sendable (State) -> [Intent] = { _ in [] },
         outcomes: @escaping @Sendable (Work) -> [Intent] = { _ in [] },
+        terminalOutcomes: @escaping @Sendable (Work) -> [Intent] = { _ in [] },
         invariants: [Invariant<State>] = [],
         liveness: [Liveness<State>] = []
     ) {
@@ -290,6 +306,7 @@ public struct StateMachineComponent<
         self.explicitExecutor = explicitExecutor
         self.userIntents = userIntents
         self.outcomes = outcomes
+        self.terminalOutcomes = terminalOutcomes
         self.invariants = invariants
         self.liveness = liveness
     }
@@ -357,6 +374,10 @@ public struct Scope<
             outcomes: { parentWork in
                 guard let cw = workLens.extract(parentWork) else { return [] }
                 return child.outcomes(of: cw).map(intentLens.embed)
+            },
+            terminalOutcomes: { parentWork in
+                guard let cw = workLens.extract(parentWork) else { return [] }
+                return child.terminalOutcomes(of: cw).map(intentLens.embed)
             },
             invariants: liftedInvariants,
             liveness: liftedLiveness
@@ -544,6 +565,17 @@ public struct Compose<
         return result
     }
 
+    public func terminalOutcomes(of work: Work) -> [Intent] {
+        var seen: Set<Intent> = []
+        var result: [Intent] = []
+        for component in components {
+            for intent in component.terminalOutcomes(work) where seen.insert(intent).inserted {
+                result.append(intent)
+            }
+        }
+        return result
+    }
+
     public var invariants: [Invariant<State>] {
         components.flatMap(\.invariants)
     }
@@ -570,6 +602,7 @@ public extension StateMachine {
             metadata: { w in self.workMetadata(for: w) },
             userIntents: { s in self.userIntents(in: s) },
             outcomes: { w in self.outcomes(of: w) },
+            terminalOutcomes: { w in self.terminalOutcomes(of: w) },
             invariants: invariants + [Invariant(name, check)],
             liveness: liveness
         )
@@ -586,6 +619,7 @@ public extension StateMachine {
             metadata: { w in self.workMetadata(for: w) },
             userIntents: { s in self.userIntents(in: s) },
             outcomes: { w in self.outcomes(of: w) },
+            terminalOutcomes: { w in self.terminalOutcomes(of: w) },
             invariants: invariants,
             liveness: liveness + [property]
         )
@@ -604,6 +638,7 @@ public extension StateMachine {
             metadata: { w in self.workMetadata(for: w) },
             userIntents: { s in self.userIntents(in: s) },
             outcomes: { w in self.outcomes(of: w) },
+            terminalOutcomes: { w in self.terminalOutcomes(of: w) },
             invariants: invariants,
             liveness: liveness
         )

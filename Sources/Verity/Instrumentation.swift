@@ -92,6 +92,10 @@ public struct LoggingStateMachine<Base: StateMachine>: StateMachine {
         base.outcomes(of: work)
     }
 
+    public func terminalOutcomes(of work: Work) -> [Intent] {
+        base.terminalOutcomes(of: work)
+    }
+
     public var invariants: [Invariant<State>] {
         base.invariants
     }
@@ -169,6 +173,10 @@ public struct SignpostStateMachine<Base: StateMachine>: StateMachine {
 
     public func outcomes(of work: Work) -> [Intent] {
         base.outcomes(of: work)
+    }
+
+    public func terminalOutcomes(of work: Work) -> [Intent] {
+        base.terminalOutcomes(of: work)
     }
 
     public var invariants: [Invariant<State>] {

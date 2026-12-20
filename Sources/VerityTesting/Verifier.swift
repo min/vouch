@@ -28,6 +28,11 @@ public struct VerificationOptions: Sendable {
     /// in-flight work without changing state, which can strand a state that was waiting on that work.
     /// Off by default because it only matters for apps that call those APIs.
     public var exploreSilentCancellation: Bool
+    /// When `true` (the default), explores external `IntentHandle.cancel()` / `ViewModel.cancel(_:)`
+    /// transitions for every in-flight origin whose `cancellationIntent(for:)` is non-nil. Set to
+    /// `false` (via `ignoreExternalCancellations()`) when slicing a focused sub-proof; the report
+    /// notes that external cancellations were excluded.
+    public var exploreExternalCancellations: Bool
 
     public init(
         maxStates: Int = 100_000,
@@ -40,10 +45,12 @@ public struct VerificationOptions: Sendable {
         requireFullCoverage: Bool = false,
         strategy: SearchStrategy = .bfs,
         allowBoundedExploration: Bool = false,
-        exploreSilentCancellation: Bool = false
+        exploreSilentCancellation: Bool = false,
+        exploreExternalCancellations: Bool = true
     ) {
         self.allowBoundedExploration = allowBoundedExploration
         self.exploreSilentCancellation = exploreSilentCancellation
+        self.exploreExternalCancellations = exploreExternalCancellations
         self.maxStates = maxStates
         self.maxDepth = maxDepth
         self.maxInFlightWork = maxInFlightWork
@@ -66,14 +73,16 @@ public enum ExplorationBound: Sendable, Hashable, CustomStringConvertible {
     case maxInFlightWork(Int)
     /// At least one stream reached its per-path emission cap; later emissions were not explored.
     case maxStreamEmissions(Int)
+    /// External `cancellationIntent` transitions were excluded via `ignoreExternalCancellations()`.
+    case externalCancellationsExcluded
 
     /// `true` when hitting this bound leaves reachable behaviour unchecked in a way that voids the proof.
-    /// `maxStreamEmissions` is a declared modelling bound (streams are unbounded by nature), so it is
-    /// reported but does not fail the run.
+    /// `maxStreamEmissions` and `externalCancellationsExcluded` are declared modelling choices, so they
+    /// are reported but do not fail the run.
     public var truncatesProof: Bool {
         switch self {
         case .maxStates, .maxDepth, .maxInFlightWork: true
-        case .maxStreamEmissions: false
+        case .maxStreamEmissions, .externalCancellationsExcluded: false
         }
     }
 
@@ -83,6 +92,7 @@ public enum ExplorationBound: Sendable, Hashable, CustomStringConvertible {
         case .maxDepth(let limit): "maxDepth limit (\(limit)) cut off deeper transitions"
         case .maxInFlightWork(let limit): "maxInFlightWork limit (\(limit)) discarded transitions"
         case .maxStreamEmissions(let limit): "maxStreamEmissions limit (\(limit)) reached"
+        case .externalCancellationsExcluded: "external cancellations (cancellationIntent) were excluded"
         }
     }
 }
@@ -276,23 +286,48 @@ public struct FieldCardinality: Sendable, Equatable {
     }
 }
 
-/// Summary of state-space field cardinalities sorted descending by distinct values.
+/// Summary of state-space field cardinalities and in-flight work growth, sorted descending by distinct values.
 public struct StateSpaceDiagnostics: Sendable, Equatable {
     public let fieldCardinalities: [FieldCardinality]
+    /// Number of distinct in-flight work multisets observed across sampled snapshots.
+    public let distinctInFlightBags: Int
+    /// Distinct variants of each in-flight work base kind (e.g. `loadHistory` with 6 generations).
+    public let inFlightWorkCardinalities: [FieldCardinality]
 
-    public init(fieldCardinalities: [FieldCardinality] = []) {
+    public init(
+        fieldCardinalities: [FieldCardinality] = [],
+        distinctInFlightBags: Int = 0,
+        inFlightWorkCardinalities: [FieldCardinality] = []
+    ) {
         self.fieldCardinalities = fieldCardinalities
+        self.distinctInFlightBags = distinctInFlightBags
+        self.inFlightWorkCardinalities = inFlightWorkCardinalities
     }
 
-    /// Formatted advisory showing the highest-cardinality fields driving state growth.
+    /// Formatted advisory showing the highest-cardinality fields and in-flight work driving state growth.
     public var report: String {
-        guard !fieldCardinalities.isEmpty else { return "" }
-        var lines = ["State-Space Field Cardinality (highest first):"]
-        let width = fieldCardinalities.map(\.field.count).max() ?? 10
-        for item in fieldCardinalities.prefix(8) {
-            let padded = item.field.padding(toLength: width, withPad: " ", startingAt: 0)
-            let hint = item.distinctValues >= 10 ? "  <-- high growth (consider @ProofIgnored or tighter .upTo)" : ""
-            lines.append("  \(padded)  \(item.distinctValues) distinct values\(hint)")
+        guard !fieldCardinalities.isEmpty || distinctInFlightBags > 1 else { return "" }
+        var lines: [String] = []
+        if !fieldCardinalities.isEmpty {
+            lines.append("State-Space Field Cardinality (highest first):")
+            let width = fieldCardinalities.map(\.field.count).max() ?? 10
+            for item in fieldCardinalities.prefix(8) {
+                let padded = item.field.padding(toLength: width, withPad: " ", startingAt: 0)
+                let hint = item.distinctValues >= 10 ? "  <-- high growth (consider @ProofIgnored or tighter .upTo)" : ""
+                lines.append("  \(padded)  \(item.distinctValues) distinct values\(hint)")
+            }
+        }
+        if distinctInFlightBags > 1 {
+            let bagHint = distinctInFlightBags >= 20 ?
+                "  <-- high concurrency branching (consider sliceWork / ignoreWork)" : ""
+            lines.append("In-Flight Work Bags: \(distinctInFlightBags) distinct combinations\(bagHint)")
+            if !inFlightWorkCardinalities.isEmpty {
+                let width = inFlightWorkCardinalities.map(\.field.count).max() ?? 10
+                for item in inFlightWorkCardinalities.prefix(5) {
+                    let padded = item.field.padding(toLength: width, withPad: " ", startingAt: 0)
+                    lines.append("  \(padded)  \(item.distinctValues) distinct variants")
+                }
+            }
         }
         return lines.joined(separator: "\n")
     }
@@ -366,6 +401,10 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
                         "      NOTE: each stream was explored for at most \(limit) emissions (maxStreamEmissions); "
                             + "behaviour after more emissions was not explored."
                     )
+                case .externalCancellationsExcluded:
+                    lines.append(
+                        "      NOTE: external cancellations (cancellationIntent) were excluded from this proof."
+                    )
                 }
             }
             if !livenessChecked {
@@ -436,7 +475,8 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
 
         for (idx, step) in ce.steps.enumerated() {
             let loopTag = ce.loopStartIndex == idx ? "  <-- cycle starts here" : ""
-            lines.append("  State \(idx + 1): <\(step.event)>\(loopTag)")
+            let formattedEvent = formatTraceLabel("\(step.event)", machineName: machineName)
+            lines.append("  State \(idx + 1): <\(formattedEvent)>\(loopTag)")
 
             let curFields = reflectStructFields(step.state)
             if let curFields {
@@ -459,7 +499,7 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
                 }
                 prevFields = curFields
             } else {
-                let desc = "\(step.state)"
+                let desc = formatTraceLabel("\(step.state)", machineName: machineName)
                 let changed = prevStateDesc != nil && prevStateDesc != desc
                 lines.append("   \(changed ? "*" : " ") state = \(desc)")
                 prevStateDesc = desc
@@ -468,7 +508,10 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
             if !step.inFlight.isEmpty || prevInFlight?.isEmpty == false {
                 let fxChanged = prevInFlight != nil && prevInFlight != step.inFlightCounts
                 let fxList = step.inFlightCounts
-                    .map { work, count in count > 1 ? "\(work) x\(count)" : "\(work)" }
+                    .map { work, count in
+                        let label = formatTraceLabel("\(work)", machineName: machineName)
+                        return count > 1 ? "\(label) x\(count)" : label
+                    }
                     .sorted()
                     .joined(separator: ", ")
                 lines.append("   \(fxChanged ? "*" : " ") inFlight = [\(fxList)]")
@@ -490,7 +533,7 @@ public struct VerificationResult<M: StateMachine>: Sendable, CustomStringConvert
         for child in mirror.children {
             if child.value is ProofIgnoredProtocol { continue }
             guard let label = child.label else { continue }
-            fields.append((label, "\(child.value)"))
+            fields.append((label, formatTraceLabel("\(child.value)", machineName: machineName)))
         }
         return fields.isEmpty ? nil : fields
     }
@@ -559,6 +602,7 @@ public extension StateMachine {
             machine: self,
             actionRules: nil,
             outcomeOverride: nil,
+            terminalOutcomeOverride: nil,
             invariants: invariants + extraInvariants,
             transitionInvariants: [],
             liveness: liveness + extraLiveness,
@@ -574,6 +618,7 @@ func runProofPlan<M: StateMachine>(machine: M, plan: ProofPlan<M>) -> Verificati
         machine: machine,
         actionRules: plan.actionRules.isEmpty ? nil : plan.actionRules,
         outcomeOverride: plan.outcomeOverride,
+        terminalOutcomeOverride: plan.terminalOutcomeOverride,
         invariants: plan.invariants,
         transitionInvariants: plan.transitionInvariants,
         liveness: plan.liveness,
@@ -583,11 +628,26 @@ func runProofPlan<M: StateMachine>(machine: M, plan: ProofPlan<M>) -> Verificati
     return verifier.run()
 }
 
+/// Strips verbose enclosing `<Module>.<MachineName>.` and Swift private-context qualifiers so
+/// counterexample traces and coverage reports remain compact and scannable.
+private func formatTraceLabel(_ raw: String, machineName: String) -> String {
+    let privatePattern = #"[A-Za-z0-9_]+\.\(unknown context at \$[0-9a-fA-F]+\)\."#
+    var text = raw.replacingOccurrences(of: privatePattern, with: "", options: .regularExpression)
+    let escapedMachine = NSRegularExpression.escapedPattern(for: machineName)
+    let qualifiedMachinePattern = #"(?:\b[A-Za-z0-9_]+\.)?\b"# + escapedMachine + #"\."#
+    text = text.replacingOccurrences(of: qualifiedMachinePattern, with: "", options: .regularExpression)
+    return text
+}
+
 // MARK: - Exhaustive StateMachine Verifier
 
 private struct StateMachineVerifier<M: StateMachine>: Sendable {
     typealias Event = VerificationEvent<M.Intent, M.Work>
-    typealias Edge = (event: Event, target: Int)
+    struct Edge {
+        let event: Event
+        let isTerminal: Bool
+        let target: Int
+    }
 
     struct InFlightEntry: Hashable, Sendable {
         let work: M.Work
@@ -669,6 +729,9 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         let next: Snapshot
         /// Index of the `actionRules` entry that produced this user intent, if any.
         let ruleIndex: Int?
+        /// `true` for work completions that finish and remove an in-flight item (non-streaming work
+        /// completions, fire-and-forget finishes, and terminal outcomes of finite streams).
+        let isTerminal: Bool
     }
 
     struct Expansion {
@@ -677,11 +740,14 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var droppedByInFlightCap = false
         /// At least one stream could have emitted but had reached `maxStreamEmissions`.
         var streamCapReached = false
+        /// At least one `cancellationIntent` was skipped because `exploreExternalCancellations == false`.
+        var skippedExternalCancellation = false
     }
 
     let machine: M
     let actionRules: [ProofPlan<M>.ActionRule]?
     let outcomeOverride: (@Sendable (M.Work) -> [M.Intent])?
+    let terminalOutcomeOverride: (@Sendable (M.Work) -> [M.Intent])?
     let invariants: [Invariant<M.State>]
     let transitionInvariants: [TransitionInvariant<M>]
     let liveness: [Liveness<M.State>]
@@ -772,6 +838,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var hitLimit = false
         var inFlightCapHit = false
         var streamCapHit = false
+        var externalCancellationSkipped = false
         // Unexpanded nodes sitting at the depth cap that still have outgoing transitions.
         var depthCutNodes: Set<Int> = []
         let needEdges = options.checkLiveness && !liveness.isEmpty
@@ -842,6 +909,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             if firstExpansion {
                 if expansion.droppedByInFlightCap { inFlightCapHit = true }
                 if expansion.streamCapReached { streamCapHit = true }
+                if expansion.skippedExternalCancellation { externalCancellationSkipped = true }
             }
 
             // A state whose only remaining behaviour was cut by a bound is not a real deadlock.
@@ -921,7 +989,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 }
                 let (nextId, inserted) = intern(nextSnap, d: curDepth + 1, p: (curId, event))
                 if firstExpansion, needEdges {
-                    edges[curId].append((event, nextId))
+                    edges[curId].append(Edge(event: event, isTerminal: transition.isTerminal, target: nextId))
                 }
                 if inserted {
                     frontier.append(nextId)
@@ -944,6 +1012,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         if let maxD = options.maxDepth, !depthCutNodes.isEmpty { boundsHit.append(.maxDepth(maxD)) }
         if inFlightCapHit { boundsHit.append(.maxInFlightWork(options.maxInFlightWork)) }
         if streamCapHit { boundsHit.append(.maxStreamEmissions(options.maxStreamEmissions)) }
+        if externalCancellationSkipped { boundsHit.append(.externalCancellationsExcluded) }
         let truncated = boundsHit.contains(where: \.truncatesProof)
         let livenessChecked = !(needEdges && truncated)
 
@@ -1037,17 +1106,27 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
     private func analyzeStateSpace(snapshots: [Snapshot]) -> StateSpaceDiagnostics {
         guard !snapshots.isEmpty else { return StateSpaceDiagnostics() }
         var distinctByField: [String: Set<String>] = [:]
+        var distinctBags: Set<InFlightBag> = []
+        var distinctWorkByKind: [String: Set<String>] = [:]
+        let machineName = String(describing: M.self)
         // Sample up to 2,000 snapshots so diagnostics stay O(ms) even on huge graphs.
         let step = max(1, snapshots.count / 2000)
         var idx = 0
         while idx < snapshots.count {
-            let mirror = Mirror(reflecting: snapshots[idx].state)
+            let snap = snapshots[idx]
+            let mirror = Mirror(reflecting: snap.state)
             if mirror.displayStyle == .struct {
                 for child in mirror.children {
                     if child.value is ProofIgnoredProtocol { continue }
                     guard let label = child.label else { continue }
                     distinctByField[label, default: []].insert("\(child.value)")
                 }
+            }
+            distinctBags.insert(snap.entries)
+            for work in snap.entries.distinctWork {
+                let formatted = formatTraceLabel("\(work)", machineName: machineName)
+                let baseKind = formatted.split(separator: "(", maxSplits: 1).first.map(String.init) ?? formatted
+                distinctWorkByKind[baseKind, default: []].insert(formatted)
             }
             idx += step
         }
@@ -1059,14 +1138,23 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 }
                 return lhs.field < rhs.field
             }
-        return StateSpaceDiagnostics(fieldCardinalities: sorted)
+        let sortedWork = distinctWorkByKind
+            .map { FieldCardinality(field: $0.key, distinctValues: $0.value.count) }
+            .sorted { lhs, rhs in
+                if lhs.distinctValues != rhs.distinctValues {
+                    return lhs.distinctValues > rhs.distinctValues
+                }
+                return lhs.field < rhs.field
+            }
+        return StateSpaceDiagnostics(
+            fieldCardinalities: sorted,
+            distinctInFlightBags: distinctBags.count,
+            inFlightWorkCardinalities: sortedWork
+        )
     }
 
     private func cleanLabel(_ value: Any) -> String {
-        let raw = "\(value)"
-        // Strip Swift's noisy private/local module qualifiers like `Module.(unknown context at $...).Outer.`
-        let pattern = #"[A-Za-z0-9_]+\.\(unknown context at \$[0-9a-fA-F]+\)\."#
-        return raw.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        formatTraceLabel("\(value)", machineName: String(describing: M.self))
     }
 
     private func isStreaming(_ work: M.Work) -> Bool {
@@ -1096,7 +1184,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             entries: InFlightBag,
             actionCounts: [Int],
             streamCounts: [M.Work: Int],
-            ruleIndex: Int? = nil
+            ruleIndex: Int? = nil,
+            isTerminal: Bool = false
         ) {
             guard entries.total <= options.maxInFlightWork else {
                 result.droppedByInFlightCap = true
@@ -1111,7 +1200,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                         actionCounts: actionCounts,
                         streamCounts: pruneStreamCounts(streamCounts, keeping: entries)
                     ),
-                    ruleIndex: ruleIndex
+                    ruleIndex: ruleIndex,
+                    isTerminal: isTerminal
                 )
             )
         }
@@ -1125,6 +1215,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             actionCounts: [Int],
             streamCounts: [M.Work: Int],
             ruleIndex: Int? = nil,
+            isTerminal: Bool = false,
             alsoCancel: (InFlightEntry) -> Bool = { _ in false }
         ) {
             var nextState = snap.state
@@ -1144,7 +1235,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             }
             emit(
                 event, state: nextState, entries: cancelledEntries, actionCounts: actionCounts,
-                streamCounts: streamCounts, ruleIndex: ruleIndex
+                streamCounts: streamCounts, ruleIndex: ruleIndex, isTerminal: isTerminal
             )
 
             if options.allowCancelRaces {
@@ -1163,7 +1254,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 if anyRaced {
                     emit(
                         event, state: nextState, entries: racedEntries, actionCounts: actionCounts,
-                        streamCounts: streamCounts, ruleIndex: ruleIndex
+                        streamCounts: streamCounts, ruleIndex: ruleIndex, isTerminal: isTerminal
                     )
                 }
             }
@@ -1196,13 +1287,17 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
 
         // 2. External cancellation of any in-flight intent (when `cancellationIntent(for:)` is defined)
         let activeOriginIntents = snap.entries.originIntents
-        for origin in activeOriginIntents {
-            guard let cancelIntent = machine.cancellationIntent(for: origin) else { continue }
-            emitDispatch(
-                .cancelled(origin, delivered: cancelIntent), intent: cancelIntent, base: snap.entries,
-                actionCounts: snap.actionCounts, streamCounts: snap.streamCounts,
-                alsoCancel: { $0.originIntent == origin }
-            )
+        if options.exploreExternalCancellations {
+            for origin in activeOriginIntents {
+                guard let cancelIntent = machine.cancellationIntent(for: origin) else { continue }
+                emitDispatch(
+                    .cancelled(origin, delivered: cancelIntent), intent: cancelIntent, base: snap.entries,
+                    actionCounts: snap.actionCounts, streamCounts: snap.streamCounts,
+                    alsoCancel: { $0.originIntent == origin }
+                )
+            }
+        } else if activeOriginIntents.contains(where: { machine.cancellationIntent(for: $0) != nil }) {
+            result.skippedExternalCancellation = true
         }
 
         // 2b. Cancellation that delivers no intent: `cancel(_:)` for an origin without a cancellation
@@ -1221,40 +1316,66 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             )
         }
 
-        // 3. Any in-flight async effect completing (or streaming work emitting) in ANY order
+        // 3. Any in-flight async effect completing (or streaming work emitting / finishing) in ANY order
         for entry in snap.entries.distinctEntries {
             // A late result after cancellation is a single delivery, even for a stream.
             let isStream = isStreaming(entry.work) && !entry.lateAfterCancel
             let outcomeIntents = outcomeOverride?(entry.work) ?? machine.outcomes(of: entry.work)
+            let terminalIntents = terminalOutcomeOverride?(entry.work) ?? machine.terminalOutcomes(of: entry.work)
             // Emissions are counted per work value, so identical streams in flight share the counter;
             // scale the cap by how many of them there are so each gets its own budget.
             let streamInstances = snap.entries.workCounts[entry.work, default: 1]
-            if isStream, snap.streamCounts[entry.work, default: 0] >= options.maxStreamEmissions * streamInstances {
-                if !outcomeIntents.isEmpty { result.streamCapReached = true }
-                continue
-            }
-            if outcomeIntents.isEmpty, !isStream {
-                // Fire-and-forget work: the runtime deregisters it when it finishes, with no dispatch.
-                var remaining = snap.entries
-                remaining.removeOne(entry)
-                emit(
-                    .workFinished(entry.work), state: snap.state, entries: remaining,
-                    actionCounts: snap.actionCounts, streamCounts: snap.streamCounts
-                )
-            }
-            for outcomeIntent in outcomeIntents {
-                var baseEntries = snap.entries
-                var nextStreamCounts = snap.streamCounts
-                if isStream {
-                    nextStreamCounts[entry.work, default: 0] += 1
+            let atStreamCap = isStream
+                && snap.streamCounts[entry.work, default: 0] >= options.maxStreamEmissions * streamInstances
+
+            if isStream {
+                if atStreamCap {
+                    if !outcomeIntents.isEmpty { result.streamCapReached = true }
                 } else {
-                    // Exactly one instance completes; identical siblings stay in flight.
-                    baseEntries.removeOne(entry)
+                    for outcomeIntent in outcomeIntents {
+                        var nextStreamCounts = snap.streamCounts
+                        nextStreamCounts[entry.work, default: 0] += 1
+                        emitDispatch(
+                            .workCompleted(entry.work, delivered: outcomeIntent), intent: outcomeIntent,
+                            base: snap.entries, actionCounts: snap.actionCounts, streamCounts: nextStreamCounts,
+                            isTerminal: false
+                        )
+                    }
                 }
-                emitDispatch(
-                    .workCompleted(entry.work, delivered: outcomeIntent), intent: outcomeIntent,
-                    base: baseEntries, actionCounts: snap.actionCounts, streamCounts: nextStreamCounts
-                )
+                // Terminal outcomes of a finite stream remain enabled even after `maxStreamEmissions`,
+                // and remove one instance of the stream from the in-flight bag.
+                for terminalIntent in terminalIntents {
+                    var remaining = snap.entries
+                    remaining.removeOne(entry)
+                    emitDispatch(
+                        .workCompleted(entry.work, delivered: terminalIntent), intent: terminalIntent,
+                        base: remaining, actionCounts: snap.actionCounts, streamCounts: snap.streamCounts,
+                        isTerminal: true
+                    )
+                }
+            } else {
+                // Non-streaming work OR a cancel-raced late delivery (which can deliver either a mid-stream
+                // emission or a terminal outcome once before disappearing).
+                let allSingleShot = entry.lateAfterCancel ? (outcomeIntents + terminalIntents) : outcomeIntents
+                if allSingleShot.isEmpty {
+                    // Fire-and-forget work: the runtime deregisters it when it finishes, with no dispatch.
+                    var remaining = snap.entries
+                    remaining.removeOne(entry)
+                    emit(
+                        .workFinished(entry.work), state: snap.state, entries: remaining,
+                        actionCounts: snap.actionCounts, streamCounts: snap.streamCounts,
+                        isTerminal: true
+                    )
+                }
+                for outcomeIntent in allSingleShot {
+                    var remaining = snap.entries
+                    remaining.removeOne(entry)
+                    emitDispatch(
+                        .workCompleted(entry.work, delivered: outcomeIntent), intent: outcomeIntent,
+                        base: remaining, actionCounts: snap.actionCounts, streamCounts: snap.streamCounts,
+                        isTerminal: true
+                    )
+                }
             }
         }
 
@@ -1263,14 +1384,16 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
 
     // MARK: - Liveness (Weak Fairness of In-Flight Work Completion)
 
-    /// The only steps assumed to eventually happen are completions of non-streaming work that has at
-    /// least one outcome. User intents, cancellations, and stream emissions are never forced: a user may
-    /// stop tapping, and a stream may legally stay silent forever.
-    private func isFairCompletion(_ event: Event) -> M.Work? {
-        switch event {
-        case .workCompleted(let work, _) where !isStreaming(work): work
-        case .workFinished(let work): work
-        default: nil
+    /// Steps assumed to eventually happen under weak fairness: completions of non-streaming work,
+    /// fire-and-forget finishes, and terminal outcomes of finite streams. User intents, cancellations,
+    /// and mid-stream emissions are never forced: a user may stop tapping, and an unbounded stream may
+    /// legally stay silent forever.
+    private func isFairCompletion(_ edge: Edge) -> M.Work? {
+        guard edge.isTerminal else { return nil }
+        switch edge.event {
+        case .workCompleted(let work, _): return work
+        case .workFinished(let work): return work
+        default: return nil
         }
     }
 
@@ -1297,7 +1420,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
 
         // 1. Stuttering / terminal state in `allowed` where nothing is forced to happen
         //    (e.g. a UI stuck in `.loading` with no completable work in flight).
-        for u in allowed.sorted() where !edges[u].contains(where: { isFairCompletion($0.event) != nil }) {
+        for u in allowed.sorted() where !edges[u].contains(where: { isFairCompletion($0) != nil }) {
             let steps = traceFn(u)
             return VerificationTrace(
                 kind: .liveness,
@@ -1310,7 +1433,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         // 2. Fair non-trivial SCC inside `allowed`:
         //    An SCC is unfair iff some completable work stays in flight across every state of the SCC
         //    yet never completes on an edge inside it. Work that has no completion step in the model
-        //    (streams, zero-outcome work) can never be "starved" and must not excuse a cycle.
+        //    (unbounded streams, zero-outcome work) can never be "starved" and must not excuse a cycle.
         let sccs = tarjan(nodes: allowed, edges: edges)
         for scc in sccs {
             guard let firstNode = scc.first else { continue }
@@ -1323,7 +1446,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             for u in scc {
                 persistentWork.formIntersection(snapshots[u].entries.distinctWork)
                 for e in edges[u] {
-                    guard let work = isFairCompletion(e.event) else { continue }
+                    guard let work = isFairCompletion(e) else { continue }
                     completable.insert(work)
                     if scc.contains(e.target), completionInSCC[work] == nil {
                         completionInSCC[work] = (u, e)

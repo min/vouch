@@ -10,6 +10,7 @@ import Observation
 public struct IntentSink<Intent: Sendable>: Sendable {
     private let _send: @Sendable (Intent) async -> Void
     private let _finish: (@Sendable (Intent) async -> Void)?
+    private let finished = Locked(false)
 
     public init(_ send: @escaping @Sendable (Intent) async -> Void) {
         _send = send
@@ -24,9 +25,15 @@ public struct IntentSink<Intent: Sendable>: Sendable {
         _finish = finish
     }
 
-    /// Delivers `intent` to the `ViewModel` on `@MainActor` unless the calling `Task` was cancelled.
+    /// `true` once ``finish(with:)`` has been invoked on this sink.
+    var hasFinished: Bool {
+        finished.withLock { $0 }
+    }
+
+    /// Delivers `intent` to the `ViewModel` on `@MainActor` unless the calling `Task` was cancelled
+    /// or ``finish(with:)`` has already been called.
     public func callAsFunction(_ intent: Intent) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, !hasFinished else { return }
         await _send(intent)
     }
 
@@ -37,6 +44,12 @@ public struct IntentSink<Intent: Sendable>: Sendable {
     /// `cancellationIntent`. Anything sent through this sink afterwards is dropped.
     public func finish(with intent: Intent) async {
         guard !Task.isCancelled else { return }
+        let shouldDeliver = finished.withLock { flag -> Bool in
+            if flag { return false }
+            flag = true
+            return true
+        }
+        guard shouldDeliver else { return }
         await (_finish ?? _send)(intent)
     }
 }
@@ -332,6 +345,38 @@ public final class ViewModel<M: StateMachine>: Observable {
                 } else {
                     try? await operationHandler(work.operation)
                 }
+            case .finiteStream(_, let completion):
+                if let onStream {
+                    await onStream(work.operation, send)
+                    if !send.hasFinished {
+                        switch completion {
+                        case .complete(let intent), .throwing(let intent, _):
+                            await send.finish(with: intent)
+                        case .branching(let outcomes):
+                            if outcomes.count == 1, let only = outcomes.first {
+                                await send.finish(with: only)
+                            }
+                        }
+                    }
+                } else {
+                    switch completion {
+                    case .complete(let intent):
+                        try? await operationHandler(work.operation)
+                        await send.finish(with: intent)
+                    case .throwing(let onSuccess, let onFailure):
+                        do {
+                            try await operationHandler(work.operation)
+                            await send.finish(with: onSuccess)
+                        } catch {
+                            await send.finish(with: onFailure)
+                        }
+                    case .branching(let outcomes):
+                        try? await operationHandler(work.operation)
+                        if outcomes.count == 1, let only = outcomes.first {
+                            await send.finish(with: only)
+                        }
+                    }
+                }
             }
         }
         if let onMainActor {
@@ -358,6 +403,131 @@ public final class ViewModel<M: StateMachine>: Observable {
                     } else {
                         try? await onMainActor(work.operation)
                     }
+                case .finiteStream(_, let completion):
+                    if let onStream {
+                        await onStream(work.operation, send)
+                        if !send.hasFinished {
+                            switch completion {
+                            case .complete(let intent), .throwing(let intent, _):
+                                await send.finish(with: intent)
+                            case .branching(let outcomes):
+                                if outcomes.count == 1, let only = outcomes.first {
+                                    await send.finish(with: only)
+                                }
+                            }
+                        }
+                    } else {
+                        switch completion {
+                        case .complete(let intent):
+                            try? await onMainActor(work.operation)
+                            await send.finish(with: intent)
+                        case .throwing(let onSuccess, let onFailure):
+                            do {
+                                try await onMainActor(work.operation)
+                                await send.finish(with: onSuccess)
+                            } catch {
+                                await send.finish(with: onFailure)
+                            }
+                        case .branching(let outcomes):
+                            try? await onMainActor(work.operation)
+                            if outcomes.count == 1, let only = outcomes.first {
+                                await send.finish(with: only)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.mainActorRunner = nil
+        }
+        self.finishInit()
+    }
+
+    /// Creates a `ViewModel` for a `StateMachine` using self-describing ``AsyncWork`` where operations
+    /// return their concrete completion `Intent` (for example, carrying runtime data inside ``ProofIgnored``).
+    ///
+    /// - Single-shot work (`.run`, `.throwing`, `.branching`) invokes `execute(operation)` and validates that
+    ///   the returned intent matches one of `work.autoOutcomes` (reporting a ``RuntimeIssueReporter`` issue if
+    ///   not; ``ProofIgnored`` payloads compare equal automatically so real runtime values pass validation).
+    /// - Streaming work (`.stream` and `.finiteStream`) invokes `onStream(operation, sink)`. For finite
+    ///   streams with `.complete` or `.throwing`, returning normally automatically finishes with `onComplete` /
+    ///   `onSuccess` (unless `sink.finish(with:)` was already called) and throwing finishes with `onFailure`.
+    public init<Operation: Hashable & Sendable>(
+        _ machine: M,
+        clock: (any VerityClock)? = nil,
+        onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
+        onMainActor: (@MainActor (Operation) async -> M.Intent?)? = nil,
+        onStream: (@Sendable (Operation, IntentSink<M.Intent>) async throws -> Void)? = nil,
+        execute operationHandler: @escaping @Sendable (Operation) async -> M.Intent?
+    ) where M.Work == AsyncWork<Operation, M.Intent> {
+        self.machine = machine
+        self._state = machine.initialState
+        self.clock = clock ?? ServiceValues.current.clock
+        self.baseServices = ServiceValues.current
+        self.trackedFieldPaths = Self.trackedFieldPaths()
+        self.onInvariantViolation = onInvariantViolation
+        let reportIssue = ServiceValues.current.runtimeIssue
+
+        let deliverValidated: @Sendable (M.Work, M.Intent, [M.Intent], IntentSink<M.Intent>) async
+            -> Void = { work, chosen, declared, send in
+                if !declared.isEmpty, !declared.contains(chosen) {
+                    reportIssue(
+                        "execute returned \(chosen) for \(work.operation), which is not one of its declared "
+                            + "outcomes \(declared); proofs did not explore this completion."
+                    )
+                }
+                await send.finish(with: chosen)
+            }
+
+        let runStream: @Sendable (M.Work, StreamCompletion<M.Intent>?, IntentSink<M.Intent>) async
+            -> Void = { work, completion, send in
+                guard let onStream else {
+                    if let chosen = await operationHandler(work.operation) {
+                        let allowed = work.autoOutcomes + work.autoTerminalOutcomes
+                        await deliverValidated(work, chosen, allowed, send)
+                    }
+                    return
+                }
+                do {
+                    try await onStream(work.operation, send)
+                    guard !send.hasFinished, let completion else { return }
+                    switch completion {
+                    case .complete(let intent), .throwing(let intent, _):
+                        await send.finish(with: intent)
+                    case .branching(let outcomes):
+                        if outcomes.count == 1, let only = outcomes.first {
+                            await send.finish(with: only)
+                        }
+                    }
+                } catch {
+                    guard !Task.isCancelled, !send.hasFinished else { return }
+                    if case .throwing(_, let onFailure)? = completion {
+                        await send.finish(with: onFailure)
+                    }
+                }
+            }
+
+        self.workRunner = { work, send in
+            switch work.kind {
+            case .run, .throwing, .branching:
+                guard let chosen = await operationHandler(work.operation) else { return }
+                await deliverValidated(work, chosen, work.autoOutcomes, send)
+            case .stream:
+                await runStream(work, nil, send)
+            case .finiteStream(_, let completion):
+                await runStream(work, completion, send)
+            }
+        }
+        if let onMainActor {
+            self.mainActorRunner = { work, send in
+                switch work.kind {
+                case .run, .throwing, .branching:
+                    guard let chosen = await onMainActor(work.operation) else { return }
+                    await deliverValidated(work, chosen, work.autoOutcomes, send)
+                case .stream:
+                    await runStream(work, nil, send)
+                case .finiteStream(_, let completion):
+                    await runStream(work, completion, send)
                 }
             }
         } else {

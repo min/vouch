@@ -21,6 +21,12 @@ public struct ProofIgnored<Value: Sendable>: Hashable, Sendable, CustomStringCon
         self.wrappedValue = wrappedValue
     }
 
+    /// Unlabeled convenience initializer for passing runtime payloads into `Intent` cases
+    /// (e.g. `.historyLoaded(.init(messages))` or `.historyLoaded(ProofIgnored(messages))`).
+    public init(_ value: Value) {
+        wrappedValue = value
+    }
+
     public static func == (lhs: ProofIgnored<Value>, rhs: ProofIgnored<Value>) -> Bool {
         true
     }
@@ -32,6 +38,48 @@ public struct ProofIgnored<Value: Sendable>: Hashable, Sendable, CustomStringCon
     }
 }
 
+extension ProofIgnored: ExpressibleByNilLiteral where Value: ExpressibleByNilLiteral {
+    public init(nilLiteral: ()) {
+        self.init(wrappedValue: nil)
+    }
+}
+
+extension ProofIgnored: ExpressibleByUnicodeScalarLiteral where Value == String {
+    public init(unicodeScalarLiteral value: String) {
+        self.init(wrappedValue: value)
+    }
+}
+
+extension ProofIgnored: ExpressibleByExtendedGraphemeClusterLiteral where Value == String {
+    public init(extendedGraphemeClusterLiteral value: String) {
+        self.init(wrappedValue: value)
+    }
+}
+
+extension ProofIgnored: ExpressibleByStringLiteral where Value == String {
+    public init(stringLiteral value: String) {
+        self.init(wrappedValue: value)
+    }
+}
+
+extension ProofIgnored: ExpressibleByArrayLiteral where Value: RangeReplaceableCollection {
+    public init(arrayLiteral elements: Value.Element...) {
+        self.init(wrappedValue: Value(elements))
+    }
+}
+
+extension ProofIgnored: ExpressibleByBooleanLiteral where Value == Bool {
+    public init(booleanLiteral value: Bool) {
+        self.init(wrappedValue: value)
+    }
+}
+
+extension ProofIgnored: ExpressibleByIntegerLiteral where Value == Int {
+    public init(integerLiteral value: Int) {
+        self.init(wrappedValue: value)
+    }
+}
+
 // MARK: - Self-Describing AsyncWork
 
 /// Protocol recognized by `StateMachine` extensions, `ViewModel`, and `VerityTesting`
@@ -39,6 +87,8 @@ public struct ProofIgnored<Value: Sendable>: Hashable, Sendable, CustomStringCon
 public protocol SelfDescribingWork: Hashable, Sendable {
     associatedtype AssociatedIntent: Hashable & Sendable
     var autoOutcomes: [AssociatedIntent] { get }
+    /// Terminal completion intents for finite streaming work (empty for unbounded streams and single-shot work).
+    var autoTerminalOutcomes: [AssociatedIntent] { get }
     var autoExecutor: Executor { get }
     var autoCancelGroup: String? { get }
     var cancelsSameGroupOnSpawn: Bool { get }
@@ -49,12 +99,34 @@ public protocol SelfDescribingWork: Hashable, Sendable {
 }
 
 public extension SelfDescribingWork {
+    var autoTerminalOutcomes: [AssociatedIntent] {
+        []
+    }
+
     var isStreaming: Bool {
         false
     }
 
     var debounceDuration: Duration? {
         nil
+    }
+}
+
+/// Terminal completion strategy for a finite streaming ``AsyncWork`` item (such as SSE or chunked uploads).
+public enum StreamCompletion<Intent: Hashable & Sendable>: Hashable, Sendable {
+    /// Non-failable stream that finishes by delivering `Intent`.
+    case complete(Intent)
+    /// Failable stream that finishes by delivering `onSuccess` on normal return or `onFailure` on throw.
+    case throwing(onSuccess: Intent, onFailure: Intent)
+    /// Multi-outcome stream that finishes by delivering one of the listed intents via `IntentSink.finish(with:)`.
+    case branching([Intent])
+
+    public var outcomes: [Intent] {
+        switch self {
+        case .complete(let intent): [intent]
+        case .throwing(let ok, let err): [ok, err]
+        case .branching(let list): list
+        }
     }
 }
 
@@ -77,6 +149,9 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
         /// Long-lived streaming subscription (WebSocket, timer, notifications) that may emit
         /// any of `emits` repeatedly until cancelled.
         case stream(emits: [Intent])
+        /// Finite streaming operation (SSE reply, chunked upload) that may emit any of `emits`
+        /// zero or more times and eventually terminates with one of `completion.outcomes`.
+        case finiteStream(emits: [Intent], completion: StreamCompletion<Intent>)
     }
 
     public let operation: Operation
@@ -212,6 +287,127 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
         )
     }
 
+    /// Creates a finite stream (e.g. SSE reply, upload progress) that emits `emits` zero or more
+    /// times and finishes with `onComplete`.
+    public static func stream(
+        _ operation: Operation,
+        emits: [Intent],
+        onComplete: Intent,
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = true
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .finiteStream(emits: emits, completion: .complete(onComplete)),
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious
+        )
+    }
+
+    /// Creates a finite stream whose intermediate emissions come from a `CaseIterable` event enum
+    /// and that finishes with `onComplete`.
+    public static func stream<Event: CaseIterable>(
+        _ operation: Operation,
+        emits eventType: Event.Type,
+        map: (Event) -> Intent,
+        onComplete: Intent,
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = true
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .finiteStream(emits: eventType.allCases.map(map), completion: .complete(onComplete)),
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious
+        )
+    }
+
+    /// Creates a failable finite stream (e.g. SSE reply) that emits `emits` zero or more times and
+    /// terminates with `onSuccess` on normal completion or `onFailure` on error.
+    public static func stream(
+        _ operation: Operation,
+        emits: [Intent],
+        onSuccess: Intent,
+        onFailure: Intent,
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = true
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .finiteStream(emits: emits, completion: .throwing(onSuccess: onSuccess, onFailure: onFailure)),
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious
+        )
+    }
+
+    /// Creates a failable finite stream whose intermediate emissions come from a `CaseIterable`
+    /// event enum and that terminates with `onSuccess` or `onFailure`.
+    public static func stream<Event: CaseIterable>(
+        _ operation: Operation,
+        emits eventType: Event.Type,
+        map: (Event) -> Intent,
+        onSuccess: Intent,
+        onFailure: Intent,
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = true
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .finiteStream(
+                emits: eventType.allCases.map(map),
+                completion: .throwing(onSuccess: onSuccess, onFailure: onFailure)
+            ),
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious
+        )
+    }
+
+    /// Creates a finite stream that emits `emits` zero or more times and terminates with any of `onFinish`.
+    public static func stream(
+        _ operation: Operation,
+        emits: [Intent],
+        onFinish: [Intent],
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = true
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .finiteStream(emits: emits, completion: .branching(onFinish)),
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious
+        )
+    }
+
+    /// Creates a finite stream whose intermediate emissions come from a `CaseIterable` event enum
+    /// and that terminates with any of `onFinish`.
+    public static func stream<Event: CaseIterable>(
+        _ operation: Operation,
+        emits eventType: Event.Type,
+        map: (Event) -> Intent,
+        onFinish: [Intent],
+        executor: Executor = .background(priority: nil),
+        cancelGroup: String? = nil,
+        cancelsPrevious: Bool = true
+    ) -> Self {
+        Self(
+            operation: operation,
+            kind: .finiteStream(emits: eventType.allCases.map(map), completion: .branching(onFinish)),
+            executor: executor,
+            cancelGroup: cancelGroup,
+            cancelsPreviousInGroup: cancelsPrevious
+        )
+    }
+
     /// Creates a debounced non-failable work item: waits `duration` on `ViewModel`'s `VerityClock`
     /// and automatically cancels any previous pending work in `cancelGroup`.
     public static func debounced(
@@ -257,12 +453,22 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
         case .throwing(let ok, let err): [ok, err]
         case .branching(let list): list
         case .stream(let emits): emits
+        case .finiteStream(let emits, _): emits
         }
     }
 
+    public var autoTerminalOutcomes: [Intent] {
+        if case .finiteStream(_, let completion) = kind {
+            return completion.outcomes
+        }
+        return []
+    }
+
     public var isStreaming: Bool {
-        if case .stream = kind { return true }
-        return false
+        switch kind {
+        case .stream, .finiteStream: true
+        case .run, .throwing, .branching: false
+        }
     }
 
     public var autoExecutor: Executor {
@@ -283,6 +489,10 @@ public struct AsyncWork<Operation: Hashable & Sendable, Intent: Hashable & Senda
 public extension StateMachine where Work: SelfDescribingWork, Work.AssociatedIntent == Intent {
     func outcomes(of work: Work) -> [Intent] {
         work.autoOutcomes
+    }
+
+    func terminalOutcomes(of work: Work) -> [Intent] {
+        work.autoTerminalOutcomes
     }
 
     func executor(for work: Work) -> Executor {

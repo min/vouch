@@ -79,6 +79,10 @@ public struct IfPresent<
                 guard let childWork = workLens.extract(parentWork) else { return [] }
                 return child.outcomes(of: childWork).map(intentLens.embed)
             },
+            terminalOutcomes: { parentWork in
+                guard let childWork = workLens.extract(parentWork) else { return [] }
+                return child.terminalOutcomes(of: childWork).map(intentLens.embed)
+            },
             invariants: liftedInvariants,
             liveness: liftedLiveness
         )
@@ -207,6 +211,10 @@ public struct IfCase<
                 guard let childWork = workLens.extract(parentWork) else { return [] }
                 return child.outcomes(of: childWork).map(intentLens.embed)
             },
+            terminalOutcomes: { parentWork in
+                guard let childWork = workLens.extract(parentWork) else { return [] }
+                return child.terminalOutcomes(of: childWork).map(intentLens.embed)
+            },
             invariants: liftedInvariants,
             liveness: liftedLiveness
         )
@@ -272,6 +280,10 @@ public struct IfCase<
             outcomes: { parentWork in
                 guard let childWork = workLens.extract(parentWork) else { return [] }
                 return child.outcomes(of: childWork).map(intentLens.embed)
+            },
+            terminalOutcomes: { parentWork in
+                guard let childWork = workLens.extract(parentWork) else { return [] }
+                return child.terminalOutcomes(of: childWork).map(intentLens.embed)
             },
             invariants: liftedInvariants,
             liveness: []
@@ -359,6 +371,10 @@ public struct ForEachChild<
             outcomes: { parentWork in
                 guard let (id, childWork) = workLens.extract(parentWork) else { return [] }
                 return child.outcomes(of: childWork).map { intentLens.embed((id, $0)) }
+            },
+            terminalOutcomes: { parentWork in
+                guard let (id, childWork) = workLens.extract(parentWork) else { return [] }
+                return child.terminalOutcomes(of: childWork).map { intentLens.embed((id, $0)) }
             },
             invariants: liftedInvariants,
             liveness: []
@@ -460,6 +476,12 @@ public struct ForEachStack<
             outcomes: { parentWork in
                 guard let (id, childWork) = workLens.extract(parentWork) else { return [] }
                 return child.outcomes(of: childWork).map { outcomeIntent in
+                    stackIntentLens.embed(.element(id: id, intent: outcomeIntent))
+                }
+            },
+            terminalOutcomes: { parentWork in
+                guard let (id, childWork) = workLens.extract(parentWork) else { return [] }
+                return child.terminalOutcomes(of: childWork).map { outcomeIntent in
                     stackIntentLens.embed(.element(id: id, intent: outcomeIntent))
                 }
             },

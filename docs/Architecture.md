@@ -15,7 +15,7 @@
 2. **Async tasks run off `@MainActor` by default** via `Task.detached(priority:)` (`Executor.background`), keeping heavy CPU or network work from stalling UI frames. Use `Executor.mainActor` (or `AsyncWork.mainActor`) for quick UI-only effects like haptics or focus; this requires passing an `onMainActor:` handler to `ViewModel`, otherwise the runtime reports an issue and runs the work with the background handler.
 3. **Results come back one at a time on `@MainActor`:** Multiple background tasks can run in parallel, never mutate `State` directly, and deliver their completion results serially through your state update function.
 
-## Keeping Production Payloads Out of BFS (`@ProofIgnored`)
+## Keeping Production Payloads Out of BFS (`@ProofIgnored` & `execute:`)
 
 Wrap runtime-only data (`[Order]`, `Date`, error descriptions) in `@ProofIgnored` so `ViewModel` keeps the real values at runtime while `VerityTesting` excludes them from `Equatable`/`Hashable` during state-space exploration:
 
@@ -26,6 +26,8 @@ struct State: Hashable, Sendable {
     @ProofIgnored var lastSyncedAt: Date? = nil
 }
 ```
+
+`ProofIgnored` supports unlabeled initialization (`ProofIgnored(items)` / `.init(items)`) and nil, string, array, boolean, and integer literals so `Intent` cases can carry runtime payloads ergonomically (`case loaded(items: ProofIgnored<[Order]> = [])`). Use `ViewModel(machine, onStream: ..., execute: { op in ... })` (and the matching `TestDriver(..., execute:)` initializer) to return payload-carrying intents directly from a single closure while Verity validates at runtime that every returned intent matches a declared outcome.
 
 ## Self-Describing Async Work (`AsyncWork`)
 
@@ -60,10 +62,12 @@ Compose independent child `StateMachine`s into a parent domain with `Compose` an
 
 ## Streaming Work, Debounce & Testable Clock
 
-- **`AsyncWork.stream`**: Long-lived subscriptions (WebSockets, notifications, timers) that emit multiple intents until cancelled — executed via `onStream` in `ViewModel` and bounded in proofs via `maxStreamEmissions(_:)`.
+- **`AsyncWork.stream` (unbounded & finite)**:
+  - Unbounded subscriptions (`AsyncWork.stream(_:emits:)`, e.g., WebSockets, timers, notifications) emit multiple intents until cancelled — bounded in proofs via `maxStreamEmissions(_:)` and never assumed to emit under liveness.
+  - Finite streams (`AsyncWork.stream(_:emits:onComplete:)`, `onSuccess:onFailure:`, `onFinish:`, e.g., SSE replies, chunked uploads) emit zero or more intermediate events and terminate with a declared completion outcome that removes the stream from in-flight work. Terminal outcomes remain enabled even after `maxStreamEmissions`, are treated as fair completions under liveness, and auto-deliver `onComplete`/`onSuccess`/`onFailure` when `onStream` returns or throws unless `sink.finish(with:)` was already called.
 - **`AsyncWork.debounced`**: Waits a `Duration` on `ViewModel`'s `VerityClock` (defaults automatically to `@Service(\.clock)`) and automatically cancels superseded work in its `cancelGroup`.
 - **`TestClock`**: Virtual time for tests. Work started by `ViewModel` runs on another executor, so call `await clock.waitForSleepers()` before `await clock.advance(by:)` to be sure the debounce has reached its sleep.
-- **`AsyncWork.branching`**: Work with several declared outcomes. Proofs explore every outcome; at runtime the `onBranch:` handler you pass to `ViewModel` performs the operation and returns which outcome happened. Without `onBranch:`, multi-outcome work delivers nothing and reports an issue — the runtime never guesses.
+- **`AsyncWork.branching`**: Work with several declared outcomes. Proofs explore every outcome; at runtime either `execute:` or `onBranch:` performs the operation and returns which outcome happened. Without one, multi-outcome work delivers nothing and reports an issue — the runtime never guesses.
 
 ## App Ecosystem (`@Service`, `SharedBox`, `@SharedValue`, Alerts & Instrumentation)
 

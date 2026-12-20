@@ -120,6 +120,91 @@ public final class TestDriver<M: StateMachine> {
                 } else {
                     try? await operationHandler(work.operation)
                 }
+            case .finiteStream(_, let completion):
+                if let onStream {
+                    await onStream(work.operation, sink)
+                    if !Task.isCancelled {
+                        switch completion {
+                        case .complete(let intent), .throwing(let intent, _):
+                            await sink.finish(with: intent)
+                        case .branching(let outcomes):
+                            if outcomes.count == 1, let only = outcomes.first {
+                                await sink.finish(with: only)
+                            }
+                        }
+                    }
+                } else {
+                    switch completion {
+                    case .complete(let intent):
+                        try? await operationHandler(work.operation)
+                        await sink.finish(with: intent)
+                    case .throwing(let onSuccess, let onFailure):
+                        do {
+                            try await operationHandler(work.operation)
+                            await sink.finish(with: onSuccess)
+                        } catch {
+                            await sink.finish(with: onFailure)
+                        }
+                    case .branching(let outcomes):
+                        try? await operationHandler(work.operation)
+                        if outcomes.count == 1, let only = outcomes.first {
+                            await sink.finish(with: only)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Convenience initializer for `StateMachine`s using ``AsyncWork`` where operations return their
+    /// concrete completion `Intent` (such as carrying runtime data inside ``ProofIgnored``).
+    public init<Operation: Hashable & Sendable>(
+        _ machine: M,
+        clock: any VerityClock = ImmediateClock(),
+        exhaustivity: TestExhaustivity = .full,
+        onStream: (@Sendable (Operation, IntentSink<M.Intent>) async throws -> Void)? = nil,
+        execute operationHandler: @escaping @Sendable (Operation) async -> M.Intent?
+    ) where M.Work == AsyncWork<Operation, M.Intent> {
+        self.machine = machine
+        state = machine.initialState
+        self.clock = clock
+        self.exhaustivity = exhaustivity
+        workRunner = { work, sink in
+            switch work.kind {
+            case .run, .throwing, .branching:
+                if let chosen = await operationHandler(work.operation),
+                   work.autoOutcomes.contains(chosen),
+                   !Task.isCancelled {
+                    await sink.finish(with: chosen)
+                }
+            case .stream:
+                if let onStream {
+                    try? await onStream(work.operation, sink)
+                } else if let chosen = await operationHandler(work.operation), !Task.isCancelled {
+                    await sink.finish(with: chosen)
+                }
+            case .finiteStream(_, let completion):
+                if let onStream {
+                    do {
+                        try await onStream(work.operation, sink)
+                        if !Task.isCancelled {
+                            switch completion {
+                            case .complete(let intent), .throwing(let intent, _):
+                                await sink.finish(with: intent)
+                            case .branching(let outcomes):
+                                if outcomes.count == 1, let only = outcomes.first {
+                                    await sink.finish(with: only)
+                                }
+                            }
+                        }
+                    } catch {
+                        if !Task.isCancelled, case .throwing(_, let onFailure) = completion {
+                            await sink.finish(with: onFailure)
+                        }
+                    }
+                } else if let chosen = await operationHandler(work.operation), !Task.isCancelled {
+                    await sink.finish(with: chosen)
+                }
             }
         }
     }

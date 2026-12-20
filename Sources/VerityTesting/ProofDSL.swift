@@ -13,6 +13,8 @@ public enum ProofRule<M: StateMachine>: Sendable {
         maxTimes: Int?
     )
     case onWork(@Sendable (M.Work) -> [M.Intent])
+    case sliceWork(@Sendable (M.Work) -> [M.Intent]?)
+    case sliceTerminalWork(@Sendable (M.Work) -> [M.Intent]?)
     case invariant(Invariant<M.State>)
     case transitionInvariant(TransitionInvariant<M>)
     case liveness(Liveness<M.State>)
@@ -652,11 +654,78 @@ public func onWork<M: StateMachine>(
     .onWork(handler)
 }
 
+/// Partially overrides `StateMachine.outcomes(of:)` for selected work items inside a proof block.
+///
+/// Return `nil` to keep the machine's default outcomes (or an earlier `sliceWork` rule). Multiple
+/// `sliceWork` and `ignoreWork` rules compose cleanly so large `StateMachine`s can be sliced into
+/// focused sub-proofs without boilerplate `default:` branches.
+public func sliceWork<M: StateMachine>(
+    _ handler: @escaping @Sendable (M.Work) -> [M.Intent]?
+) -> ProofRule<M> {
+    .sliceWork(handler)
+}
+
+/// Partially overrides `StateMachine.outcomes(of:)` for `AsyncWork` operations inside a proof block.
+/// Return `nil` to keep the work item's declared outcomes.
+public func sliceWork<M: StateMachine, Operation: Hashable & Sendable>(
+    _ handler: @escaping @Sendable (Operation) -> [M.Intent]?
+) -> ProofRule<M> where M.Work == AsyncWork<Operation, M.Intent> {
+    .sliceWork { work in handler(work.operation) }
+}
+
+/// Partially overrides `StateMachine.terminalOutcomes(of:)` for finite streams inside a proof block.
+/// Return `nil` to keep the stream's default terminal outcomes.
+public func sliceTerminalWork<M: StateMachine>(
+    _ handler: @escaping @Sendable (M.Work) -> [M.Intent]?
+) -> ProofRule<M> {
+    .sliceTerminalWork(handler)
+}
+
+/// Silences matching work items inside a proof block (sets both their outcomes and terminal outcomes
+/// to `[]`), letting focused proofs omit orthogonal background timers or unrelated work.
+public func ignoreWork<M: StateMachine>(
+    where predicate: @escaping @Sendable (M.Work) -> Bool
+) -> ProofGroup<M> {
+    ProofGroup {
+        ProofRule<M>.sliceWork { work in predicate(work) ? [] : nil }
+        ProofRule<M>.sliceTerminalWork { work in predicate(work) ? [] : nil }
+    }
+}
+
+/// Silences matching `AsyncWork` operations inside a proof block (both emissions and terminal outcomes).
+public func ignoreWork<M: StateMachine, Operation: Hashable & Sendable>(
+    where predicate: @escaping @Sendable (Operation) -> Bool
+) -> ProofGroup<M> where M.Work == AsyncWork<Operation, M.Intent> {
+    ProofGroup {
+        ProofRule<M>.sliceWork { work in predicate(work.operation) ? [] : nil }
+        ProofRule<M>.sliceTerminalWork { work in predicate(work.operation) ? [] : nil }
+    }
+}
+
+/// Silences a specific `AsyncWork` operation inside a proof block (e.g. `ignoreWork(.pollHistory)`).
+public func ignoreWork<M: StateMachine, Operation: Hashable & Sendable>(
+    _ operation: Operation
+) -> ProofGroup<M> where M.Work == AsyncWork<Operation, M.Intent> {
+    ignoreWork { $0 == operation }
+}
+
 // MARK: - Composable Option Modifiers
 
 /// Explores non-cooperative background cancellation races where a late completion arrives right as cancel fires.
 public func simulateCancelRaces<M: StateMachine>(_ enabled: Bool = true) -> ProofRule<M> {
     .configureOptions { options in options.allowCancelRaces = enabled }
+}
+
+/// Controls whether external `cancellationIntent(for:)` transitions are explored (enabled by default).
+/// Pass `false` or call `ignoreExternalCancellations()` when slicing a focused sub-proof; the report
+/// notes when external cancellations were excluded.
+public func exploreExternalCancellations<M: StateMachine>(_ enabled: Bool = true) -> ProofRule<M> {
+    .configureOptions { options in options.exploreExternalCancellations = enabled }
+}
+
+/// Excludes external `cancellationIntent(for:)` transitions from this proof slice (noted in the report).
+public func ignoreExternalCancellations<M: StateMachine>() -> ProofRule<M> {
+    exploreExternalCancellations(false)
 }
 
 /// Fails the proof if any declared `Intent` never fired effectively: its precondition was never enabled,
@@ -896,15 +965,23 @@ struct ProofPlan<M: StateMachine>: Sendable {
 
     var actionRules: [ActionRule] = []
     var outcomeOverride: (@Sendable (M.Work) -> [M.Intent])?
+    var terminalOutcomeOverride: (@Sendable (M.Work) -> [M.Intent])?
     var invariants: [Invariant<M.State>] = []
     var transitionInvariants: [TransitionInvariant<M>] = []
     var liveness: [Liveness<M.State>] = []
     var reachability: [ReachabilityExpectation<M.State>] = []
     var options = VerificationOptions()
 
-    init(rules: [ProofRule<M>], baseInvariants: [Invariant<M.State>], baseLiveness: [Liveness<M.State>]) {
+    init(
+        machine: M,
+        rules: [ProofRule<M>],
+        baseInvariants: [Invariant<M.State>],
+        baseLiveness: [Liveness<M.State>]
+    ) {
         invariants = baseInvariants
         liveness = baseLiveness
+        var partialOutcomes: [@Sendable (M.Work) -> [M.Intent]?] = []
+        var partialTerminals: [@Sendable (M.Work) -> [M.Intent]?] = []
         for rule in rules {
             switch rule {
             case .action(let declared, let intents, let cond, let maxTimes):
@@ -913,6 +990,10 @@ struct ProofPlan<M: StateMachine>: Sendable {
                 )
             case .onWork(let handler):
                 outcomeOverride = handler
+            case .sliceWork(let handler):
+                partialOutcomes.append(handler)
+            case .sliceTerminalWork(let handler):
+                partialTerminals.append(handler)
             case .invariant(let inv):
                 invariants.append(inv)
             case .transitionInvariant(let transInv):
@@ -925,6 +1006,29 @@ struct ProofPlan<M: StateMachine>: Sendable {
                 options = opts
             case .configureOptions(let mutate):
                 mutate(&options)
+            }
+        }
+        if !partialOutcomes.isEmpty {
+            let base = outcomeOverride
+            let slices = partialOutcomes
+            outcomeOverride = { work in
+                for slice in slices.reversed() {
+                    if let overridden = slice(work) {
+                        return overridden
+                    }
+                }
+                return base?(work) ?? machine.outcomes(of: work)
+            }
+        }
+        if !partialTerminals.isEmpty {
+            let slices = partialTerminals
+            terminalOutcomeOverride = { work in
+                for slice in slices.reversed() {
+                    if let overridden = slice(work) {
+                        return overridden
+                    }
+                }
+                return machine.terminalOutcomes(of: work)
             }
         }
     }
@@ -943,6 +1047,7 @@ public extension StateMachine {
         @ProofBuilder<Self> _ build: () -> [ProofRule<Self>]
     ) -> VerificationResult<Self> {
         let plan = ProofPlan(
+            machine: self,
             rules: build(),
             baseInvariants: invariants,
             baseLiveness: liveness

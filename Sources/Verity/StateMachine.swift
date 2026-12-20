@@ -113,6 +113,12 @@ public protocol StateMachine: Sendable {
     /// provided automatically when `Work` is ``AsyncWork`` (or any ``SelfDescribingWork``) or `Never`.
     func outcomes(of work: Work) -> [Intent]
 
+    /// Terminal completion intents for finite streaming work (such as SSE or chunked uploads).
+    ///
+    /// Delivering one of these intents finishes and removes the stream from in-flight work.
+    /// Defaults to `[]` (unbounded streams and non-streaming work). Provided automatically for ``AsyncWork``.
+    func terminalOutcomes(of work: Work) -> [Intent]
+
     // MARK: Optional Verification Hooks (or declare rules in `machine.verify { ... }` in tests)
 
     /// User-initiated intents that may occur from `state` during exhaustive verification.
@@ -140,6 +146,10 @@ public extension StateMachine {
 
     func workMetadata(for work: Work) -> WorkMetadata {
         WorkMetadata(describing: work)
+    }
+
+    func terminalOutcomes(of work: Work) -> [Intent] {
+        []
     }
 
     func userIntents(in state: State) -> [Intent] {

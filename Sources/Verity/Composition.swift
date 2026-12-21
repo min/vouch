@@ -1007,4 +1007,89 @@ public extension ExecutableStateMachine {
     ) async -> ParentIntent? {
         await executeOnMainActor(operation).map(transformIntent)
     }
+
+    /// Runs `child`'s delegating `reduce(_:intent:events:)` on `state`, lifting every returned
+    /// `AsyncWork` into this parent's `(Operation, Intent)` domain and returning both the mapped
+    /// work and any emitted child delegate events.
+    func reduceDelegating<Child: ExecutableStateMachine & DelegatingStateMachine>(
+        _ child: Child,
+        state: inout Child.State,
+        intent: Child.Intent,
+        operation transformOperation: (Child.Operation) -> Operation,
+        intent transformIntent: (Child.Intent) -> Intent,
+        cancelGroupPrefix: String? = nil
+    ) -> (work: [Work], delegates: [Child.Delegate]) {
+        child.reduceDelegating(
+            &state,
+            intent: intent,
+            operation: transformOperation,
+            intent: transformIntent,
+            cancelGroupPrefix: cancelGroupPrefix
+        )
+    }
+
+    /// Runs `child`'s delegating `reduce(_:intent:events:)` when `state` is non-`nil`, lifting
+    /// returned `AsyncWork` into this parent's `(Operation, Intent)` domain and returning any
+    /// emitted child delegate events. Returns `([], [])` when `state` is `nil`.
+    func reduceOptionalDelegating<Child: ExecutableStateMachine & DelegatingStateMachine>(
+        _ child: Child,
+        state: inout Child.State?,
+        intent: Child.Intent,
+        operation transformOperation: (Child.Operation) -> Operation,
+        intent transformIntent: (Child.Intent) -> Intent,
+        cancelGroupPrefix: String? = nil
+    ) -> (work: [Work], delegates: [Child.Delegate]) {
+        child.reduceOptionalDelegating(
+            &state,
+            intent: intent,
+            operation: transformOperation,
+            intent: transformIntent,
+            cancelGroupPrefix: cancelGroupPrefix
+        )
+    }
+}
+
+public extension ExecutableStateMachine where Self: DelegatingStateMachine {
+    /// Runs this child's delegating `reduce(_:intent:events:)` on `state`, lifting every returned
+    /// `AsyncWork` into a parent `(ParentOperation, ParentIntent)` domain and returning both the
+    /// mapped work and any emitted delegate events.
+    func reduceDelegating<ParentOperation: Hashable & Sendable, ParentIntent: Hashable & Sendable>(
+        _ state: inout State,
+        intent: Intent,
+        operation transformOperation: (Operation) -> ParentOperation,
+        intent transformIntent: (Intent) -> ParentIntent,
+        cancelGroupPrefix: String? = nil
+    ) -> (work: [AsyncWork<ParentOperation, ParentIntent>], delegates: [Delegate]) {
+        var delegates: [Delegate] = []
+        let mappedWork = reduce(&state, intent: intent, events: &delegates).map { work in
+            work.map(
+                operation: transformOperation,
+                intent: transformIntent,
+                cancelGroupPrefix: cancelGroupPrefix
+            )
+        }
+        return (work: mappedWork, delegates: delegates)
+    }
+
+    /// Runs this child's delegating `reduce(_:intent:events:)` when `state` is non-`nil`, lifting
+    /// returned `AsyncWork` into the parent domain and returning any emitted delegate events.
+    /// Returns `([], [])` when `state` is `nil`.
+    func reduceOptionalDelegating<ParentOperation: Hashable & Sendable, ParentIntent: Hashable & Sendable>(
+        _ state: inout State?,
+        intent: Intent,
+        operation transformOperation: (Operation) -> ParentOperation,
+        intent transformIntent: (Intent) -> ParentIntent,
+        cancelGroupPrefix: String? = nil
+    ) -> (work: [AsyncWork<ParentOperation, ParentIntent>], delegates: [Delegate]) {
+        guard var unwrapped = state else { return ([], []) }
+        let result = reduceDelegating(
+            &unwrapped,
+            intent: intent,
+            operation: transformOperation,
+            intent: transformIntent,
+            cancelGroupPrefix: cancelGroupPrefix
+        )
+        state = unwrapped
+        return result
+    }
 }

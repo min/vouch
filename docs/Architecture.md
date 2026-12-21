@@ -140,6 +140,25 @@ Prefer `Compose` / `ComposedStateMachine` when they fit: they also cancel a dism
 - **Task-locals in work (`WorkContextBridge`)**: Background work starts from the task that called `send`, so it inherits that task's `@TaskLocal` values while still running off the main actor. Values that were only set while the `ViewModel` was created (a `swift-dependencies` scope, a tracing span) are not in effect when a later tap sends an intent. A `WorkContextBridge` carries them over: its `capture` closure runs once when the `ViewModel` or `TestDriver` is created and returns a runner that re-establishes the context around every work task. Set one per scope with `withServices { $0.workContext = bridge }`, or once per process with `WorkContextBridge.registerDefault(_:)`. The runner must call its body exactly once. A default registered after a `ViewModel` exists does not affect that `ViewModel`.
 - **Shared & Persisted State (`SharedBox`, `@SharedValue`)**: Thread-safe reactive shared state (`values: AsyncStream<Value>`) backed by `InMemoryPersistence`, `UserDefaultsPersistence`, or atomic `FilePersistence`, plus `@SharedValue` for embedding in `State` structs with pure value semantics during proofs. A `ViewModel` whose state embeds a box re-notifies its observers when that box changes, whether the write came from its own reducer or from elsewhere.
 - **Alerts & Confirmation Dialogs**: Value-type `AlertState`, `ConfirmationDialogState`, `DialogButton`, and `DialogIntent` with SwiftUI `.verityAlert` / `.verityConfirmationDialog` modifiers.
+
+## Synchronous Delegate Events (`DelegatingStateMachine`)
+
+For one-shot coordinator or parent signals (dismissal, navigation, confirmation callbacks) that do not belong in persistent `State`, conform to `DelegatingStateMachine` and implement `reduce(_:intent:events:)`:
+
+```swift
+struct EditorMachine: ExecutableStateMachine, DelegatingStateMachine {
+    enum Delegate: Equatable, Sendable { case saved(String), cancelled }
+
+    func reduce(_ state: inout State, intent: Intent, events: inout [Delegate]) -> [AsyncWork<Operation, Intent>] {
+        // Mutate state, append synchronous signals to `events`, and return async work as usual.
+    }
+}
+```
+
+- **Zero proof overhead**: `DelegatingStateMachine` satisfies `StateMachine.reduce(_:intent:)` automatically, so `.verify { ... }` proofs work unchanged.
+- **`ViewModel(..., onDelegate:)`**: Commits the new `state` first and then delivers emitted `Delegate` events synchronously on `@MainActor` in emission order.
+- **`TestDriver`**: Automatically captures emitted delegates for any `DelegatingStateMachine` via `driver.delegates`, `driver.takeDelegates()`, `driver.clearDelegates()`, and `try driver.expectDelegates([...])`.
+- **Parent-child composition**: `reduceDelegating` and `reduceOptionalDelegating` lift a delegating child's `AsyncWork` into the parent domain and return `(work:delegates:)` in a single call.
 - **Debug & Profiling Wrappers**: Chain `.printChanges("Feature")` for field-level console diffs or `.signpost()` for `OSSignposter` Instruments intervals on any `StateMachine`.
 
 ## What Observers See

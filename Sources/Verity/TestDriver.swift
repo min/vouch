@@ -54,8 +54,10 @@ public final class TestDriver<M: StateMachine> {
     private let clock: any VerityClock
     private let baseServices: ServiceValues
     private let capturedWorkContext: WorkContextBridge.Runner = ServiceValues.current.workContext.capture()
+    private let delegateCapturingReduce: ((inout M.State, M.Intent) -> (work: [M.Work], delegates: [Any]))?
     private let workRunner: (@Sendable (M.Work, IntentSink<M.Intent>) async -> Void)?
     private let mainActorRunner: (@MainActor (M.Work, IntentSink<M.Intent>) async -> Void)?
+    private var _delegates: [Any] = []
     private var running: [UUID: RunningEntry] = [:]
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
@@ -70,6 +72,7 @@ public final class TestDriver<M: StateMachine> {
         self.clock = clock ?? ServiceValues.current.clock
         baseServices = ServiceValues.current
         self.exhaustivity = exhaustivity
+        delegateCapturingReduce = makeDelegateCapturingReducer(for: machine)
         self.workRunner = workRunner
         mainActorRunner = nil
     }
@@ -88,6 +91,7 @@ public final class TestDriver<M: StateMachine> {
         self.clock = clock ?? ServiceValues.current.clock
         baseServices = ServiceValues.current
         self.exhaustivity = exhaustivity
+        delegateCapturingReduce = makeDelegateCapturingReducer(for: machine)
         let reportIssue = ServiceValues.current.runtimeIssue
         mainActorRunner = nil
         workRunner = { work, sink in
@@ -194,6 +198,7 @@ public final class TestDriver<M: StateMachine> {
         self.clock = clock ?? ServiceValues.current.clock
         baseServices = ServiceValues.current
         self.exhaustivity = exhaustivity
+        delegateCapturingReduce = makeDelegateCapturingReducer(for: machine)
         let runStream: @Sendable (M.Work, StreamCompletion<M.Intent>?, IntentSink<M.Intent>) async
             -> Void = { work, completion, sink in
                 if let onStream {
@@ -411,7 +416,16 @@ public final class TestDriver<M: StateMachine> {
     // MARK: - Internal Helpers
 
     private func applyReduce(_ intent: M.Intent) -> [M.Work] {
-        let spawned = machine.reduce(&state, intent: intent)
+        let spawned: [M.Work]
+        if let delegateCapturingReduce {
+            let result = delegateCapturingReduce(&state, intent)
+            spawned = result.work
+            if !result.delegates.isEmpty {
+                _delegates.append(contentsOf: result.delegates)
+            }
+        } else {
+            spawned = machine.reduce(&state, intent: intent)
+        }
         let toCancel = running.compactMap { id, entry -> UUID? in
             if machine.shouldCancel(entry.work, on: intent, state: state)
                 || shouldCancelByGroup(existing: entry.work, spawned: spawned) {
@@ -617,5 +631,42 @@ public final class TestDriver<M: StateMachine> {
 
         let label = path.isEmpty ? "state" : path
         lines.append("  * \(label): expected \(expStr), got \(actStr)")
+    }
+}
+
+public extension TestDriver where M: DelegatingStateMachine {
+    /// All delegate events emitted so far (oldest first) that have not yet been consumed by
+    /// ``takeDelegates()``, ``clearDelegates()``, or ``expectDelegates(_:)``.
+    var delegates: [M.Delegate] {
+        _delegates.compactMap { $0 as? M.Delegate }
+    }
+
+    /// Returns all accumulated delegate events (oldest first) and clears the buffer.
+    @discardableResult
+    func takeDelegates() -> [M.Delegate] {
+        let taken = delegates
+        _delegates.removeAll()
+        return taken
+    }
+
+    /// Discards all accumulated delegate events without inspecting them.
+    func clearDelegates() {
+        _delegates.removeAll()
+    }
+
+    /// Consumes all accumulated delegate events (as with ``takeDelegates()``) and verifies they
+    /// match `expected` in exact order, throwing ``TestDriverFailure`` on mismatch.
+    ///
+    /// Because the buffer is cleared after checking, consecutive `expectDelegates(_:)` calls
+    /// assert only the new delegate events emitted since the previous check.
+    func expectDelegates(_ expected: [M.Delegate]) throws {
+        let actual = takeDelegates()
+        guard actual != expected else { return }
+        var lines: [String] = []
+        collectDiffs(path: "delegates", expected: expected, actual: actual, depth: 0, into: &lines)
+        let detail = lines.isEmpty
+            ? "  expected: \(expected)\n  actual:   \(actual)"
+            : "  expected: \(expected)\n  actual:   \(actual)\n\(lines.joined(separator: "\n"))"
+        throw TestDriverFailure("Delegate mismatch:\n\(detail)")
     }
 }

@@ -203,6 +203,8 @@ public final class ViewModel<M: StateMachine>: Observable {
 
     private let mainActorRunner: (@MainActor (M.Work, IntentSink<M.Intent>) async -> Void)?
 
+    private var delegatingReduce: ((inout M.State, M.Intent) -> (work: [M.Work], deliver: (@MainActor () -> Void)?))?
+
     private let onInvariantViolation: (@MainActor (String, M.State) -> Void)?
 
     private let clock: any VerityClock
@@ -522,7 +524,16 @@ public final class ViewModel<M: StateMachine>: Observable {
     private func processDispatch(intentID: UUID, intent: M.Intent) -> Bool {
         let previousState = _state
         var nextState = _state
-        let spawnedWork = machine.reduce(&nextState, intent: intent)
+        let spawnedWork: [M.Work]
+        let deliverDelegates: (@MainActor () -> Void)?
+        if let delegatingReduce {
+            let result = delegatingReduce(&nextState, intent)
+            spawnedWork = result.work
+            deliverDelegates = result.deliver
+        } else {
+            spawnedWork = machine.reduce(&nextState, intent: intent)
+            deliverDelegates = nil
+        }
         // Drain box notifications now: every write up to this point is already visible in `nextState`.
         let changedBoxes = sharedBoxChanges(in: nextState)
         // `==` is proof identity: `@ProofIgnored` payloads and box-backed `@SharedValue`s are invisible
@@ -574,6 +585,7 @@ public final class ViewModel<M: StateMachine>: Observable {
         if didChange, !observers.isEmpty || !streamContinuations.isEmpty {
             notifyObservers(nextState, changedBoxes: changedBoxes)
         }
+        deliverDelegates?()
         return !spawnedWork.isEmpty
     }
 
@@ -1035,6 +1047,145 @@ public final class ViewModel<M: StateMachine>: Observable {
         guard let onInvariantViolation else { return }
         for inv in machine.invariants where !inv.check(state) {
             onInvariantViolation(inv.name, state)
+        }
+    }
+}
+
+public extension ViewModel where M: DelegatingStateMachine {
+    /// Creates a `ViewModel` directly from an ``ExecutableStateMachine`` that also conforms to
+    /// ``DelegatingStateMachine``, delivering emitted delegate events synchronously on `@MainActor`
+    /// after each state mutation is committed.
+    convenience init(
+        _ machine: M,
+        clock: (any VerityClock)? = nil,
+        onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
+        onDelegate: @escaping @MainActor (M.Delegate) -> Void
+    ) where M: ExecutableStateMachine {
+        self.init(
+            machine,
+            clock: clock,
+            onInvariantViolation: onInvariantViolation,
+            onMainActor: { op in await machine.executeOnMainActor(op) },
+            onStream: { op, sink in try await machine.stream(op, send: sink) },
+            execute: { op in await machine.execute(op) }
+        )
+        installDelegateHandler(onDelegate)
+    }
+
+    /// Creates a `ViewModel` for a synchronous ``DelegatingStateMachine`` (`Work == Never`),
+    /// delivering emitted delegate events synchronously on `@MainActor` after each state mutation is committed.
+    convenience init(
+        _ machine: M,
+        clock: (any VerityClock)? = nil,
+        onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
+        onDelegate: @escaping @MainActor (M.Delegate) -> Void
+    ) where M.Work == Never {
+        self.init(
+            machine,
+            clock: clock,
+            onInvariantViolation: onInvariantViolation
+        )
+        installDelegateHandler(onDelegate)
+    }
+
+    /// Creates a `ViewModel` for a ``DelegatingStateMachine`` with a single-result async work handler,
+    /// delivering emitted delegate events synchronously on `@MainActor` after each state mutation is committed.
+    convenience init(
+        _ machine: M,
+        clock: (any VerityClock)? = nil,
+        onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
+        onMainActor: (@MainActor (M.Work, IntentSink<M.Intent>) async -> Void)? = nil,
+        onDelegate: @escaping @MainActor (M.Delegate) -> Void,
+        perform workHandler: @escaping @Sendable (M.Work) async -> M.Intent?
+    ) {
+        self.init(
+            machine,
+            clock: clock,
+            onInvariantViolation: onInvariantViolation,
+            onMainActor: onMainActor,
+            perform: workHandler
+        )
+        installDelegateHandler(onDelegate)
+    }
+
+    /// Creates a `ViewModel` for a ``DelegatingStateMachine`` with a streaming work handler,
+    /// delivering emitted delegate events synchronously on `@MainActor` after each state mutation is committed.
+    convenience init(
+        _ machine: M,
+        clock: (any VerityClock)? = nil,
+        onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
+        onMainActor: (@MainActor (M.Work, IntentSink<M.Intent>) async -> Void)? = nil,
+        onDelegate: @escaping @MainActor (M.Delegate) -> Void,
+        stream workHandler: @escaping @Sendable (M.Work, IntentSink<M.Intent>) async -> Void
+    ) {
+        self.init(
+            machine,
+            clock: clock,
+            onInvariantViolation: onInvariantViolation,
+            onMainActor: onMainActor,
+            stream: workHandler
+        )
+        installDelegateHandler(onDelegate)
+    }
+
+    /// Creates a `ViewModel` for a ``DelegatingStateMachine`` using self-describing ``AsyncWork`` (`run:`),
+    /// delivering emitted delegate events synchronously on `@MainActor` after each state mutation is committed.
+    convenience init<Operation: Hashable & Sendable>(
+        _ machine: M,
+        clock: (any VerityClock)? = nil,
+        onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
+        onMainActor: (@MainActor (Operation) async throws -> Void)? = nil,
+        onStream: (@Sendable (Operation, IntentSink<M.Intent>) async -> Void)? = nil,
+        onBranch: (@Sendable (Operation) async -> M.Intent?)? = nil,
+        onDelegate: @escaping @MainActor (M.Delegate) -> Void,
+        run operationHandler: @escaping @Sendable (Operation) async throws -> Void
+    ) where M.Work == AsyncWork<Operation, M.Intent> {
+        self.init(
+            machine,
+            clock: clock,
+            onInvariantViolation: onInvariantViolation,
+            onMainActor: onMainActor,
+            onStream: onStream,
+            onBranch: onBranch,
+            run: operationHandler
+        )
+        installDelegateHandler(onDelegate)
+    }
+
+    /// Creates a `ViewModel` for a ``DelegatingStateMachine`` using self-describing ``AsyncWork`` (`execute:`),
+    /// delivering emitted delegate events synchronously on `@MainActor` after each state mutation is committed.
+    convenience init<Operation: Hashable & Sendable>(
+        _ machine: M,
+        clock: (any VerityClock)? = nil,
+        onInvariantViolation: (@MainActor (String, M.State) -> Void)? = nil,
+        onMainActor: (@MainActor (Operation) async -> M.Intent?)? = nil,
+        onStream: (@Sendable (Operation, IntentSink<M.Intent>) async throws -> Void)? = nil,
+        onDelegate: @escaping @MainActor (M.Delegate) -> Void,
+        execute operationHandler: @escaping @Sendable (Operation) async -> M.Intent?
+    ) where M.Work == AsyncWork<Operation, M.Intent> {
+        self.init(
+            machine,
+            clock: clock,
+            onInvariantViolation: onInvariantViolation,
+            onMainActor: onMainActor,
+            onStream: onStream,
+            execute: operationHandler
+        )
+        installDelegateHandler(onDelegate)
+    }
+
+    private func installDelegateHandler(_ onDelegate: @escaping @MainActor (M.Delegate) -> Void) {
+        let activeMachine = machine
+        delegatingReduce = { state, intent in
+            var events: [M.Delegate] = []
+            let work = activeMachine.reduce(&state, intent: intent, events: &events)
+            guard !events.isEmpty else { return (work, nil) }
+            let emitted = events
+            return (work, {
+                for event in emitted {
+                    onDelegate(event)
+                }
+            })
         }
     }
 }

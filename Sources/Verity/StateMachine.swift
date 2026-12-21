@@ -284,6 +284,10 @@ public protocol ExecutableStateMachine: StateMachine where Work == AsyncWork<Ope
 }
 
 public extension ExecutableStateMachine {
+    func outcomes(of work: AsyncWork<Operation, Intent>) -> [Intent] {
+        work.autoOutcomes
+    }
+
     func execute(_ operation: Operation) async -> Intent? {
         nil
     }

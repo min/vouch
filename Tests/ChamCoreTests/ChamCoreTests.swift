@@ -33,8 +33,10 @@ struct ChamCoreTests {
               /\\ r2.a = 42
               /\\ r2.b = "ok"
               /\\ (CHOOSE n \\in 1..5 : n > 3) = 4
-              /\\ (-7 \\div 2) = -4
-              /\\ (-7 % 2) = 1
+              /\\ ((-7) \\div 2) = -4
+              /\\ ((-7) % 2) = 1
+              /\\ (-7 \\div 2) = -3
+              /\\ (-7 % 2) = -1
         ====
         """
         let module = try TLAParser.parseModule(src)

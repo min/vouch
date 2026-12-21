@@ -315,7 +315,8 @@ public struct TLAParser: Sendable {
             return try .unary(.not, parseExpr(minPrecedence: 14))
         case .minus:
             advance()
-            return try .unary(.negate, parseExpr(minPrecedence: 15))
+            // In TLA+, unary `-` binds looser than `*`, `\div`, `%`, `^` (prec 12–13) and tighter than `+`, `-` (11).
+            return try .unary(.negate, parseExpr(minPrecedence: 12))
         case .kwDomain:
             advance()
             return try .unary(.domain, parseExpr(minPrecedence: 14))
@@ -481,13 +482,15 @@ public struct TLAParser: Sendable {
 
     private mutating func parseLetIn() throws -> TLAExpr {
         try expect(.kwLet)
-        bulletColumns.append(0)
-        defer { bulletColumns.removeLast() }
         var defs: [TLADefinition] = []
-        while current.kind != .kwIn, current.kind != .eof {
-            try defs.append(parseDefinition(isLocal: true))
+        do {
+            bulletColumns.append(0)
+            defer { bulletColumns.removeLast() }
+            while current.kind != .kwIn, current.kind != .eof {
+                try defs.append(parseDefinition(isLocal: true))
+            }
+            try expect(.kwIn, "Expected 'IN' after LET definitions")
         }
-        try expect(.kwIn, "Expected 'IN' after LET definitions")
         let body = try parseExpr()
         return .letIn(definitions: defs, body: body)
     }

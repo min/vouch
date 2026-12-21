@@ -63,7 +63,7 @@ public struct ObservableStateMacro: ExtensionMacro {
         }
 
         let changeDecls = storedProps.map { name in
-            "let changed_\(name) = old.\(name) != new.\(name)"
+            "let changed_\(name) = !Cham.PresentationContext.isUnchanged(old.\(name), new.\(name))"
         }.joined(separator: "\n")
 
         let willSetCalls = storedProps.map { name in

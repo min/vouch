@@ -40,6 +40,46 @@ private struct TrackedMachine: StateMachine {
     }
 }
 
+private struct NestedProfile: Hashable, Sendable {
+    var isLoaded = false
+    @ProofIgnored var avatarName: String = "a"
+}
+
+private struct NestedThemeContainer: Hashable, Sendable {
+    @SharedValue var theme: String
+    init(box: SharedBox<String>) {
+        _theme = SharedValue(box: box)
+    }
+}
+
+@ObservableState
+private struct NestedTrackedState: Hashable, Sendable {
+    var profile = NestedProfile()
+    var appearance: NestedThemeContainer
+    var unrelated = 0
+}
+
+private struct NestedTrackedMachine: StateMachine {
+    typealias State = NestedTrackedState
+    enum Intent: Hashable, Sendable { case changeAvatar(String), changeTheme(String), bumpUnrelated }
+    let box: SharedBox<String>
+    var initialState: State {
+        State(appearance: NestedThemeContainer(box: box))
+    }
+
+    func reduce(_ state: inout State, intent: Intent) -> [Never] {
+        switch intent {
+        case .changeAvatar(let name):
+            state.profile.avatarName = name
+        case .changeTheme(let next):
+            state.appearance.theme = next
+        case .bumpUnrelated:
+            state.unrelated += 1
+        }
+        return []
+    }
+}
+
 @Suite("ChamMacros (@ObservableState)")
 struct ObservableStateMacroTests {
     @Test("@ObservableState emits per-field Observation notifications so unrelated field mutations do not invalidate")
@@ -95,5 +135,39 @@ struct ObservableStateMacroTests {
         #expect(payloadInvalidated.withLock { $0 })
         #expect(observedPayloads == [["row"]])
         token.cancel()
+    }
+
+    @Test("H11: @ObservableState invalidates views when a nested @ProofIgnored or @SharedValue field mutates")
+    @MainActor
+    func nestedProofIgnoredAndSharedValueInvalidateObservers() {
+        let box = SharedBox(wrappedValue: "light")
+        let vm = ViewModel(NestedTrackedMachine(box: box))
+
+        let profileInvalidated = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = vm.profile
+        } onChange: {
+            profileInvalidated.withLock { $0 = true }
+        }
+
+        // Unrelated mutation should not invalidate `profile`.
+        vm.send(.bumpUnrelated)
+        #expect(profileInvalidated.withLock { $0 } == false)
+
+        // Nested `@ProofIgnored` change MUST invalidate `profile`.
+        vm.send(.changeAvatar("b"))
+        #expect(vm.profile.avatarName == "b")
+        #expect(profileInvalidated.withLock { $0 } == true)
+
+        // Nested `@SharedValue` change MUST invalidate `appearance`.
+        let themeInvalidated = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = vm.appearance
+        } onChange: {
+            themeInvalidated.withLock { $0 = true }
+        }
+        vm.send(.changeTheme("dark"))
+        #expect(vm.appearance.theme == "dark")
+        #expect(themeInvalidated.withLock { $0 } == true)
     }
 }

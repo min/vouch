@@ -94,93 +94,12 @@ public final class TestDriver<M: StateMachine> {
         delegateCapturingReduce = makeDelegateCapturingReducer(for: machine)
         let reportIssue = ServiceValues.current.runtimeIssue
         mainActorRunner = nil
-        workRunner = { work, sink in
-            switch work.kind {
-            case .run(let onComplete):
-                try? await operationHandler(work.operation)
-                if !Task.isCancelled {
-                    await sink(onComplete)
-                }
-            case .throwing(let onSuccess, let onFailure):
-                do {
-                    try await operationHandler(work.operation)
-                    if !Task.isCancelled {
-                        await sink(onSuccess)
-                    }
-                } catch {
-                    if !Task.isCancelled {
-                        await sink(onFailure)
-                    }
-                }
-            case .branching(let outcomes):
-                // Mirrors `ViewModel`: `onBranch` chooses the outcome; without it only single-outcome
-                // work can deliver, because there is nothing to choose between.
-                if let onBranch {
-                    if let chosen = await onBranch(work.operation), outcomes.contains(chosen), !Task.isCancelled {
-                        await sink(chosen)
-                    }
-                } else {
-                    try? await operationHandler(work.operation)
-                    if !Task.isCancelled, outcomes.count == 1, let only = outcomes.first {
-                        await sink(only)
-                    }
-                }
-            case .stream, .dynamicStream:
-                if let onStream {
-                    await onStream(work.operation, sink)
-                } else {
-                    try? await operationHandler(work.operation)
-                }
-            case .fireAndForget:
-                try? await operationHandler(work.operation)
-            case .dynamic:
-                if let onBranch {
-                    if let chosen = await onBranch(work.operation), !Task.isCancelled {
-                        await sink.finish(with: chosen)
-                    }
-                } else {
-                    try? await operationHandler(work.operation)
-                    if !Task.isCancelled {
-                        reportIssue(
-                            "Dynamic work \(work.operation) ran with a run: handler and no onBranch: handler, so it "
-                                + "cannot deliver a completion intent; no outcome was delivered."
-                        )
-                    }
-                }
-            case .finiteStream(_, let completion):
-                if let onStream {
-                    await onStream(work.operation, sink)
-                    if !Task.isCancelled {
-                        switch completion {
-                        case .complete(let intent), .throwing(let intent, _):
-                            await sink.finish(with: intent)
-                        case .branching(let outcomes):
-                            if outcomes.count == 1, let only = outcomes.first {
-                                await sink.finish(with: only)
-                            }
-                        }
-                    }
-                } else {
-                    switch completion {
-                    case .complete(let intent):
-                        try? await operationHandler(work.operation)
-                        await sink.finish(with: intent)
-                    case .throwing(let onSuccess, let onFailure):
-                        do {
-                            try await operationHandler(work.operation)
-                            await sink.finish(with: onSuccess)
-                        } catch {
-                            await sink.finish(with: onFailure)
-                        }
-                    case .branching(let outcomes):
-                        try? await operationHandler(work.operation)
-                        if outcomes.count == 1, let only = outcomes.first {
-                            await sink.finish(with: only)
-                        }
-                    }
-                }
-            }
-        }
+        workRunner = AsyncWorkRunner.run(
+            onStream: onStream,
+            onBranch: onBranch,
+            reportIssue: reportIssue,
+            run: operationHandler
+        )
     }
 
     /// Convenience initializer for `StateMachine`s using ``AsyncWork`` where operations return their
@@ -199,82 +118,19 @@ public final class TestDriver<M: StateMachine> {
         baseServices = ServiceValues.current
         self.exhaustivity = exhaustivity
         delegateCapturingReduce = makeDelegateCapturingReducer(for: machine)
-        let runStream: @Sendable (M.Work, StreamCompletion<M.Intent>?, IntentSink<M.Intent>) async
-            -> Void = { work, completion, sink in
-                if let onStream {
-                    do {
-                        try await onStream(work.operation, sink)
-                        guard !Task.isCancelled, !sink.hasFinished, let completion else { return }
-                        switch completion {
-                        case .complete(let intent), .throwing(let intent, _):
-                            await sink.finish(with: intent)
-                        case .branching(let outcomes):
-                            if outcomes.count == 1, let only = outcomes.first {
-                                await sink.finish(with: only)
-                            }
-                        }
-                    } catch {
-                        if !Task.isCancelled, !sink.hasFinished, case .throwing(_, let onFailure)? = completion {
-                            await sink.finish(with: onFailure)
-                        }
-                    }
-                } else if let chosen = await operationHandler(work.operation), !Task.isCancelled {
-                    await sink.finish(with: chosen)
-                }
-            }
         let reportIssue = ServiceValues.current.runtimeIssue
-        workRunner = { work, sink in
-            switch work.kind {
-            case .run, .throwing, .branching:
-                if let chosen = await operationHandler(work.operation), !Task.isCancelled {
-                    if work.autoOutcomes.contains(chosen) {
-                        await sink.finish(with: chosen)
-                    } else {
-                        // Mirrors `ViewModel(execute:)`, which reports the same mismatch at runtime.
-                        reportIssue(
-                            "execute returned \(chosen) for \(work.operation), which is not one of its declared "
-                                + "outcomes \(work.autoOutcomes); it was not delivered."
-                        )
-                    }
-                }
-            case .fireAndForget:
-                _ = await operationHandler(work.operation)
-            case .dynamic:
-                if let chosen = await operationHandler(work.operation), !Task.isCancelled {
-                    await sink.finish(with: chosen)
-                }
-            case .stream, .dynamicStream:
-                await runStream(work, nil, sink)
-            case .finiteStream(_, let completion):
-                await runStream(work, completion, sink)
-            }
-        }
+        workRunner = AsyncWorkRunner.execute(
+            onStream: onStream,
+            reportIssue: reportIssue,
+            execute: operationHandler
+        )
         if let onMainActor {
-            mainActorRunner = { work, sink in
-                switch work.kind {
-                case .run, .throwing, .branching:
-                    if let chosen = await onMainActor(work.operation), !Task.isCancelled {
-                        if work.autoOutcomes.contains(chosen) {
-                            await sink.finish(with: chosen)
-                        } else {
-                            reportIssue(
-                                "execute returned \(chosen) for \(work.operation), which is not one of its "
-                                    + "declared outcomes \(work.autoOutcomes); it was not delivered."
-                            )
-                        }
-                    }
-                case .fireAndForget:
-                    _ = await onMainActor(work.operation)
-                case .dynamic:
-                    if let chosen = await onMainActor(work.operation), !Task.isCancelled {
-                        await sink.finish(with: chosen)
-                    }
-                case .stream, .dynamicStream:
-                    await runStream(work, nil, sink)
-                case .finiteStream(_, let completion):
-                    await runStream(work, completion, sink)
-                }
-            }
+            let onMain = AsyncWorkRunner.execute(
+                onStream: onStream,
+                reportIssue: reportIssue,
+                execute: { operation in await onMainActor(operation) }
+            )
+            mainActorRunner = { work, sink in await onMain(work, sink) }
         } else {
             mainActorRunner = nil
         }
@@ -401,11 +257,16 @@ public final class TestDriver<M: StateMachine> {
                 let spawned = applyReduce(next)
                 launchAll(spawned)
             }
+            _delegates.removeAll()
             return
         }
         if !receivedIntents.isEmpty {
             let pending = receivedIntents.map { "\($0)" }.joined(separator: ", ")
             throw TestDriverFailure("Unasserted received intents remaining at finish(): [\(pending)]")
+        }
+        if !_delegates.isEmpty {
+            let pending = _delegates.map { "\($0)" }.joined(separator: ", ")
+            throw TestDriverFailure("Unasserted delegates remaining at finish(): [\(pending)]")
         }
         if !running.isEmpty {
             let active = inFlightWork.map { "\($0)" }.sorted().joined(separator: ", ")

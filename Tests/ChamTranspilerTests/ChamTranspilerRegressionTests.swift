@@ -523,4 +523,92 @@ struct ChamTranspilerRegressionTests {
         #expect(!plain.tlaSource.contains("Min("))
         #expect(!plain.tlaSource.contains("SwiftDiv"))
     }
+
+    // MARK: - Shadowing, 0-based array indexing, class async rejection, return expressions
+
+    @Test("A local `choose(in:)` named like a stored property writes the chosen value instead of UNCHANGED (C2)")
+    func shadowedChooseLocalWritesState() throws {
+        let spec = """
+        @NoDeadlock
+        struct Dial {
+            var level = 0
+            mutating func set() {
+                let level = choose(in: 0...3)
+                self.level = level
+            }
+            var staysZero: Bool { level == 0 }
+        }
+        """
+        let res = try check(spec)
+        #expect(res.outcome == .failed)
+        #expect(res.counterexample?.steps.last?.state["level"] != .int(0))
+    }
+
+    @Test("Reading `self.prop` resolves the stored property even when a local shadows its name")
+    func selfMemberBypassesLocalShadowing() throws {
+        let spec = """
+        @NoDeadlock
+        struct Counter {
+            var count = 0
+            mutating func bump() {
+                guard count < 2 else { return }
+                let count = 10
+                self.count = self.count + 1
+                assume(count == 10)
+            }
+            var reachesTwo: Bool { count < 2 }
+        }
+        """
+        let res = try check(spec)
+        #expect(res.outcome == .failed)
+        #expect(res.counterexample?.steps.last?.state["count"] == .int(2))
+    }
+
+    @Test("A `class` with `async`/`await` is rejected instead of lowered as atomic (H7)")
+    func classWithAsyncAwaitIsRejected() {
+        let spec = """
+        class Service {
+            var balance = 10
+            func withdraw() async {
+                let cur = balance
+                await yield()
+                balance = cur - 1
+            }
+        }
+        """
+        expectRejected(spec, mentioning: "actor", "async")
+    }
+
+    @Test("Array subscripts use 0-based Swift indexing on both reads and writes (H7)")
+    func arraySubscriptsAreZeroIndexed() throws {
+        let spec = """
+        @NoDeadlock
+        struct Slots {
+            var items: [Int] = [10, 20]
+            mutating func swapFirst() {
+                guard items[0] == 10 else { return }
+                items[0] = items[1]
+            }
+            var firstNeverTwenty: Bool { items[0] != 20 }
+        }
+        """
+        let res = try check(spec)
+        #expect(res.outcome == .failed)
+        #expect(res.counterexample?.steps.last?.state["items"] == .sequence([.int(20), .int(20)]))
+    }
+
+    @Test("An effectful `return` expression in an action is rejected instead of silently dropped (H7)")
+    func effectfulReturnExpressionIsRejected() {
+        let spec = """
+        @NoDeadlock
+        struct Queue {
+            var items: [Int] = [1, 2]
+            mutating func pop() -> Int {
+                guard !items.isEmpty else { return 0 }
+                return items.removeFirst()
+            }
+        }
+        """
+        expectRejected(spec, mentioning: "return", "removeFirst")
+    }
 }

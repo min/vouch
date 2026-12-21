@@ -11,10 +11,12 @@ public struct IntentSink<Intent: Sendable>: Sendable {
     private let _send: @Sendable (Intent) async -> Void
     private let _finish: (@Sendable (Intent) async -> Void)?
     private let finished = Locked(false)
+    let validatesOutcomes: Bool
 
     public init(_ send: @escaping @Sendable (Intent) async -> Void) {
         _send = send
         _finish = nil
+        validatesOutcomes = false
     }
 
     /// Creates a sink for a runtime that hosts a `StateMachine`.
@@ -29,6 +31,17 @@ public struct IntentSink<Intent: Sendable>: Sendable {
     ) {
         _send = send
         _finish = finish
+        validatesOutcomes = false
+    }
+
+    init(
+        validatesOutcomes: Bool,
+        send: @escaping @Sendable (Intent) async -> Void,
+        finish: @escaping @Sendable (Intent) async -> Void
+    ) {
+        _send = send
+        _finish = finish
+        self.validatesOutcomes = validatesOutcomes
     }
 
     /// `true` once ``finish(with:)`` has been invoked on this sink.
@@ -64,6 +77,7 @@ public struct IntentSink<Intent: Sendable>: Sendable {
         _ transform: @escaping @Sendable (ChildIntent) -> Intent
     ) -> IntentSink<ChildIntent> {
         IntentSink<ChildIntent>(
+            validatesOutcomes: validatesOutcomes,
             send: { childIntent in await self(transform(childIntent)) },
             finish: { childIntent in await finish(with: transform(childIntent)) }
         )
@@ -169,8 +183,8 @@ public struct IntentHandle: Hashable {
 /// UIKit (`UIViewController` / `UIView` via `observe`, deduplicated `observe(\.slice)`, `states`),
 /// and AppKit.
 /// - State updates always happen on `@MainActor`.
-/// - Async `Work` executes off `@MainActor` via `Task.detached` by default (configurable via
-/// `StateMachine.executor(for:)`).
+/// - Async `Work` executes off `@MainActor` on Swift's cooperative background thread pool by default
+///   (preserving caller `@TaskLocal`s; configurable via `StateMachine.executor(for:)`).
 /// - Every `send(_:)` returns a cancellable `IntentHandle`, and `cancel(_:)` / `cancel(where:)`
 ///   allow cancelling active intents at any time.
 @MainActor
@@ -194,8 +208,11 @@ public final class ViewModel<M: StateMachine>: Observable {
         let intentID: UUID
         let originIntent: M.Intent
         let work: M.Work
+        let launchOrder: UInt64
         let task: Task<Void, Never>
     }
+
+    private var nextLaunchOrder: UInt64 = 0
 
     private let machine: M
 
@@ -260,7 +277,8 @@ public final class ViewModel<M: StateMachine>: Observable {
 
     private var pendingDispatches: [(intentID: UUID, intent: M.Intent)] = []
 
-    /// Creates a `ViewModel` with a single-result async work handler (runs off `@MainActor` via `Task.detached`).
+    /// Creates a `ViewModel` with a single-result async work handler (runs off `@MainActor` while preserving
+    /// `@TaskLocal`s).
     public init(
         _ machine: M,
         clock: (any ChamClock)? = nil,
@@ -618,9 +636,12 @@ public final class ViewModel<M: StateMachine>: Observable {
     }
 
     /// Cancels all currently running work whose originating intent satisfies `predicate`
-    /// and dispatches `StateMachine.cancellationIntent(for:)` for each distinct cancelled intent.
+    /// and dispatches `StateMachine.cancellationIntent(for:)` for each distinct cancelled intent
+    /// in deterministic launch order.
     public func cancel(where predicate: (M.Intent) -> Bool) {
-        let matched = runningTasks.filter { predicate($0.value.originIntent) }
+        let matched = runningTasks
+            .filter { predicate($0.value.originIntent) }
+            .sorted { $0.value.launchOrder < $1.value.launchOrder }
         guard !matched.isEmpty else { return }
 
         var distinctOrigins: [M.Intent] = []
@@ -852,37 +873,68 @@ public final class ViewModel<M: StateMachine>: Observable {
         guard let runner = workRunner else { return }
         let taskID = UUID()
         let executor = machine.executor(for: work)
+        let metadata = machine.workMetadata(for: work)
+        let declaredOutcomes = machine.outcomes(of: work)
+        let declaredTerminalOutcomes = machine.terminalOutcomes(of: work)
+        let services = baseServices.merging(ServiceValues.current)
+
+        let validateDelivered: @MainActor (M.Intent, Bool) -> Void = { intent, isFinish in
+            guard !metadata.hasUnverifiedOutcomes else { return }
+            if metadata.isStreaming {
+                if isFinish {
+                    let allowed = declaredTerminalOutcomes.isEmpty ? declaredOutcomes : declaredTerminalOutcomes
+                    if !allowed.isEmpty, !allowed.contains(intent) {
+                        services.runtimeIssue(
+                            "Stream work \(work) finished with \(intent), which is not one of its declared "
+                                + "outcomes \(allowed); proofs did not explore this completion."
+                        )
+                    }
+                } else if !declaredOutcomes.isEmpty, !declaredOutcomes.contains(intent) {
+                    services.runtimeIssue(
+                        "Stream work \(work) emitted \(intent), which is not one of its declared "
+                            + "outcomes \(declaredOutcomes); proofs did not explore this emission."
+                    )
+                }
+            } else if !declaredOutcomes.isEmpty, !declaredOutcomes.contains(intent) {
+                services.runtimeIssue(
+                    "Work \(work) delivered \(intent), which is not one of its declared "
+                        + "outcomes \(declaredOutcomes); proofs did not explore this completion."
+                )
+            }
+        }
 
         let sink = IntentSink<M.Intent>(
+            validatesOutcomes: true,
             send: { [weak self] intent in
                 await MainActor.run { [weak self] in
-                    guard let self, self.runningTasks[taskID] != nil else { return }
-                    self.send(intent)
+                    guard let owner = self, owner.runningTasks[taskID] != nil else { return }
+                    validateDelivered(intent, false)
+                    owner.send(intent)
                 }
             },
             finish: { [weak self] intent in
                 await MainActor.run { [weak self] in
                     // Deregister and deliver in one `@MainActor` turn: once the outcome is applied,
                     // `cancel(_:)` can no longer find this work or dispatch its `cancellationIntent`.
-                    guard let self, self.runningTasks.removeValue(forKey: taskID) != nil else { return }
-                    self.refreshInFlightSet()
-                    self.send(intent)
+                    guard let owner = self, owner.runningTasks.removeValue(forKey: taskID) != nil else { return }
+                    owner.refreshInFlightSet()
+                    validateDelivered(intent, true)
+                    owner.send(intent)
                 }
             }
         )
 
         let finish: @Sendable () async -> Void = { [weak self] in
             await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.runningTasks.removeValue(forKey: taskID)
-                self.refreshInFlightSet()
+                guard let owner = self else { return }
+                owner.runningTasks.removeValue(forKey: taskID)
+                owner.refreshInFlightSet()
             }
         }
 
         let task: Task<Void, Never>
-        let debounce = machine.workMetadata(for: work).debounce
+        let debounce = metadata.debounce
         let activeClock = clock
-        let services = baseServices.merging(ServiceValues.current)
         let workContext = capturedWorkContext
         switch executor {
         case .background(let priority):
@@ -936,10 +988,12 @@ public final class ViewModel<M: StateMachine>: Observable {
             }
         }
 
+        nextLaunchOrder += 1
         runningTasks[taskID] = RunningTask(
             intentID: intentID,
             originIntent: originIntent,
             work: work,
+            launchOrder: nextLaunchOrder,
             task: task
         )
         refreshInFlightSet()
@@ -987,6 +1041,9 @@ public final class ViewModel<M: StateMachine>: Observable {
         }
 
         if let fieldObs = M.State.self as? any FieldObservableState.Type {
+            let outerChangedBoxes = PresentationContext.changedBoxes
+            PresentationContext.changedBoxes = changedBoxes
+            defer { PresentationContext.changedBoxes = outerChangedBoxes }
             commitFieldObservable(fieldObs, from: oldState, to: nextState, mutate: applyMutation)
         } else {
             observationRegistrar.withMutation(of: self, keyPath: \.state, applyMutation)

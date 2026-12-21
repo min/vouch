@@ -366,4 +366,159 @@ struct ChamCoreRegressionTests {
         #expect(!text.contains("Minimal counterexample"))
         #expect(text.contains("shortest under the default BFS strategy"))
     }
+
+    // MARK: - Parser, Lexical Scoping, ASSUME, Safety Properties & Type Checking Regressions
+
+    @Test("LET ... IN inside a bulleted list does not swallow following outer bullets (C3)")
+    func letInInsideBulletedListPreservesOuterBullets() throws {
+        let tla = """
+        ---- MODULE LetBullets ----
+        EXTENDS Integers
+        VARIABLES x
+        Init == x = 0
+        Next == \\/ /\\ x = 0
+                   /\\ LET d == 1 IN x' = d
+                \\/ /\\ x = 1
+                   /\\ x' = 2
+        NeverTwo == x < 2
+        ====
+        """
+        let mod = try TLAParser.parseModule(tla)
+        var cfg = TLAConfig()
+        cfg.initName = "Init"
+        cfg.nextName = "Next"
+        cfg.invariants = ["NeverTwo"]
+        cfg.checkDeadlock = false
+        let res = try TLAModelChecker(module: mod, config: cfg).check()
+        #expect(!res.passed)
+        #expect(res.counterexample?.propertyName == "NeverTwo")
+        #expect(res.counterexample?.steps.last?.state["x"] == .int(2))
+    }
+
+    @Test("Caller quantifier variables do not override a called operator's LET binding (H8)")
+    func lexicalScopingOfOperatorLetBindings() throws {
+        let tla = """
+        ---- MODULE LetScope ----
+        EXTENDS Integers
+        VARIABLE x
+        Op(a) == LET y == a + 1 IN y
+        Init == x = 0
+        Next == x' = x
+        Check ==
+          /\\ (\\E y \\in {10} : Op(1) = 2)
+          /\\ (\\E y \\in {10} : LET y == 2 IN y = 2)
+          /\\ (LET y == 2 IN \\E y \\in {10} : y = 10)
+          /\\ (\\E k \\in {1} : LET AddK(a) == a + k IN \\E k \\in {100} : AddK(2) = 3)
+        ====
+        """
+        let mod = try TLAParser.parseModule(tla)
+        let eval = try TLAEvaluator(module: mod)
+        let env = eval.env(for: TLAState(["x": .int(0)]))
+        #expect(try eval.evalBool(.identifier("Check"), in: env))
+    }
+
+    @Test("A false ASSUME fails model checking instead of passing silently (H9)")
+    func falseAssumeIsRejected() throws {
+        let tla = """
+        ---- MODULE BadAssume ----
+        EXTENDS Integers
+        CONSTANT N
+        ASSUME N > 5
+        VARIABLE x
+        Init == x = 0
+        Next == x' = x
+        ====
+        """
+        let mod = try TLAParser.parseModule(tla)
+        var cfg = TLAConfig()
+        cfg.initName = "Init"
+        cfg.nextName = "Next"
+        cfg.constants["N"] = .value(.int(2))
+        #expect(throws: TLAEvalError.self) {
+            _ = try TLAModelChecker(module: mod, config: cfg).check()
+        }
+    }
+
+    @Test("[]P and [][A]_v under PROPERTY are checked on CONSTRAINT-excluded states and under --no-liveness (H10)")
+    func safetyPropertiesUnderPropertyCheckedAlways() throws {
+        let tla = """
+        ---- MODULE PropSafety ----
+        EXTENDS Integers
+        VARIABLE x
+        Init == x = 0
+        Next == x' = x + 1
+        Bound == x <= 2
+        StayBounded == [](x <= 2)
+        NoBigJump == [][x' - x <= 0]_x
+        ====
+        """
+        let mod = try TLAParser.parseModule(tla)
+
+        var cfgState = TLAConfig()
+        cfgState.initName = "Init"
+        cfgState.nextName = "Next"
+        cfgState.constraints = ["Bound"]
+        cfgState.properties = ["StayBounded"]
+        cfgState.checkDeadlock = false
+        let resState = try TLAModelChecker(
+            module: mod,
+            config: cfgState,
+            options: ModelCheckOptions(checkDeadlock: false, checkLiveness: false)
+        ).check()
+        #expect(!resState.passed)
+        #expect(resState.counterexample?.kind == .invariant)
+        #expect(resState.counterexample?.propertyName == "StayBounded")
+        #expect(resState.counterexample?.steps.last?.state["x"] == .int(3))
+
+        var cfgAction = TLAConfig()
+        cfgAction.initName = "Init"
+        cfgAction.nextName = "Next"
+        cfgAction.constraints = ["Bound"]
+        cfgAction.properties = ["NoBigJump"]
+        cfgAction.checkDeadlock = false
+        let resAction = try TLAModelChecker(
+            module: mod,
+            config: cfgAction,
+            options: ModelCheckOptions(checkDeadlock: false, checkLiveness: false)
+        ).check()
+        #expect(!resAction.passed)
+        #expect(resAction.counterexample?.kind == .transition)
+        #expect(resAction.counterexample?.propertyName == "NoBigJump")
+    }
+
+    @Test("Comparing a set with a sequence throws a type error, and integer overflow throws instead of trapping")
+    func setSequenceMismatchAndOverflowErrors() throws {
+        let tla = """
+        ---- MODULE Errors ----
+        EXTENDS Integers
+        VARIABLE x
+        Init == x = 0
+        Next == x' = x
+        SetVsSeq == {1} = <<1>>
+        BigPow == 2 ^ 63
+        ====
+        """
+        let mod = try TLAParser.parseModule(tla)
+        let eval = try TLAEvaluator(module: mod)
+        let env = eval.env(for: TLAState(["x": .int(0)]))
+        #expect(throws: TLAEvalError.self) {
+            _ = try eval.evalBool(.identifier("SetVsSeq"), in: env)
+        }
+        #expect(throws: TLAEvalError.self) {
+            _ = try eval.eval(.identifier("BigPow"), in: env)
+        }
+    }
+
+    @Test("ConfigParser rejects malformed CONSTANT entries like `N <- 3`")
+    func malformedConstantArrowIsRejected() {
+        let cfg = """
+        INIT Init
+        NEXT Next
+        CONSTANTS
+            N <- 3
+        """
+        #expect(throws: TLAConfigParseError.self) {
+            _ = try TLAConfigParser.parse(cfg)
+        }
+    }
 }

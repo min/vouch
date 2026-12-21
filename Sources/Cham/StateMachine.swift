@@ -4,7 +4,7 @@ import Foundation
 
 /// Where a `StateMachine`'s `Work` should execute at runtime in `ViewModel`.
 public enum Executor: Sendable, Hashable {
-    /// Runs off `@MainActor` on Swift's cooperative background thread pool via `Task.detached`,
+    /// Runs off `@MainActor` on Swift's cooperative background thread pool while preserving caller `@TaskLocal`s,
     /// keeping expensive CPU or I/O work from blocking SwiftUI / UIKit rendering.
     case background(priority: TaskPriority? = nil)
     /// Runs on `@MainActor` (for lightweight UI-bound work such as focus, haptics, or animations).

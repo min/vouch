@@ -42,13 +42,13 @@ A `StateMachine` represents each event as an `Intent`. Its reducer, `reduce(_:in
 
 ## Installation
 
-Cham 0.2.0 uses Swift 6.0 and supports iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, and later versions.
+Cham 0.3.0 uses Swift 6.0 and supports iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, and later versions.
 
-Add `https://github.com/min/cham.git` in Xcode or use these entries in `Package.swift`. The package is pre-1.0, so the example limits updates to the 0.2.x series.
+Add `https://github.com/min/cham.git` in Xcode or use these entries in `Package.swift`. The package is pre-1.0, so the example limits updates to the 0.3.x series.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/min/cham.git", .upToNextMinor(from: "0.2.0")),
+    .package(url: "https://github.com/min/cham.git", .upToNextMinor(from: "0.3.0")),
 ],
 targets: [
     .target(
@@ -66,6 +66,8 @@ targets: [
 ```
 
 `Cham` and `ChamTesting` have no third-party dependencies. SwiftPM still resolves `swift-syntax` when you add the package because it powers the compiler plugin for the optional `ChamMacros` product.
+
+> **Migrating from Verity 0.2.0:** `0.3.0` is the first release under the `Cham` name (`Verity` → `Cham`, `VerityTesting` → `ChamTesting`, `VerityMacros` → `ChamMacros`, `VerityTCA` → `ChamTCA`, and `verity` CLI → `cham`). Tag `0.2.0` remains unchanged for existing `Verity` checkouts.
 
 ## Walkthrough
 

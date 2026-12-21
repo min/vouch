@@ -262,6 +262,11 @@ struct ChamCoreCoverageTests {
         cfg.constants["CMod"] = .modelValue("m1")
         cfg.constants["CSet"] = .modelValueSet(["a", "b"])
         cfg.constants["CExpr"] = .expr(.binary(.add, .int(1), .int(2)))
+        // Unassigned CONSTANT must fail loudly like TLC
+        #expect(throws: TLAEvalError.self) {
+            _ = try TLAEvaluator(module: mod, config: cfg)
+        }
+        cfg.constants["CDefault"] = .modelValue("CDefault")
         let evaluator = try TLAEvaluator(module: mod, config: cfg)
 
         let inits = try evaluator.enumerateInitialStates(initExpr: .identifier("Init"))
@@ -363,6 +368,7 @@ struct ChamCoreCoverageTests {
         Bound == x <= 3
         BadInit == x > 0
         AlwaysSmall == [](x <= 3)
+        AlwaysWithinNext == [](x <= 4)
         AlwaysFail == [](x < 2)
         InitPred == x = 1
         ====
@@ -373,7 +379,7 @@ struct ChamCoreCoverageTests {
         cfgConstraint.initName = "Init"
         cfgConstraint.nextName = "Next"
         cfgConstraint.constraints = ["Bound"]
-        cfgConstraint.properties = ["AlwaysSmall"]
+        cfgConstraint.properties = ["AlwaysWithinNext"]
         cfgConstraint.checkDeadlock = false
         let resConstraint = try TLAModelChecker(
             module: mod,
@@ -382,6 +388,19 @@ struct ChamCoreCoverageTests {
         ).check()
         #expect(resConstraint.passed)
         #expect(resConstraint.statistics.distinctStates == 4)
+
+        // Like TLC, `[]P` under PROPERTY is checked on CONSTRAINT-excluded successors too.
+        var cfgExcludedProp = cfgConstraint
+        cfgExcludedProp.properties = ["AlwaysSmall"]
+        let resExcludedProp = try TLAModelChecker(
+            module: mod,
+            config: cfgExcludedProp,
+            options: ModelCheckOptions(maxStates: 100, checkDeadlock: false, strategy: .dfs)
+        ).check()
+        #expect(!resExcludedProp.passed)
+        #expect(resExcludedProp.counterexample?.kind == .invariant)
+        #expect(resExcludedProp.counterexample?.propertyName == "AlwaysSmall")
+        #expect(resExcludedProp.counterexample?.steps.last?.state["x"] == .int(4))
 
         // State limit hit + Diagnostics text + JSON + coverage
         var cfgLimit = TLAConfig()

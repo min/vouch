@@ -47,7 +47,8 @@ This is checked, not assumed. `ConformanceTests` drives `ViewModel`, `StateMachi
 - **Testing.** Work identifiers come from TCA's `\.uuid` dependency and debounce sleeps on `\.continuousClock`, so an exhaustive `TestStore` works with `$0.uuid = .incrementing` and a `TestClock`.
 - **Cancel identifiers are global in TCA.** Two live stores that both use `.incrementing` UUIDs would cancel each other's work. Use it in `TestStore`s only.
 - **Contract violations** (a handler returning an undeclared outcome, or none) are reported through TCA's `reportIssue`: a runtime warning in Xcode and a failure in tests.
-- **Not covered:** Cham's own composition, navigation and `@SharedValue` helpers are not bridged. Compose with TCA's tools on the TCA side. An existing TCA reducer cannot be proved by Cham, because its effects do not declare their outcomes.
+- **External cancellations.** If a parent TCA reducer or task cancels a `StateMachineFeature` effect directly (outside `.cancel(_:)` / `.cancelAllWork`), the adapter deregisters the cancelled `inFlight` entry and dispatches the machine's `cancellationIntent(for:)` if declared.
+- **Not covered:** Cham's own composition, navigation, `@SharedValue`, and `DelegatingStateMachine` delegate callbacks are not bridged (delegates returned by `reduceDelegating` are not forwarded). Compose and handle parent callbacks with TCA's tools on the TCA side. An existing TCA reducer cannot be proved by Cham, because its effects do not declare their outcomes.
 
 ## Installing
 

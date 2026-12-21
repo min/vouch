@@ -8,7 +8,7 @@ Import `ChamTesting` in your test targets only. Call `machine.verify { ... }` us
 
 A result reports `passed` only when the declared model was explored completely. If `maxStates`, `maxDepth`, or `maxInFlightWork` cut the exploration short, the run fails with ``VerificationResult/boundsHit`` describing what was reached; declare `allowBoundedExploration()` to accept a bounded check instead (liveness is then reported as not checked). `maxStreamEmissions` is a modelling bound: reaching it is noted in the report but does not fail the run.
 
-Liveness assumes only that in-flight, non-streaming work eventually completes. User intents, cancellations, and stream emissions are never assumed to happen. Use `simulateSilentCancellation()` if your app calls `ViewModel.cancelAllWork()` or cancels intents that have no `cancellationIntent`.
+Liveness assumes only that in-flight non-streaming work and finite stream terminal outcomes eventually complete unless cancelled. User intents, cancellations, and mid-stream emissions are never assumed to happen. Use `simulateSilentCancellation()` if your app calls `ViewModel.cancelAllWork()` or cancels intents that have no `cancellationIntent`.
 
 ## Topics
 

@@ -226,8 +226,17 @@ public struct SwiftToTLATranspiler: Sendable {
         }
 
         // Check if any actor method is async with await suspension points
-        let asyncMethods =
-            isActor ? decl.funcs.filter { $0.isAsync && !isInvariantFunc($0) && !isLivenessFunc($0) } : []
+        let actionFuncs = decl.funcs.filter { !isInvariantFunc($0) && !isLivenessFunc($0) }
+        if !isActor {
+            if let asyncMethod = actionFuncs.first(where: { $0.isAsync || ActorSplitter.containsAwait($0.body) }) {
+                throw SwiftTranspileError(
+                    "\(decl.kind.rawValue) '\(decl.name)' defines async method '\(asyncMethod.name)' "
+                        + "(line \(asyncMethod.location.line)), which cannot be modeled as a single atomic step. "
+                        + "Declare '\(decl.name)' as an 'actor' so interleavings across suspension points are checked."
+                )
+            }
+        }
+        let asyncMethods = isActor ? actionFuncs.filter(\.isAsync) : []
         let usesConcurrency = isActor && !asyncMethods.isEmpty
 
         var splitMethods: [SplitActorMethod] = []
@@ -650,20 +659,28 @@ public struct SwiftToTLATranspiler: Sendable {
                 case .varDecl(let name, _, let rawValue):
                     // In a non-suspending context (struct / top-level spec) a top-level `await` is sequential.
                     let valExpr = stripAwait(rawValue)
-                    if let domain = try extractChooseDomain(valExpr, env: env, ctx: ctx) {
+                    if let domain = try extractChooseDomain(valExpr, env: env, stateEnv: path.stateEnv, ctx: ctx) {
                         var copy = path
-                        copy.choices.append((name: name, domain: domain))
-                        copy.localEnv[name] = .identifier(name)
+                        let shadows = ctx.stateVars.contains(name)
+                            || ctx.constNames.contains(name)
+                            || copy.choices.contains { $0.name == name }
+                        let binderName = shadows ? "_choice_\(name)_\(copy.choices.count + 1)" : name
+                        copy.choices.append((name: binderName, domain: domain))
+                        copy.localEnv[name] = .identifier(binderName)
                         if ctx.persistedLocals.contains(name) {
                             let base = copy.stateEnv["local_\(name)"] ?? .identifier("local_\(name)")
                             copy.stateEnv["local_\(name)"] = .except(
                                 base: base,
-                                updates: [TLAExceptUpdate(path: [.index([.identifier("t")])], value: .identifier(name))]
+                                updates: [
+                                    TLAExceptUpdate(
+                                        path: [.index([.identifier("t")])], value: .identifier(binderName)
+                                    ),
+                                ]
                             )
                         }
                         nextPaths.append(copy)
                     } else {
-                        let lowered = try ctx.lowerExpr(valExpr, env: env)
+                        let lowered = try ctx.lowerExpr(valExpr, env: env, stateEnv: path.stateEnv)
                         var copy = path
                         copy.localEnv[name] = lowered
                         if ctx.persistedLocals.contains(name) {
@@ -680,18 +697,18 @@ public struct SwiftToTLATranspiler: Sendable {
                     let valExpr = stripAwait(rawValue)
                     var copy = path
                     let rhsExpr: TLAExpr
-                    if let domain = try extractChooseDomain(valExpr, env: env, ctx: ctx) {
+                    if let domain = try extractChooseDomain(valExpr, env: env, stateEnv: path.stateEnv, ctx: ctx) {
                         let fresh = "__choice_\(copy.choices.count + 1)"
                         copy.choices.append((name: fresh, domain: domain))
                         rhsExpr = .identifier(fresh)
                     } else {
-                        rhsExpr = try ctx.lowerExpr(valExpr, env: env)
+                        rhsExpr = try ctx.lowerExpr(valExpr, env: env, stateEnv: path.stateEnv)
                     }
                     try applyAssignment(target: target, op: op, rhs: rhsExpr, path: &copy, env: env, ctx: ctx)
                     nextPaths.append(copy)
 
                 case .guard(let cond, let elseBody):
-                    let c = try ctx.lowerExpr(cond, env: env)
+                    let c = try ctx.lowerExpr(cond, env: env, stateEnv: path.stateEnv)
                     var okPath = path
                     okPath.guards.append(c)
                     nextPaths.append(okPath)
@@ -702,6 +719,13 @@ public struct SwiftToTLATranspiler: Sendable {
                     let onlyReturn = elseBody.allSatisfy { stmt in
                         if case .return = stmt { return true }
                         return false
+                    }
+                    if onlyReturn {
+                        for elseStmt in elseBody {
+                            if case .return(.some(let retExpr)) = elseStmt {
+                                try validateActionReturn(retExpr, env: env, stateEnv: path.stateEnv, ctx: ctx)
+                            }
+                        }
                     }
                     if !(onlyReturn && startsCall && isUnmodified(path, ctx: ctx)) {
                         var elsePath = path
@@ -717,7 +741,7 @@ public struct SwiftToTLATranspiler: Sendable {
                     }
 
                 case .if(let cond, let thenBody, let elseBody):
-                    let c = try ctx.lowerExpr(cond, env: env)
+                    let c = try ctx.lowerExpr(cond, env: env, stateEnv: path.stateEnv)
                     var thenPath = path
                     thenPath.guards.append(c)
                     try nextPaths.append(contentsOf: executeStatements(
@@ -741,7 +765,7 @@ public struct SwiftToTLATranspiler: Sendable {
                     }
 
                 case .switch(let subject, let cases):
-                    let subjExpr = try ctx.lowerExpr(subject, env: env)
+                    let subjExpr = try ctx.lowerExpr(subject, env: env, stateEnv: path.stateEnv)
                     var priorConds: [TLAExpr] = []
                     for c in cases {
                         var casePath = path
@@ -751,7 +775,7 @@ public struct SwiftToTLATranspiler: Sendable {
                             }
                         } else {
                             let matchConds = try c.patterns.map { pat -> TLAExpr in
-                                try .binary(.eq, subjExpr, ctx.lowerExpr(pat, env: env))
+                                try .binary(.eq, subjExpr, ctx.lowerExpr(pat, env: env, stateEnv: path.stateEnv))
                             }
                             let armCond = matchConds.count == 1 ? matchConds[0] : .disj(matchConds)
                             casePath.guards.append(armCond)
@@ -775,7 +799,10 @@ public struct SwiftToTLATranspiler: Sendable {
                         ))
                     }
 
-                case .return:
+                case .return(let expr):
+                    if let expr {
+                        try validateActionReturn(expr, env: env, stateEnv: path.stateEnv, ctx: ctx)
+                    }
                     var copy = path
                     copy.returned = true
                     nextPaths.append(copy)
@@ -803,6 +830,22 @@ public struct SwiftToTLATranspiler: Sendable {
         return current
     }
 
+    private func validateActionReturn(
+        _ expr: SwiftExpr,
+        env: [String: TLAExpr],
+        stateEnv: [String: TLAExpr],
+        ctx: LoweringContext
+    ) throws {
+        do {
+            _ = try ctx.lowerExpr(expr, env: env, stateEnv: stateEnv)
+        } catch let error as SwiftTranspileError {
+            throw SwiftTranspileError(
+                "Unsupported return expression `return \(SwiftASTWalk.describe(expr))`: \(error.message). "
+                    + "Extract any mutation into its own statement before `return`."
+            )
+        }
+    }
+
     private func applyAssignment(
         target: SwiftExpr,
         op: SwiftAssignOp,
@@ -815,7 +858,7 @@ public struct SwiftToTLATranspiler: Sendable {
         case .identifier(let name):
             let currentExpr = env[name] ?? .identifier(name)
             let updated = combineAssign(op: op, lhs: currentExpr, rhs: rhs)
-            if ctx.stateVars.contains(name) {
+            if path.localEnv[name] == nil, ctx.stateVars.contains(name) {
                 path.stateEnv[name] = updated
             } else {
                 path.localEnv[name] = updated
@@ -829,14 +872,32 @@ public struct SwiftToTLATranspiler: Sendable {
             }
 
         case .member(.identifier("self"), let prop):
-            try applyAssignment(target: .identifier(prop), op: op, rhs: rhs, path: &path, env: env, ctx: ctx)
+            guard ctx.stateVars.contains(prop) else {
+                throw SwiftTranspileError("Unknown stored property 'self.\(prop)'")
+            }
+            let currentExpr = path.stateEnv[prop] ?? .identifier(prop)
+            path.stateEnv[prop] = combineAssign(op: op, lhs: currentExpr, rhs: rhs)
 
         case .subscriptAccess(let baseExpr, let idxExpr):
-            guard case .identifier(let name) = baseExpr else {
+            let name: String
+            let isExplicitSelf: Bool
+            switch baseExpr {
+            case .identifier(let n):
+                name = n
+                isExplicitSelf = false
+            case .member(.identifier("self"), let prop):
+                name = prop
+                isExplicitSelf = true
+            default:
                 throw SwiftTranspileError("Subscript assignment only supported on variable identifiers")
             }
-            let keyExpr = try ctx.lowerExpr(idxExpr, env: env)
-            let curBase = env[name] ?? .identifier(name)
+            let isStateTarget = isExplicitSelf || (path.localEnv[name] == nil && ctx.stateVars.contains(name))
+            let rawKeyExpr = try ctx.lowerExpr(idxExpr, env: env, stateEnv: path.stateEnv)
+            let curBase = isStateTarget
+                ? (path.stateEnv[name] ?? .identifier(name))
+                : (env[name] ?? .identifier(name))
+            let isSequence = ctx.collectionKind(of: baseExpr) == .sequence
+            let keyExpr = isSequence ? ctx.shiftSequenceIndex(rawKeyExpr) : rawKeyExpr
             let newVal: TLAExpr
             if op == .assign {
                 newVal = rhs
@@ -844,12 +905,17 @@ public struct SwiftToTLATranspiler: Sendable {
                 let curElem = TLAExpr.index(curBase, [keyExpr])
                 newVal = combineAssign(op: op, lhs: curElem, rhs: rhs)
             }
-            // Use `(k :> v) @@ dict` so inserting a new dictionary key works cleanly as well as updating!
-            let merged = TLAExpr.binary(.mergeFunc, .binary(.mapTo, keyExpr, newVal), curBase)
-            if ctx.stateVars.contains(name) {
-                path.stateEnv[name] = merged
+            let updatedCollection: TLAExpr = if isSequence {
+                // Keep TLA+ sequences as sequences (and check 1..Len bounds) via EXCEPT.
+                .except(base: curBase, updates: [TLAExceptUpdate(path: [.index([keyExpr])], value: newVal)])
             } else {
-                path.localEnv[name] = merged
+                // Use `(k :> v) @@ dict` so inserting a new dictionary key works cleanly as well as updating.
+                .binary(.mergeFunc, .binary(.mapTo, keyExpr, newVal), curBase)
+            }
+            if isStateTarget {
+                path.stateEnv[name] = updatedCollection
+            } else {
+                path.localEnv[name] = updatedCollection
             }
 
         default:
@@ -876,20 +942,23 @@ public struct SwiftToTLATranspiler: Sendable {
 
         // `assume(cond)`
         if case .identifier("assume") = callee, let first = args.first {
-            try path.guards.append(ctx.lowerExpr(first.value, env: env))
+            try path.guards.append(ctx.lowerExpr(first.value, env: env, stateEnv: path.stateEnv))
             return true
         }
 
         // `varName.append(x)`, `varName.insert(x)`, `varName.remove(x)`, `varName.removeFirst()`, `varName.toggle()`
         // (optionally spelled `self.varName.…`)
         guard case .member(let receiver, let method) = callee else { return false }
-        let receiverName: String? = switch receiver {
-        case .identifier(let name): name
-        case .member(.identifier("self"), let name): name
+        let receiverTarget: (name: String, isExplicitSelf: Bool)? = switch receiver {
+        case .identifier(let name): (name, false)
+        case .member(.identifier("self"), let name): (name, true)
         default: nil
         }
-        if let varName = receiverName, ctx.stateVars.contains(varName) {
-            let cur = env[varName] ?? .identifier(varName)
+        if let target = receiverTarget,
+           ctx.stateVars.contains(target.name),
+           target.isExplicitSelf || path.localEnv[target.name] == nil {
+            let varName = target.name
+            let cur = path.stateEnv[varName] ?? .identifier(varName)
             switch method {
             case "toggle":
                 guard args.isEmpty else { return false }
@@ -897,7 +966,7 @@ public struct SwiftToTLATranspiler: Sendable {
                 return true
             case "append":
                 guard let arg = args.first else { return false }
-                let val = try ctx.lowerExpr(arg.value, env: env)
+                let val = try ctx.lowerExpr(arg.value, env: env, stateEnv: path.stateEnv)
                 path.stateEnv[varName] = .apply(.identifier("Append"), [cur, val])
                 return true
             case "removeFirst":
@@ -906,12 +975,12 @@ public struct SwiftToTLATranspiler: Sendable {
                 return true
             case "insert":
                 guard let arg = args.first else { return false }
-                let val = try ctx.lowerExpr(arg.value, env: env)
+                let val = try ctx.lowerExpr(arg.value, env: env, stateEnv: path.stateEnv)
                 path.stateEnv[varName] = .binary(.cup, cur, .setLiteral([val]))
                 return true
             case "remove":
                 guard let arg = args.first else { return false }
-                let val = try ctx.lowerExpr(arg.value, env: env)
+                let val = try ctx.lowerExpr(arg.value, env: env, stateEnv: path.stateEnv)
                 path.stateEnv[varName] = .binary(.setMinus, cur, .setLiteral([val]))
                 return true
             default:
@@ -924,6 +993,7 @@ public struct SwiftToTLATranspiler: Sendable {
     private func extractChooseDomain(
         _ expr: SwiftExpr,
         env: [String: TLAExpr],
+        stateEnv: [String: TLAExpr],
         ctx: LoweringContext
     ) throws -> TLAExpr? {
         guard case .call(let callee, let args, _) = stripAwait(expr) else { return nil }
@@ -933,7 +1003,7 @@ public struct SwiftToTLATranspiler: Sendable {
         default: false
         }
         guard isChoose, let first = args.first else { return nil }
-        return try ctx.lowerExpr(first.value, env: env)
+        return try ctx.lowerExpr(first.value, env: env, stateEnv: stateEnv)
     }
 
     private func mergedEnv(_ path: SymbolicPath) -> [String: TLAExpr] {
@@ -1053,12 +1123,21 @@ private struct LoweringContext {
 
     func collectionKind(of expr: SwiftExpr) -> CollectionKind? {
         switch expr {
-        case .identifier(let name): collectionKinds[name]
-        case .member(.identifier("self"), let name): collectionKinds[name]
-        case .array: .sequence
-        case .dictionary: .dictionary
-        case .call(.identifier("Set"), _, _): .set
-        default: nil
+        case .identifier(let name):
+            collectionKinds[name]
+        case .member(.identifier("self"), let name):
+            collectionKinds[name]
+        case .array:
+            .sequence
+        case .dictionary:
+            .dictionary
+        case .call(.identifier("Set"), _, _):
+            .set
+        case .call(.member(_, let method), _, _)
+            where ["union", "intersection", "subtracting"].contains(method):
+            .set
+        default:
+            nil
         }
     }
 
@@ -1078,7 +1157,15 @@ private struct LoweringContext {
         return dict
     }
 
-    func lowerExpr(_ expr: SwiftExpr, env: [String: TLAExpr]) throws -> TLAExpr {
+    /// Converts a 0-based Swift array index to a 1-based TLA+ sequence index.
+    func shiftSequenceIndex(_ idx: TLAExpr) -> TLAExpr {
+        if case .int(let n) = idx {
+            return .int(n + 1)
+        }
+        return .binary(.add, idx, .int(1))
+    }
+
+    func lowerExpr(_ expr: SwiftExpr, env: [String: TLAExpr], stateEnv: [String: TLAExpr]? = nil) throws -> TLAExpr {
         switch expr {
         case .bool(let b): return .bool(b)
 
@@ -1095,23 +1182,24 @@ private struct LoweringContext {
             return .identifier(name)
 
         case .array(let elems):
-            return try .tuple(elems.map { try lowerExpr($0, env: env) })
+            return try .tuple(elems.map { try lowerExpr($0, env: env, stateEnv: stateEnv) })
 
         case .dictionary(let pairs):
             var acc: TLAExpr?
             for entry in pairs {
                 let mapped = try TLAExpr.binary(
-                    .mapTo, lowerExpr(entry.key, env: env), lowerExpr(entry.value, env: env)
+                    .mapTo, lowerExpr(entry.key, env: env, stateEnv: stateEnv),
+                    lowerExpr(entry.value, env: env, stateEnv: stateEnv)
                 )
                 acc = acc.map { .binary(.mergeFunc, $0, mapped) } ?? mapped
             }
             return acc ?? .tuple([])
 
         case .tuple(let elems):
-            return try .tuple(elems.map { try lowerExpr($0, env: env) })
+            return try .tuple(elems.map { try lowerExpr($0, env: env, stateEnv: stateEnv) })
 
         case .unary(let op, let operand):
-            let sub = try lowerExpr(operand, env: env)
+            let sub = try lowerExpr(operand, env: env, stateEnv: stateEnv)
             switch op {
             case "!": return .unary(.not, sub)
             case "-": return .unary(.negate, sub)
@@ -1119,8 +1207,8 @@ private struct LoweringContext {
             }
 
         case .binary(let op, let lhs, let rhs):
-            let l = try lowerExpr(lhs, env: env)
-            let r = try lowerExpr(rhs, env: env)
+            let l = try lowerExpr(lhs, env: env, stateEnv: stateEnv)
+            let r = try lowerExpr(rhs, env: env, stateEnv: stateEnv)
             switch op {
             case "&&": return .binary(.and, l, r)
             case "||": return .binary(.or, l, r)
@@ -1143,21 +1231,21 @@ private struct LoweringContext {
 
         case .ternary(let c, let t, let e):
             return try .ifThenElse(
-                condition: lowerExpr(c, env: env),
-                thenBranch: lowerExpr(t, env: env),
-                elseBranch: lowerExpr(e, env: env)
+                condition: lowerExpr(c, env: env, stateEnv: stateEnv),
+                thenBranch: lowerExpr(t, env: env, stateEnv: stateEnv),
+                elseBranch: lowerExpr(e, env: env, stateEnv: stateEnv)
             )
 
         case .member(let base, let member):
-            // `self.foo` -> `foo`
+            // `self.foo` always resolves against stored properties (never shadowed by a local named `foo`).
             if case .identifier("self") = base {
-                return env[member] ?? .identifier(member)
+                return (stateEnv ?? env)[member] ?? .identifier(member)
             }
             // `EnumType.caseName` -> `"caseName"`
             if enumCases.contains(member) {
                 return .string(member)
             }
-            let b = try lowerExpr(base, env: env)
+            let b = try lowerExpr(base, env: env, stateEnv: stateEnv)
             let kind = collectionKind(of: base)
             switch member {
             case "count":
@@ -1181,10 +1269,13 @@ private struct LoweringContext {
             }
 
         case .subscriptAccess(let base, let idx):
-            return try .index(lowerExpr(base, env: env), [lowerExpr(idx, env: env)])
+            let loweredBase = try lowerExpr(base, env: env, stateEnv: stateEnv)
+            let rawIdx = try lowerExpr(idx, env: env, stateEnv: stateEnv)
+            let loweredIdx = collectionKind(of: base) == .sequence ? shiftSequenceIndex(rawIdx) : rawIdx
+            return .index(loweredBase, [loweredIdx])
 
         case .call(let callee, let args, let trailing):
-            return try lowerCall(callee: callee, args: args, trailing: trailing, env: env)
+            return try lowerCall(callee: callee, args: args, trailing: trailing, env: env, stateEnv: stateEnv)
 
         case .awaitExpr(let inner):
             // Lowering this as a plain call would make the surrounding code atomic and hide every interleaving.
@@ -1202,15 +1293,16 @@ private struct LoweringContext {
         callee: SwiftExpr,
         args: [SwiftCallArg],
         trailing: SwiftClosure?,
-        env: [String: TLAExpr]
+        env: [String: TLAExpr],
+        stateEnv: [String: TLAExpr]?
     ) throws -> TLAExpr {
         // Set([...]) constructor
         if case .identifier("Set") = callee {
             if args.isEmpty { return .setLiteral([]) }
             if case .array(let elems) = args[0].value {
-                return try .setLiteral(elems.map { try lowerExpr($0, env: env) })
+                return try .setLiteral(elems.map { try lowerExpr($0, env: env, stateEnv: stateEnv) })
             }
-            return try lowerExpr(args[0].value, env: env)
+            return try lowerExpr(args[0].value, env: env, stateEnv: stateEnv)
         }
 
         // Temporal & logical helpers
@@ -1218,54 +1310,66 @@ private struct LoweringContext {
             switch name {
             case "always":
                 guard let a = args.first else { throw SwiftTranspileError("always() requires 1 argument") }
-                return try .unary(.always, lowerExpr(a.value, env: env))
+                return try .unary(.always, lowerExpr(a.value, env: env, stateEnv: stateEnv))
             case "eventually":
                 guard let a = args.first else { throw SwiftTranspileError("eventually() requires 1 argument") }
-                return try .unary(.eventually, lowerExpr(a.value, env: env))
+                return try .unary(.eventually, lowerExpr(a.value, env: env, stateEnv: stateEnv))
             case "alwaysEventually":
                 guard let a = args.first else { throw SwiftTranspileError("alwaysEventually() requires 1 argument") }
-                return try .unary(.always, .unary(.eventually, lowerExpr(a.value, env: env)))
+                return try .unary(.always, .unary(.eventually, lowerExpr(a.value, env: env, stateEnv: stateEnv)))
             case "eventuallyAlways":
                 guard let a = args.first else { throw SwiftTranspileError("eventuallyAlways() requires 1 argument") }
-                return try .unary(.eventually, .unary(.always, lowerExpr(a.value, env: env)))
+                return try .unary(.eventually, .unary(.always, lowerExpr(a.value, env: env, stateEnv: stateEnv)))
             case "leadsTo":
                 guard args.count == 2 else { throw SwiftTranspileError("leadsTo(p, q) requires 2 arguments") }
-                return try .binary(.leadsTo, lowerExpr(args[0].value, env: env), lowerExpr(args[1].value, env: env))
+                return try .binary(
+                    .leadsTo, lowerExpr(args[0].value, env: env, stateEnv: stateEnv),
+                    lowerExpr(args[1].value, env: env, stateEnv: stateEnv)
+                )
             case "implies":
                 guard args.count == 2 else { throw SwiftTranspileError("implies(p, q) requires 2 arguments") }
-                return try .binary(.implies, lowerExpr(args[0].value, env: env), lowerExpr(args[1].value, env: env))
+                return try .binary(
+                    .implies, lowerExpr(args[0].value, env: env, stateEnv: stateEnv),
+                    lowerExpr(args[1].value, env: env, stateEnv: stateEnv)
+                )
             case "forall", "exists":
                 guard let domArg = args.first, let closure = trailing else {
                     throw SwiftTranspileError("\(name)(in: dom) { x in ... } requires a domain and closure")
                 }
                 let varName = closure.params.first ?? "x"
-                let dom = try lowerExpr(domArg.value, env: env)
+                let dom = try lowerExpr(domArg.value, env: env, stateEnv: stateEnv)
                 var subEnv = env
                 subEnv[varName] = .identifier(varName)
                 guard let bodyExpr = extractClosureExpr(closure) else {
                     throw SwiftTranspileError("\(name) closure must contain a boolean expression")
                 }
-                let body = try lowerExpr(bodyExpr, env: subEnv)
+                let body = try lowerExpr(bodyExpr, env: subEnv, stateEnv: stateEnv)
                 let bound = [TLAQuantifierBound(names: [varName], domain: dom)]
                 return name == "forall" ? .forall(bounds: bound, body: body) : .exists(bounds: bound, body: body)
             case "min":
                 guard args.count == 2 else { throw SwiftTranspileError("min() requires 2 arguments") }
                 return try .apply(
                     .identifier("Min"),
-                    [lowerExpr(args[0].value, env: env), lowerExpr(args[1].value, env: env)]
+                    [
+                        lowerExpr(args[0].value, env: env, stateEnv: stateEnv),
+                        lowerExpr(args[1].value, env: env, stateEnv: stateEnv),
+                    ]
                 )
             case "max":
                 guard args.count == 2 else { throw SwiftTranspileError("max() requires 2 arguments") }
                 return try .apply(
                     .identifier("Max"),
-                    [lowerExpr(args[0].value, env: env), lowerExpr(args[1].value, env: env)]
+                    [
+                        lowerExpr(args[0].value, env: env, stateEnv: stateEnv),
+                        lowerExpr(args[1].value, env: env, stateEnv: stateEnv),
+                    ]
                 )
             case "len", "count":
                 guard let a = args.first else { throw SwiftTranspileError("\(name)() requires 1 argument") }
-                return try .apply(.identifier("Len"), [lowerExpr(a.value, env: env)])
+                return try .apply(.identifier("Len"), [lowerExpr(a.value, env: env, stateEnv: stateEnv)])
             case "cardinality":
                 guard let a = args.first else { throw SwiftTranspileError("cardinality() requires 1 argument") }
-                return try .apply(.identifier("Cardinality"), [lowerExpr(a.value, env: env)])
+                return try .apply(.identifier("Cardinality"), [lowerExpr(a.value, env: env, stateEnv: stateEnv)])
             default:
                 // TLA+ standard-module operators may be called directly; any other function has no definition in
                 // the generated module (helpers cannot be declared in the Swift subset).
@@ -1275,18 +1379,18 @@ private struct LoweringContext {
                             + "Inline the computation, or model the result with `choose(in: <domain>)`."
                     )
                 }
-                let loweredArgs = try args.map { try lowerExpr($0.value, env: env) }
+                let loweredArgs = try args.map { try lowerExpr($0.value, env: env, stateEnv: stateEnv) }
                 return .apply(.identifier(name), loweredArgs)
             }
         }
 
         // Member calls: `set.contains(x)`, `set.union(other)`, `set.intersection(other)`, `set.subtracting(other)`
         if case .member(let base, let method) = callee {
-            let b = try lowerExpr(base, env: env)
+            let b = try lowerExpr(base, env: env, stateEnv: stateEnv)
             switch method {
             case "contains":
                 guard let a = args.first else { throw SwiftTranspileError("contains() requires 1 argument") }
-                let needle = try lowerExpr(a.value, env: env)
+                let needle = try lowerExpr(a.value, env: env, stateEnv: stateEnv)
                 if collectionKind(of: base) == .sequence {
                     // Array membership: some index holds the element
                     return .exists(
@@ -1297,16 +1401,16 @@ private struct LoweringContext {
                 return .binary(.in, needle, b)
             case "union":
                 guard let a = args.first else { throw SwiftTranspileError("union() requires 1 argument") }
-                return try .binary(.cup, b, lowerExpr(a.value, env: env))
+                return try .binary(.cup, b, lowerExpr(a.value, env: env, stateEnv: stateEnv))
             case "intersection":
                 guard let a = args.first else { throw SwiftTranspileError("intersection() requires 1 argument") }
-                return try .binary(.cap, b, lowerExpr(a.value, env: env))
+                return try .binary(.cap, b, lowerExpr(a.value, env: env, stateEnv: stateEnv))
             case "subtracting":
                 guard let a = args.first else { throw SwiftTranspileError("subtracting() requires 1 argument") }
-                return try .binary(.setMinus, b, lowerExpr(a.value, env: env))
+                return try .binary(.setMinus, b, lowerExpr(a.value, env: env, stateEnv: stateEnv))
             case "isSubset":
                 guard let a = args.first else { throw SwiftTranspileError("isSubset(of:) requires 1 argument") }
-                return try .binary(.subseteq, b, lowerExpr(a.value, env: env))
+                return try .binary(.subseteq, b, lowerExpr(a.value, env: env, stateEnv: stateEnv))
             default:
                 throw SwiftTranspileError("Unsupported method call '.\(method)()'")
             }

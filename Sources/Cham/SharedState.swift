@@ -207,10 +207,19 @@ public final class SharedBox<Value: Equatable & Sendable>: Sendable {
 ///   while preserving value-based `Hashable`/`Equatable`. Every live `ViewModel` whose `State` embeds the
 ///   box notifies its `observe` / `states` / SwiftUI observers when the box changes, whether the write came
 ///   from its own reducer, another feature, or a background work handler.
+package protocol SharedValueProtocol {
+    var hasLiveBox: Bool { get }
+}
+
 @propertyWrapper
-public struct SharedValue<Value: Hashable & Sendable>: Hashable, Sendable, CustomStringConvertible {
+public struct SharedValue<Value: Hashable & Sendable>: Hashable, Sendable, CustomStringConvertible,
+    SharedValueProtocol {
     private var snapshot: Value
     private let box: SharedBox<Value>?
+
+    package var hasLiveBox: Bool {
+        box != nil
+    }
 
     public init(wrappedValue: Value) {
         snapshot = wrappedValue

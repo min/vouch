@@ -138,13 +138,13 @@ A proof calls your machine's own `reduce` on every state the feature can reach. 
 | Work completes | For each in-flight item and each outcome it declares | Removes one instance of the item and calls `reduce` with that outcome |
 | Fire-and-forget work finishes | For each in-flight non-stream item that declares no outcomes | Removes it; state is unchanged |
 | Stream emits | For each in-flight stream, up to `maxStreamEmissions` | Calls `reduce` with the emission; the stream stays in flight |
-| Intent cancelled | The machine declares a `cancellationIntent` for an in-flight origin | Drops that origin's work and dispatches the cancellation intent |
+| Intent cancelled | The machine declares a `cancellationIntent` for an in-flight origin | Drops any non-empty subset of that origin's work (modelling both `handle.cancel()` and `cancel(intent)`) and dispatches the cancellation intent |
 | Cancel race | `simulateCancelRaces()` | As above, but the cancelled work's result is also delivered late, once |
-| Silent cancel | `simulateSilentCancellation()` | Drops work with no intent dispatched, as `cancelAllWork()` does |
+| Silent cancel | `simulateSilentCancellation()` | Drops work with no intent dispatched, as `handle.cancel()` (without `cancellationIntent`) or `cancelAllWork()` does |
 
 **Checks.** State invariants are evaluated on every generated state and transition invariants on every edge, before deduplication. Once the graph is complete, liveness rules are checked by looking for dead ends and cycles that never satisfy the property.
 
-**Fairness.** A cycle is only a liveness counterexample if it is fair. Ordinary work that stays in flight around the whole cycle is assumed to complete eventually, so such a cycle is dismissed. Streams and work with no declared outcomes carry no such assumption: a stream may stay silent forever, so a liveness rule that needs it to emit fails.
+**Fairness.** A cycle is only a liveness counterexample if it is fair. Non-streaming work and finite stream terminal outcomes that stay in flight around the whole cycle without completing or being cancelled are assumed to complete eventually, so such a cycle is dismissed; work that is cancelled and replaced around the cycle (for example via `cancelsPrevious`) is not starved and remains a real livelock. Unbounded streams and mid-stream emissions carry no fairness assumption: an unbounded stream may stay silent forever, so a liveness rule that needs it to emit fails.
 
 **Keeping the state space finite.** An intent that spawns work and can fire without limit makes the bag grow forever. Give such intents a guard (`.unless(\.isLoading)`) or a budget (`.upTo(n)`). The same goes for counters and for `NavigationPathState`, whose element IDs are never reused: bound `.push`.
 

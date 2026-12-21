@@ -377,6 +377,19 @@ struct DelegatingStateMachineTests {
         #expect(driver.delegates.isEmpty)
     }
 
+    @Test("TestDriver.finish() fails in .full exhaustivity mode if unasserted delegates remain")
+    @MainActor
+    func driverFinishFailsOnUnassertedDelegates() async throws {
+        let driver = TestDriver(SyncDelegatingMachine())
+        try await driver.send(.multiEmit) { $0.count = 10 }
+
+        await #expect(throws: TestDriverFailure.self) {
+            try await driver.finish()
+        }
+        driver.clearDelegates()
+        try await driver.finish()
+    }
+
     @Test("ViewModel delivers delegates synchronously on MainActor after state is committed")
     @MainActor
     func viewModelExecutableOnDelegateObservesCommittedState() async {

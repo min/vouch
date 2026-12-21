@@ -43,7 +43,13 @@
             navigationItem.searchController = search
 
             let refresh = UIRefreshControl()
-            refresh.addAction(UIAction { [weak self] _ in self?.viewModel.send(.refresh) }, for: .valueChanged)
+            refresh.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                viewModel.send(.refresh)
+                if !viewModel.isRefreshing {
+                    refreshControl?.endRefreshing()
+                }
+            }, for: .valueChanged)
             refreshControl = refresh
 
             statusLabel.textAlignment = .center

@@ -115,13 +115,19 @@ public struct TLAConfigParser: Sendable {
 
     private static func parseConstantAssignment(_ text: String, line: Int) throws -> (String, TLAConstantValue) {
         guard let eqIdx = text.firstIndex(of: "=") else {
-            // Bare model value declaration `c` means `c = c`
+            // Bare model value declaration `c` means `c = c`; reject malformed forms like `N <- 3`.
             let name = text.trimmingCharacters(in: .whitespaces)
+            guard isModelValueIdent(name) else {
+                throw TLAConfigParseError(
+                    message: "Invalid CONSTANT entry '\(text)' (expected 'Name = Value' or bare model value)",
+                    line: line
+                )
+            }
             return (name, .modelValue(name))
         }
         let name = String(text[..<eqIdx]).trimmingCharacters(in: .whitespaces)
         let rhs = String(text[text.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty, !rhs.isEmpty else {
+        guard isModelValueIdent(name), !rhs.isEmpty else {
             throw TLAConfigParseError(message: "Invalid CONSTANT assignment '\(text)'", line: line)
         }
         // Check for set of model values `{m1, m2}`

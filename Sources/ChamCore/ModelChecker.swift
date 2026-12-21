@@ -267,6 +267,11 @@ public struct TLAModelChecker: Sendable {
     public func check() throws -> ModelCheckResult {
         let startTime = Date()
         let evaluator = try TLAEvaluator(module: module, config: config)
+        for (idx, assumption) in module.assumptions.enumerated() {
+            if try !evaluator.evalBool(assumption, in: evaluator.baseEnv) {
+                throw TLAEvalError("ASSUME #\(idx + 1) evaluated to FALSE")
+            }
+        }
         let resolved = try resolveSpec(evaluator: evaluator)
 
         var graph = StateGraph()
@@ -275,12 +280,29 @@ public struct TLAModelChecker: Sendable {
             throw TLAEvalError("Init predicate produced zero initial states")
         }
 
-        // Resolve invariant & constraint expressions
-        let invariants: [(String, TLAExpr)] = try config.invariants.map { name in
+        // Resolve invariant, safety-property, liveness-property & constraint expressions.
+        // Like TLC, `[]P` (for a state predicate P) and `[][A]_v` under PROPERTY are safety properties:
+        // they are checked on every generated state/transition (including CONSTRAINT-excluded successors)
+        // and are never skipped by `--no-liveness`.
+        var invariants: [(String, TLAExpr)] = try config.invariants.map { name in
             guard let def = module.definition(named: name) else {
                 throw TLAEvalError("Invariant '\(name)' is not defined in module '\(module.name)'")
             }
             return (name, def.body)
+        }
+        var actionProperties: [(String, TLAExpr)] = []
+        var livenessProperties: [(String, TLAExpr)] = []
+        for propName in config.properties {
+            guard let def = module.definition(named: propName) else {
+                throw TLAEvalError("Temporal property '\(propName)' is not defined in module '\(module.name)'")
+            }
+            classifyProperty(
+                name: propName,
+                expr: def.body,
+                stateInvariants: &invariants,
+                actionProperties: &actionProperties,
+                livenessProperties: &livenessProperties
+            )
         }
         let constraints: [TLAExpr] = try config.constraints.map { name in
             guard let def = module.definition(named: name) else {
@@ -337,7 +359,7 @@ public struct TLAModelChecker: Sendable {
         // re-expanded when a shorter path is found, otherwise states within the bound are silently skipped.
         let trackMinDepth = options.strategy == .dfs && options.maxDepth != nil
         var expandedIds: Set<Int> = []
-        let needFullGraph = options.checkLiveness && !config.properties.isEmpty
+        let needFullGraph = options.checkLiveness && !livenessProperties.isEmpty
         var actionHits: [String: Int] = [:]
         // Seed known top-level action names from `Next` disjuncts so dead (0-hit) actions are detected
         for declared in extractDeclaredActionNames(from: resolved.nextExpr) {
@@ -380,6 +402,26 @@ public struct TLAModelChecker: Sendable {
             }
 
             for t in transitions {
+                if !isReexpansion,
+                   let violated = try checkActionProperties(
+                       from: currentState,
+                       to: t.nextState,
+                       properties: actionProperties,
+                       evaluator: evaluator
+                   ) {
+                    var trace = graph.reconstructTrace(to: currentId)
+                    trace.append(TraceStep(stepIndex: trace.count, action: t.action, state: t.nextState))
+                    return ModelCheckResult(
+                        passed: false,
+                        counterexample: Counterexample(kind: .transition, propertyName: violated, steps: trace),
+                        statistics: makeStats(
+                            graph: graph, transitions: transitionsExplored,
+                            maxDepth: max(maxDepthReached, curDepth + 1), start: startTime, hitLimit: false
+                        ),
+                        coverage: makeCoverage(actionHits: actionHits, totalTransitions: transitionsExplored)
+                    )
+                }
+
                 guard try satisfiesConstraints(t.nextState, constraints: constraints, evaluator: evaluator) else {
                     // Like TLC, a successor that violates a state CONSTRAINT is not explored further, but invariants
                     // are still checked on it: the constraint bounds the search, it does not excuse a violation.
@@ -468,11 +510,8 @@ public struct TLAModelChecker: Sendable {
                 graph: graph,
                 fairness: resolved.fairness
             )
-            for propName in config.properties {
-                guard let def = module.definition(named: propName) else {
-                    throw TLAEvalError("Temporal property '\(propName)' is not defined in module '\(module.name)'")
-                }
-                if let ce = try livenessChecker.check(propertyName: propName, propertyExpr: def.body) {
+            for (propName, propExpr) in livenessProperties {
+                if let ce = try livenessChecker.check(propertyName: propName, propertyExpr: propExpr) {
                     return ModelCheckResult(
                         passed: false,
                         counterexample: ce,
@@ -521,6 +560,152 @@ public struct TLAModelChecker: Sendable {
             }
         }
         return nil
+    }
+
+    private func checkActionProperties(
+        from current: TLAState,
+        to next: TLAState,
+        properties: [(String, TLAExpr)],
+        evaluator: TLAEvaluator
+    ) throws -> String? {
+        guard !properties.isEmpty else { return nil }
+        let e = evaluator.env(for: current, next: next)
+        for (name, expr) in properties {
+            if try !evaluator.evalBool(expr, in: e) {
+                return name
+            }
+        }
+        return nil
+    }
+
+    /// Splits a `PROPERTY` formula into state invariants (`[]P`), action safety properties (`[][A]_v`),
+    /// and remaining temporal/liveness formulas so safety properties are enforced on every generated
+    /// state and transition (including `CONSTRAINT`-excluded successors and `--no-liveness` runs).
+    private func classifyProperty(
+        name: String,
+        expr: TLAExpr,
+        stateInvariants: inout [(String, TLAExpr)],
+        actionProperties: inout [(String, TLAExpr)],
+        livenessProperties: inout [(String, TLAExpr)]
+    ) {
+        let expanded = expandZeroArgDefinition(expr)
+        switch expanded {
+        case .conj(let items):
+            for item in items {
+                classifyProperty(
+                    name: name,
+                    expr: item,
+                    stateInvariants: &stateInvariants,
+                    actionProperties: &actionProperties,
+                    livenessProperties: &livenessProperties
+                )
+            }
+        case .binary(.and, let l, let r):
+            classifyProperty(
+                name: name,
+                expr: l,
+                stateInvariants: &stateInvariants,
+                actionProperties: &actionProperties,
+                livenessProperties: &livenessProperties
+            )
+            classifyProperty(
+                name: name,
+                expr: r,
+                stateInvariants: &stateInvariants,
+                actionProperties: &actionProperties,
+                livenessProperties: &livenessProperties
+            )
+        case .unary(.always, .stutterAction):
+            if case .unary(.always, let step) = expanded {
+                actionProperties.append((name, step))
+            }
+        case .unary(.always, let inner):
+            let innerExpanded = expandZeroArgDefinition(inner)
+            var visited: Set<String> = []
+            if !containsTemporalOrPrime(innerExpanded, visited: &visited) {
+                stateInvariants.append((name, innerExpanded))
+            } else {
+                livenessProperties.append((name, expanded))
+            }
+        default:
+            livenessProperties.append((name, expanded))
+        }
+    }
+
+    private func expandZeroArgDefinition(_ expr: TLAExpr) -> TLAExpr {
+        var current = expr
+        var seen: Set<String> = []
+        while case .identifier(let name) = current,
+              seen.insert(name).inserted,
+              let def = module.definition(named: name),
+              def.params.isEmpty {
+            current = def.body
+        }
+        return current
+    }
+
+    private func containsTemporalOrPrime(_ expr: TLAExpr, visited: inout Set<String>) -> Bool {
+        switch expr {
+        case .bool, .int, .string, .at:
+            return false
+        case .primed, .unchanged, .stutterAction, .angleAction, .weakFairness, .strongFairness:
+            return true
+        case .identifier(let name):
+            if visited.insert(name).inserted, let def = module.definition(named: name), def.params.isEmpty {
+                return containsTemporalOrPrime(def.body, visited: &visited)
+            }
+            return false
+        case .unary(let op, let operand):
+            if op == .always || op == .eventually { return true }
+            return containsTemporalOrPrime(operand, visited: &visited)
+        case .binary(let op, let lhs, let rhs):
+            if op == .leadsTo { return true }
+            return containsTemporalOrPrime(lhs, visited: &visited) || containsTemporalOrPrime(rhs, visited: &visited)
+        case .conj(let items), .disj(let items), .setLiteral(let items), .tuple(let items):
+            return items.contains { containsTemporalOrPrime($0, visited: &visited) }
+        case .setFilter(_, let dom, let pred):
+            return containsTemporalOrPrime(dom, visited: &visited) || containsTemporalOrPrime(pred, visited: &visited)
+        case .setMap(let body, let bounds), .forall(let bounds, let body), .exists(let bounds, let body),
+             .funcLiteral(let bounds, let body):
+            return bounds.contains { containsTemporalOrPrime($0.domain, visited: &visited) }
+                || containsTemporalOrPrime(body, visited: &visited)
+        case .recordLiteral(let fields), .recordSet(let fields):
+            return fields.contains { containsTemporalOrPrime($0.expr, visited: &visited) }
+        case .funcSet(let d, let c):
+            return containsTemporalOrPrime(d, visited: &visited) || containsTemporalOrPrime(c, visited: &visited)
+        case .apply(let op, let args):
+            return containsTemporalOrPrime(op, visited: &visited)
+                || args.contains { containsTemporalOrPrime($0, visited: &visited) }
+        case .index(let base, let idxs):
+            return containsTemporalOrPrime(base, visited: &visited)
+                || idxs.contains { containsTemporalOrPrime($0, visited: &visited) }
+        case .field(let base, _):
+            return containsTemporalOrPrime(base, visited: &visited)
+        case .except(let base, let updates):
+            return containsTemporalOrPrime(base, visited: &visited) || updates.contains { u in
+                containsTemporalOrPrime(u.value, visited: &visited) || u.path.contains { elem in
+                    if case .index(let exprs) = elem {
+                        return exprs.contains { containsTemporalOrPrime($0, visited: &visited) }
+                    }
+                    return false
+                }
+            }
+        case .ifThenElse(let c, let t, let e):
+            return containsTemporalOrPrime(c, visited: &visited)
+                || containsTemporalOrPrime(t, visited: &visited)
+                || containsTemporalOrPrime(e, visited: &visited)
+        case .case(let arms, let other):
+            return arms.contains { arm in
+                containsTemporalOrPrime(arm.condition, visited: &visited)
+                    || containsTemporalOrPrime(arm.body, visited: &visited)
+            } || (other.map { containsTemporalOrPrime($0, visited: &visited) } ?? false)
+        case .letIn(let defs, let body):
+            return defs.contains { containsTemporalOrPrime($0.body, visited: &visited) }
+                || containsTemporalOrPrime(body, visited: &visited)
+        case .choose(_, let dom, let pred):
+            return (dom.map { containsTemporalOrPrime($0, visited: &visited) } ?? false)
+                || containsTemporalOrPrime(pred, visited: &visited)
+        }
     }
 
     private func makeStats(

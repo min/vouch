@@ -105,6 +105,11 @@ public struct IfPresent<
                 return inv.check(childState)
             }
         }
+        let liftedLiveness: [Liveness<ParentState>] = liftOptionalLiveness(
+            child.liveness, prefix: prefix
+        ) { parentState in
+            parentState[keyPath: statePath]
+        }
 
         component = StateMachineComponent(
             reduce: { parentState, parentIntent in
@@ -131,7 +136,7 @@ public struct IfPresent<
             },
             outcomes: { _ in [] },
             invariants: liftedInvariants,
-            liveness: [],
+            liveness: liftedLiveness,
             proofKeyContribution: (prefix, { parentState in
                 AnyProofKey(parentState[keyPath: statePath].map { child.proofKey(for: $0) })
             })
@@ -246,6 +251,11 @@ public struct IfCase<
                 return inv.check(childState)
             }
         }
+        let liftedLiveness: [Liveness<ParentState>] = liftOptionalLiveness(
+            child.liveness, prefix: prefix
+        ) { parentState in
+            parentState[keyPath: enumPath].flatMap(stateLens.extract)
+        }
         let namespace = "\(prefix)[\(enumPath)]"
 
         component = StateMachineComponent(
@@ -295,7 +305,7 @@ public struct IfCase<
                 return child.terminalOutcomes(of: childWork).map(intentLens.embed)
             },
             invariants: liftedInvariants,
-            liveness: [],
+            liveness: liftedLiveness,
             proofKeyContribution: (prefix, { parentState in
                 AnyProofKey(
                     parentState[keyPath: enumPath]
@@ -338,6 +348,11 @@ public struct ForEachChild<
             Invariant("\(prefix).\(inv.name)") { parentState in
                 parentState[keyPath: listPath].allSatisfy { element in inv.check(element) }
             }
+        }
+        let liftedLiveness: [Liveness<ParentState>] = liftCollectionLiveness(
+            child.liveness, prefix: prefix
+        ) { parentState in
+            Array(parentState[keyPath: listPath])
         }
         let namespace = "\(prefix)[\(listPath)]"
 
@@ -393,7 +408,7 @@ public struct ForEachChild<
                 return child.terminalOutcomes(of: childWork).map { intentLens.embed((id, $0)) }
             },
             invariants: liftedInvariants,
-            liveness: [],
+            liveness: liftedLiveness,
             proofKeyContribution: (prefix, { parentState in
                 AnyProofKey(parentState[keyPath: listPath].map { child.proofKey(for: $0) })
             })
@@ -429,6 +444,11 @@ public struct ForEachStack<
             Invariant("\(prefix).\(inv.name)") { parentState in
                 parentState[keyPath: stackPath].allSatisfy { entry in inv.check(entry.element) }
             }
+        }
+        let liftedLiveness: [Liveness<ParentState>] = liftCollectionLiveness(
+            child.liveness, prefix: prefix
+        ) { parentState in
+            parentState[keyPath: stackPath].map(\.element)
         }
         let namespace = "\(prefix)[\(stackPath)]"
 
@@ -505,7 +525,7 @@ public struct ForEachStack<
                 }
             },
             invariants: liftedInvariants,
-            liveness: [],
+            liveness: liftedLiveness,
             proofKeyContribution: (prefix, { parentState in
                 AnyProofKey(parentState[keyPath: stackPath].map { entry in
                     StackEntryProofKey(
@@ -585,6 +605,33 @@ private func liftOptionalLiveness<ParentState: Sendable, ChildState: Sendable>(
             .alwaysEventually("\(prefix).\(name)") { parent in
                 guard let child = extract(parent) else { return true }
                 return target(child)
+            }
+        }
+    }
+}
+
+private func liftCollectionLiveness<ParentState: Sendable, ChildState: Sendable>(
+    _ childLiveness: [Liveness<ChildState>],
+    prefix: String,
+    elements: @escaping @Sendable (ParentState) -> [ChildState]
+) -> [Liveness<ParentState>] {
+    childLiveness.map { prop in
+        switch prop {
+        case .eventually(let name, let target):
+            .leadsTo(
+                "\(prefix).\(name)",
+                from: { !elements($0).isEmpty },
+                to: { elements($0).allSatisfy(target) }
+            )
+        case .leadsTo(let name, let from, let to):
+            .leadsTo(
+                "\(prefix).\(name)",
+                from: { elements($0).contains(where: from) },
+                to: { elements($0).allSatisfy(to) }
+            )
+        case .alwaysEventually(let name, let target):
+            .alwaysEventually("\(prefix).\(name)") { parent in
+                elements(parent).allSatisfy(target)
             }
         }
     }

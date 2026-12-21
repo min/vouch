@@ -523,4 +523,443 @@ struct SoundnessRegressionTests {
         #expect(effective.passed, "\(effective.report)")
         #expect(effective.coverage.vacuousDynamicRules.isEmpty)
     }
+
+    // MARK: - Review Regressions (H1–H6 + Verifier Mediums)
+
+    @Test("H1: Single-handle cancellation leaves a sibling dispatch of the same intent running")
+    func singleHandleCancellationLeavesSiblingRunning() {
+        struct DuplicateSaveMachine: StateMachine {
+            struct State: Hashable, Sendable {
+                var isSaving = false
+                var savedAfterCancel = false
+            }
+
+            enum Intent: Hashable, Sendable {
+                case save
+                case saveCancelled
+                case saveCompleted
+            }
+
+            enum WorkOp: Hashable, Sendable { case persist }
+
+            var initialState: State {
+                State()
+            }
+
+            func reduce(_ state: inout State, intent: Intent) -> [AsyncWork<WorkOp, Intent>] {
+                switch intent {
+                case .save:
+                    state.isSaving = true
+                    return [.run(.persist, onComplete: .saveCompleted)]
+                case .saveCancelled:
+                    state.isSaving = false
+                    return []
+                case .saveCompleted:
+                    if !state.isSaving {
+                        state.savedAfterCancel = true
+                    }
+                    state.isSaving = false
+                    return []
+                }
+            }
+
+            func cancellationIntent(for intent: Intent) -> Intent? {
+                intent == .save ? .saveCancelled : nil
+            }
+        }
+
+        let result = DuplicateSaveMachine().verify {
+            allow(.save).upTo(2)
+            Always("save never completes after cancel") { !$0.savedAfterCancel }
+        }
+        #expect(!result.passed)
+        #expect(result.counterexample?.propertyName == "save never completes after cancel")
+    }
+
+    @Test("H2: Repeated cancel-and-replace refresh self-loop is caught as a fair livelock")
+    func cancelAndReplaceLivelockIsCaught() {
+        struct RefreshLivelockMachine: StateMachine {
+            struct State: Hashable, Sendable {
+                var loading = false
+            }
+
+            enum Intent: Hashable, Sendable {
+                case refresh
+                case loaded
+            }
+
+            enum WorkOp: Hashable, Sendable { case fetch }
+
+            var initialState: State {
+                State()
+            }
+
+            func reduce(_ state: inout State, intent: Intent) -> [AsyncWork<WorkOp, Intent>] {
+                switch intent {
+                case .refresh:
+                    state.loading = true
+                    return [.run(.fetch, onComplete: .loaded, cancelGroup: "fetch", cancelsPrevious: true)]
+                case .loaded:
+                    state.loading = false
+                    return []
+                }
+            }
+
+            var liveness: [Liveness<State>] {
+                [.leadsTo("loading settles", from: { $0.loading }, to: { !$0.loading })]
+            }
+        }
+
+        // Unbounded `.refresh` can cancel and replace `.fetch` forever — no single task is starved.
+        let unbounded = RefreshLivelockMachine().verify {
+            allow(.refresh)
+        }
+        #expect(!unbounded.passed)
+        #expect(unbounded.counterexample?.kind == .liveness)
+        #expect(unbounded.counterexample?.propertyName == "loading settles")
+
+        // Bounding `.refresh` eliminates the livelock.
+        let bounded = RefreshLivelockMachine().verify {
+            allow(.refresh).upTo(2)
+        }
+        #expect(bounded.passed, "\(bounded.report)")
+    }
+
+    @Test("H3: onWork omitting a declared outcome marks the proof as workOutcomesSliced (not exhaustive)")
+    func onWorkOmittingDeclaredOutcomeMarksSliced() {
+        struct FetchMachine: StateMachine {
+            struct State: Hashable, Sendable { var failed = false }
+            enum Intent: Hashable, Sendable { case load, loaded, failed }
+            enum WorkOp: Hashable, Sendable { case fetch }
+            var initialState: State {
+                State()
+            }
+
+            func reduce(_ state: inout State, intent: Intent) -> [AsyncWork<WorkOp, Intent>] {
+                switch intent {
+                case .load:
+                    return [.throwing(.fetch, onSuccess: .loaded, onFailure: .failed)]
+                case .loaded:
+                    return []
+                case .failed:
+                    state.failed = true
+                    return []
+                }
+            }
+        }
+
+        let sliced = FetchMachine().verify {
+            allow(.load).upTo(1)
+            OnWork { _ in [.loaded] }
+            Always("never fails") { !$0.failed }
+        }
+        #expect(sliced.boundsHit.contains(.workOutcomesSliced))
+        #expect(!sliced.isExhaustive)
+    }
+
+    @Test(
+        "H4: Dynamic composition lifts child liveness in IfPresent(Never), optional IfCase, ForEachChild, ForEachStack"
+    )
+    func dynamicCompositionLiftsChildLiveness() {
+        struct StuckSyncChild: StateMachine {
+            struct State: Hashable, Sendable { var stuck = false }
+            enum Intent: Hashable, Sendable { case trigger }
+            var initialState: State {
+                State()
+            }
+
+            func reduce(_ state: inout State, intent: Intent) -> [Never] {
+                if intent == .trigger { state.stuck = true }
+                return []
+            }
+
+            func userIntents(in state: State) -> [Intent] {
+                state.stuck ? [] : [.trigger]
+            }
+
+            var liveness: [Liveness<State>] {
+                [.leadsTo("unsticks", from: { $0.stuck }, to: { !$0.stuck })]
+            }
+        }
+
+        struct PresentParent: ComposedStateMachine {
+            struct State: Hashable, Sendable { var child: StuckSyncChild.State? = StuckSyncChild.State() }
+            enum Intent: Hashable, Sendable { case child(StuckSyncChild.Intent) }
+            typealias Work = Never
+            var initialState: State {
+                State()
+            }
+
+            var body: [StateMachineComponent<State, Intent, Never>] {
+                IfPresent(
+                    state: \.child,
+                    intent: CaseLens(
+                        embed: Intent.child,
+                        extract: { if case .child(let c) = $0 { return c }; return nil }
+                    ),
+                    StuckSyncChild()
+                )
+            }
+        }
+        let presentResult = PresentParent().verify()
+        #expect(!presentResult.passed)
+        #expect(presentResult.counterexample?.kind == .liveness)
+
+        struct StuckAsyncRow: StateMachine {
+            struct State: Identifiable, Hashable, Sendable {
+                let id: Int
+                var loading = false
+            }
+
+            enum Intent: Hashable, Sendable { case start, done }
+            enum WorkOp: Hashable, Sendable { case fetch }
+            var initialState: State {
+                State(id: 1)
+            }
+
+            func reduce(_ state: inout State, intent: Intent) -> [AsyncWork<WorkOp, Intent>] {
+                switch intent {
+                case .start:
+                    state.loading = true
+                    return [] // Bug: never spawns work to clear `loading`
+                case .done:
+                    state.loading = false
+                    return []
+                }
+            }
+
+            func userIntents(in state: State) -> [Intent] {
+                state.loading ? [] : [.start]
+            }
+
+            var liveness: [Liveness<State>] {
+                [.leadsTo("row settles", from: { $0.loading }, to: { !$0.loading })]
+            }
+        }
+
+        struct ListParent: ComposedStateMachine {
+            struct State: Hashable, Sendable {
+                var rows: IdentifiedList<StuckAsyncRow.State> = [StuckAsyncRow.State(id: 1)]
+            }
+
+            enum Intent: Hashable, Sendable { case row(Int, StuckAsyncRow.Intent) }
+            enum Work: Hashable, Sendable { case row(Int, AsyncWork<StuckAsyncRow.WorkOp, StuckAsyncRow.Intent>) }
+            var initialState: State {
+                State()
+            }
+
+            var body: [StateMachineComponent<State, Intent, Work>] {
+                ForEachChild(
+                    state: \.rows,
+                    intent: CaseLens(
+                        embed: Intent.row,
+                        extract: { if case .row(let id, let i) = $0 { return (id, i) }; return nil }
+                    ),
+                    work: CaseLens(
+                        embed: Work.row,
+                        extract: { if case .row(let id, let w) = $0 { return (id, w) }; return nil }
+                    ),
+                    StuckAsyncRow()
+                )
+            }
+        }
+        let listResult = ListParent().verify()
+        #expect(!listResult.passed)
+        #expect(listResult.counterexample?.kind == .liveness)
+    }
+
+    @Test("H5: ViewModel reports runtimeIssue on undeclared stream emissions and perform: outcomes")
+    @MainActor
+    func runtimeValidatesStreamAndPerformOutcomes() async {
+        struct StreamAndSingleMachine: StateMachine {
+            struct State: Hashable, Sendable { var ticks = 0 }
+            enum Intent: Hashable, Sendable { case startStream, startSingle, tick, sneaky }
+            enum WorkOp: Hashable, Sendable { case listen, fetch }
+            var initialState: State {
+                State()
+            }
+
+            func reduce(_ state: inout State, intent: Intent) -> [AsyncWork<WorkOp, Intent>] {
+                switch intent {
+                case .startStream:
+                    return [.stream(.listen, emits: [.tick])]
+                case .startSingle:
+                    return [.run(.fetch, onComplete: .tick)]
+                case .tick, .sneaky:
+                    state.ticks += 1
+                    return []
+                }
+            }
+        }
+
+        let issues = SharedBox<[String]>(wrappedValue: [])
+        let reporter = RuntimeIssueReporter { message in
+            issues.mutate { $0.append(message) }
+        }
+
+        let vmStream = withServices { services in
+            services.runtimeIssue = reporter
+        } operation: {
+            ViewModel(
+                StreamAndSingleMachine(),
+                onStream: { _, send in
+                    await send(.sneaky) // Undeclared stream emission!
+                },
+                run: { _ in }
+            )
+        }
+        vmStream.send(.startStream)
+        await vmStream.waitForWork()
+        #expect(issues.value.count == 1 && issues.value[0].contains("sneaky"))
+
+        issues.value = []
+        let vmPerform = withServices { services in
+            services.runtimeIssue = reporter
+        } operation: {
+            ViewModel(StreamAndSingleMachine(), perform: { _ in .sneaky })
+        }
+        vmPerform.send(.startSingle)
+        await vmPerform.waitForWork()
+        #expect(issues.value.count == 1 && issues.value[0].contains("sneaky"))
+    }
+
+    @Test("H6: Failing proof with two unlabelled Scopes of the same child type formats report without trapping")
+    func duplicateUnlabelledScopesReportDoesNotTrap() {
+        struct MiniCounter: StateMachine {
+            struct State: Hashable, Sendable { var n = 0 }
+            enum Intent: Hashable, Sendable { case inc }
+            var initialState: State {
+                State()
+            }
+
+            func reduce(_ state: inout State, intent: Intent) -> [Never] {
+                state.n += 1
+                return []
+            }
+        }
+
+        struct DualParent: ComposedStateMachine {
+            struct State: Hashable, Sendable {
+                var left = MiniCounter.State()
+                var right = MiniCounter.State()
+            }
+
+            enum Intent: Hashable, Sendable {
+                case left(MiniCounter.Intent)
+                case right(MiniCounter.Intent)
+            }
+
+            typealias Work = Never
+            var initialState: State {
+                State()
+            }
+
+            var body: [StateMachineComponent<State, Intent, Never>] {
+                Scope(
+                    state: \.left,
+                    intent: CaseLens(
+                        embed: Intent.left,
+                        extract: { if case .left(let c) = $0 { return c }; return nil }
+                    ),
+                    MiniCounter()
+                )
+                Scope(
+                    state: \.right,
+                    intent: CaseLens(
+                        embed: Intent.right,
+                        extract: { if case .right(let c) = $0 { return c }; return nil }
+                    ),
+                    MiniCounter()
+                )
+            }
+        }
+
+        let result = DualParent().verify {
+            allow(.left(.inc)).upTo(2)
+            allow(.right(.inc)).upTo(2)
+            Always("left stays under 2") { $0.left.n < 2 }
+        }
+        #expect(!result.passed)
+        let report = result.report
+        #expect(report.contains("MiniCounter#1.n"))
+        #expect(report.contains("MiniCounter#2.n"))
+    }
+
+    @Test(
+        "Verifier mediums: Options merges with earlier modifiers, restarted stream resets budget, live SharedBox rejected"
+    )
+    func verifierMediumFixes() {
+        // 1. Options(...) merges with prior modifiers rather than overwriting them.
+        let optsResult = CounterMachine().verify {
+            allow(.increment).upTo(1)
+            allow(.noop).when { _ in false }
+            requireFullCoverage()
+            Options(maxStates: 500)
+        }
+        #expect(!optsResult.passed)
+        #expect(optsResult.counterexample?.kind == .coverage)
+
+        // 2. Restarted stream gets a fresh emission budget instead of inheriting the old spent count.
+        struct RestartableStreamMachine: StateMachine {
+            struct State: Hashable, Sendable {
+                var generation = 0
+                var ticks = 0
+            }
+
+            enum Intent: Hashable, Sendable { case start, tick, done }
+            enum WorkOp: Hashable, Sendable { case stream }
+            var initialState: State {
+                State()
+            }
+
+            func reduce(_ state: inout State, intent: Intent) -> [AsyncWork<WorkOp, Intent>] {
+                switch intent {
+                case .start:
+                    state.generation += 1
+                    return [.stream(.stream, emits: [.tick], onComplete: .done)]
+                case .tick:
+                    state.ticks += 1
+                    return []
+                case .done:
+                    return []
+                }
+            }
+        }
+        let streamResult = RestartableStreamMachine().verify {
+            allow(.start).when { $0.generation < 2 }
+            Options(maxStreamEmissions: 1, allowBoundedExploration: true)
+            // Stream 1 emits 1 tick + finishes, then Stream 2 starts and emits 1 more tick -> ticks == 2!
+            Always("reaches two ticks across restarted streams") { $0.ticks < 2 }
+        }
+        #expect(!streamResult.passed)
+        #expect(streamResult.counterexample?.steps.last?.state.ticks == 2)
+
+        // 3. State backed by a live SharedBox is rejected before BFS exploration.
+        struct BoxedMachine: StateMachine {
+            struct State: Hashable, Sendable {
+                @SharedValue var count: Int
+                init(box: SharedBox<Int>) {
+                    _count = SharedValue(box: box)
+                }
+            }
+
+            enum Intent: Hashable, Sendable { case inc }
+            let box: SharedBox<Int>
+            var initialState: State {
+                State(box: box)
+            }
+
+            func reduce(_ state: inout State, intent: Intent) -> [Never] {
+                state.count += 1
+                return []
+            }
+        }
+        let box = SharedBox(wrappedValue: 0)
+        let boxResult = BoxedMachine(box: box).verify {
+            allow(.inc).upTo(1)
+        }
+        #expect(!boxResult.passed)
+        #expect(boxResult.counterexample?.propertyName.contains("SharedBox") == true)
+        #expect(box.value == 0)
+    }
 }

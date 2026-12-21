@@ -128,4 +128,22 @@ struct EmbeddedSoundnessRegressionTests {
         #expect(result.counterexample?.kind == .liveness)
         #expect(result.statistics.distinctStates == length + 1)
     }
+
+    @Test("A model with zero initial states fails instead of passing vacuously")
+    func emptyInitialStatesFails() {
+        struct EmptyInitModel: TLAModel {
+            typealias State = Node
+            typealias Action = String
+            var initialStates: [Node] {
+                []
+            }
+
+            func transitions(from state: Node) -> [(action: String, nextState: Node)] {
+                []
+            }
+        }
+        let result = EmbeddedModelChecker(model: EmptyInitModel(), options: Self.noDeadlock).check()
+        #expect(!result.passed)
+        #expect(result.counterexample?.propertyName == "Init")
+    }
 }

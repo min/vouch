@@ -175,6 +175,19 @@ public struct EmbeddedModelChecker<Model: TLAModel>: Sendable {
         var frontier: [Int] = []
         var head = 0
 
+        if model.initialStates.isEmpty {
+            return EmbeddedCheckResult(
+                passed: false,
+                counterexample: EmbeddedCounterexample(
+                    kind: .invariant,
+                    propertyName: "Init",
+                    steps: [],
+                    loopStartIndex: nil
+                ),
+                statistics: stats(transitions: 0, maxDepth: 0, hitLimit: false)
+            )
+        }
+
         for initState in model.initialStates {
             let (id, inserted) = intern(initState, d: 0)
             if inserted {

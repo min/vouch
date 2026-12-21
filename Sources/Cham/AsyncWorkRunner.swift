@@ -38,7 +38,7 @@ public enum AsyncWorkRunner {
             case .branching(let outcomes):
                 if let onBranch {
                     guard let chosen = await onBranch(work.operation) else { return }
-                    if !outcomes.contains(chosen) {
+                    if !send.validatesOutcomes, !outcomes.contains(chosen) {
                         reportIssue(
                             "onBranch returned \(chosen) for \(work.operation), which is not one of its declared "
                                 + "outcomes \(outcomes); proofs did not explore this completion."
@@ -58,7 +58,8 @@ public enum AsyncWorkRunner {
                 }
             case .stream, .dynamicStream:
                 if let onStream {
-                    await onStream(work.operation, send)
+                    let streamSink = validatedStreamSink(for: work, wrapping: send, reportIssue: reportIssue)
+                    await onStream(work.operation, streamSink)
                 } else {
                     try? await handler(work.operation)
                 }
@@ -81,7 +82,8 @@ public enum AsyncWorkRunner {
                 }
             case .finiteStream(_, let completion):
                 if let onStream {
-                    await onStream(work.operation, send)
+                    let streamSink = validatedStreamSink(for: work, wrapping: send, reportIssue: reportIssue)
+                    await onStream(work.operation, streamSink)
                     await finishFiniteStream(work, completion, send, reportIssue)
                 } else {
                     switch completion {
@@ -121,7 +123,7 @@ public enum AsyncWorkRunner {
         typealias Work = AsyncWork<Operation, Intent>
         typealias Deliver = @Sendable (Work, Intent, [Intent], IntentSink<Intent>) async -> Void
         let deliverValidated: Deliver = { work, chosen, declared, send in
-            if !declared.isEmpty, !declared.contains(chosen) {
+            if !send.validatesOutcomes, !declared.isEmpty, !declared.contains(chosen) {
                 reportIssue(
                     "execute returned \(chosen) for \(work.operation), which is not one of its declared "
                         + "outcomes \(declared); proofs did not explore this completion."
@@ -140,7 +142,8 @@ public enum AsyncWorkRunner {
                 return
             }
             do {
-                try await onStream(work.operation, send)
+                let streamSink = validatedStreamSink(for: work, wrapping: send, reportIssue: reportIssue)
+                try await onStream(work.operation, streamSink)
                 guard let completion else { return }
                 await finishFiniteStream(work, completion, send, reportIssue)
             } catch {
@@ -206,5 +209,37 @@ public enum AsyncWorkRunner {
                 )
             }
         }
+    }
+
+    private static func validatedStreamSink<Intent: Hashable & Sendable>(
+        for work: AsyncWork<some Hashable & Sendable, Intent>,
+        wrapping sink: IntentSink<Intent>,
+        reportIssue: RuntimeIssueReporter
+    ) -> IntentSink<Intent> {
+        guard !sink.validatesOutcomes, !work.hasUnverifiedOutcomes else { return sink }
+        let declaredMid = work.autoOutcomes
+        let declaredTerminal = work.autoTerminalOutcomes
+        return IntentSink<Intent>(
+            validatesOutcomes: true,
+            send: { intent in
+                if !declaredMid.isEmpty, !declaredMid.contains(intent) {
+                    reportIssue(
+                        "Stream work \(work.operation) emitted \(intent), which is not one of its declared "
+                            + "outcomes \(declaredMid); proofs did not explore this emission."
+                    )
+                }
+                await sink(intent)
+            },
+            finish: { intent in
+                let allowed = declaredTerminal.isEmpty ? declaredMid : declaredTerminal
+                if !allowed.isEmpty, !allowed.contains(intent) {
+                    reportIssue(
+                        "Stream work \(work.operation) finished with \(intent), which is not one of its declared "
+                            + "outcomes \(allowed); proofs did not explore this completion."
+                    )
+                }
+                await sink.finish(with: intent)
+            }
+        )
     }
 }

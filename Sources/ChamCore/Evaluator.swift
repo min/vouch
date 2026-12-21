@@ -14,12 +14,18 @@ public struct TLAEvalError: Error, CustomStringConvertible, Sendable {
 
 /// Evaluation environment holding module definitions, constants, locals, and current/next state.
 public struct TLAEnv: Sendable {
+    struct LetBinding: Sendable {
+        let def: TLADefinition
+        let capturedLocals: [String: TLAValue]
+    }
+
     public var constants: [String: TLAValue]
     public var definitions: [String: TLADefinition]
     public var locals: [String: TLAValue]
     public var state: [String: TLAValue]
     public var nextState: [String: TLAValue]
     public var atValue: TLAValue?
+    var letBindings: [String: LetBinding] = [:]
 
     public init(
         constants: [String: TLAValue] = [:],
@@ -54,9 +60,30 @@ public struct TLAEnv: Sendable {
     public func withDefinitions(_ defs: [TLADefinition]) -> Self {
         var copy = self
         for d in defs {
-            copy.definitions[d.name] = d
+            copy.locals.removeValue(forKey: d.name)
+        }
+        let captured = copy.locals
+        for d in defs {
+            copy.letBindings[d.name] = LetBinding(def: d, capturedLocals: captured)
         }
         return copy
+    }
+
+    /// Resolves a defined operator (`LET` or module-level) along with the lexically scoped environment for its body.
+    /// Module-level definitions never inherit the caller's bound quantifier variables or `LET` bindings.
+    func lookupDefinition(_ name: String) -> (def: TLADefinition, bodyEnv: Self)? {
+        if let binding = letBindings[name] {
+            var bodyEnv = self
+            bodyEnv.locals = binding.capturedLocals
+            return (binding.def, bodyEnv)
+        }
+        if let def = definitions[name] {
+            var bodyEnv = self
+            bodyEnv.locals = [:]
+            bodyEnv.letBindings = [:]
+            return (def, bodyEnv)
+        }
+        return nil
     }
 
     public func withAt(_ val: TLAValue) -> Self {
@@ -103,9 +130,9 @@ public struct TLAEvaluator: Sendable {
                 env.constants[name] = try evaluator.eval(expr, in: env)
             }
         }
-        // Any declared constant not bound in config defaults to a model value of its own name
+        // Like TLC, every declared CONSTANT must be assigned in the config.
         for c in module.constants where env.constants[c] == nil {
-            env.constants[c] = .modelValue(c)
+            throw TLAEvalError("Constant '\(c)' declared in module '\(module.name)' is not assigned in the config")
         }
         // Model values introduced by the config (`Procs = {p1, p2}`, `c = m`) are globally-known identifiers, as in
         // TLC,
@@ -159,16 +186,16 @@ public struct TLAEvaluator: Sendable {
             if let v = env.state[name] { return v }
             if let v = env.constants[name] { return v }
             if name == "BOOLEAN" { return .makeSet([.bool(false), .bool(true)]) }
-            if let def = env.definitions[name], def.params.isEmpty {
-                return try eval(def.body, in: env)
+            if let (def, bodyEnv) = env.lookupDefinition(name), def.params.isEmpty {
+                return try eval(def.body, in: bodyEnv)
             }
             throw TLAEvalError("Unbound identifier '\(name)'")
 
         case .primed(let name):
             if let v = env.nextState[name] { return v }
             // `Op'` for a defined operator is its body evaluated in the next state.
-            if env.state[name] == nil, let def = env.definitions[name], def.params.isEmpty {
-                var next = env
+            if env.state[name] == nil, let (def, bodyEnv) = env.lookupDefinition(name), def.params.isEmpty {
+                var next = bodyEnv
                 next.state = env.nextState
                 next.nextState = [:]
                 return try eval(def.body, in: next)
@@ -416,7 +443,11 @@ public struct TLAEvaluator: Sendable {
         case .not:
             return try .bool(!evalBool(operand, in: env))
         case .negate:
-            return try .int(-evalInt(operand, in: env))
+            let n = try evalInt(operand, in: env)
+            guard n != Int.min else {
+                throw TLAEvalError("Integer overflow negating \(n)")
+            }
+            return .int(-n)
         case .domain:
             let val = try eval(operand, in: env)
             guard let dom = val.domain else {
@@ -458,16 +489,18 @@ public struct TLAEvaluator: Sendable {
         }
     }
 
-    /// TLC refuses to compare values of different basic kinds (`7 = "a"`, `TRUE = 1`) and reports an
-    /// error; answering FALSE would hide a type mistake in the spec. Model values are exempt: a model
-    /// value is unequal to every other value.
+    /// TLC refuses to compare values of different basic kinds (`7 = "a"`, `TRUE = 1`, `{1} = <<1>>`) and reports an
+    /// error; answering FALSE would hide a type mistake in the spec. Sequences and functions are the same kind in TLA+,
+    /// and model values are exempt (a model value is unequal to every other value).
     private func requireComparable(_ lhs: TLAValue, _ rhs: TLAValue) throws {
         func kind(_ value: TLAValue) -> String? {
             switch value {
             case .bool: "boolean"
             case .int: "integer"
             case .string: "string"
-            default: nil
+            case .set: "set"
+            case .sequence, .function: "function"
+            case .modelValue: nil
             }
         }
         guard let left = kind(lhs), let right = kind(rhs), left != right else { return }
@@ -547,16 +580,25 @@ public struct TLAEvaluator: Sendable {
             return .set((a...b).map { .int($0) })
         case .add:
             guard let a = lv.intValue, let b = rv.intValue else { throw TLAEvalError("'+' requires integers") }
-            return .int(a + b)
+            let (res, overflow) = a.addingReportingOverflow(b)
+            guard !overflow else { throw TLAEvalError("Integer overflow in \(a) + \(b)") }
+            return .int(res)
         case .sub:
             guard let a = lv.intValue, let b = rv.intValue else { throw TLAEvalError("'-' requires integers") }
-            return .int(a - b)
+            let (res, overflow) = a.subtractingReportingOverflow(b)
+            guard !overflow else { throw TLAEvalError("Integer overflow in \(a) - \(b)") }
+            return .int(res)
         case .mul:
             guard let a = lv.intValue, let b = rv.intValue else { throw TLAEvalError("'*' requires integers") }
-            return .int(a * b)
+            let (res, overflow) = a.multipliedReportingOverflow(by: b)
+            guard !overflow else { throw TLAEvalError("Integer overflow in \(a) * \(b)") }
+            return .int(res)
         case .div:
             guard let a = lv.intValue, let b = rv.intValue, b != 0 else {
                 throw TLAEvalError("'\\div' requires non-zero integer divisor")
+            }
+            guard !(a == Int.min && b == -1) else {
+                throw TLAEvalError("Integer overflow in \(a) \\div \(b)")
             }
             // TLA+ integer division is floor division
             let q = a / b
@@ -574,7 +616,9 @@ public struct TLAEvaluator: Sendable {
             }
             var res = 1
             for _ in 0..<b {
-                res *= a
+                let (next, overflow) = res.multipliedReportingOverflow(by: a)
+                guard !overflow else { throw TLAEvalError("Integer overflow in \(a) ^ \(b)") }
+                res = next
             }
             return .int(res)
         case .concat:
@@ -611,7 +655,7 @@ public struct TLAEvaluator: Sendable {
 
     private func evalApply(name: String, argExprs: [TLAExpr], in env: TLAEnv) throws -> TLAValue {
         // User-defined operator takes precedence if present
-        if let def = env.definitions[name] {
+        if let (def, bodyEnv) = env.lookupDefinition(name) {
             guard def.params.count == argExprs.count else {
                 throw TLAEvalError("Operator '\(name)' expects \(def.params.count) args, got \(argExprs.count)")
             }
@@ -619,7 +663,7 @@ public struct TLAEvaluator: Sendable {
             for (param, argExpr) in zip(def.params, argExprs) {
                 bindings[param] = try eval(argExpr, in: env)
             }
-            return try eval(def.body, in: env.withLocals(bindings))
+            return try eval(def.body, in: bodyEnv.withLocals(bindings))
         }
 
         // Standard library built-ins (Sequences, FiniteSets, TLC, Naturals/Integers helpers)
@@ -852,13 +896,13 @@ public struct TLAEvaluator: Sendable {
             return try solveInit(body, partials: partials, env: env.withDefinitions(defs))
 
         case .identifier(let name):
-            if let def = env.definitions[name], def.params.isEmpty {
-                return try solveInit(def.body, partials: partials, env: env)
+            if env.locals[name] == nil, let (def, bodyEnv) = env.lookupDefinition(name), def.params.isEmpty {
+                return try solveInit(def.body, partials: partials, env: bodyEnv)
             }
             return try filterInitPredicate(expr, partials: partials, env: env)
 
         case .apply(.identifier(let name), let argExprs):
-            if let def = env.definitions[name] {
+            if let (def, bodyEnv) = env.lookupDefinition(name) {
                 var out: [[String: TLAValue]] = []
                 for p in partials {
                     var e = env; e.state = p
@@ -866,7 +910,9 @@ public struct TLAEvaluator: Sendable {
                     for (param, argE) in zip(def.params, argExprs) {
                         binds[param] = try eval(argE, in: e)
                     }
-                    try out.append(contentsOf: solveInit(def.body, partials: [p], env: e.withLocals(binds)))
+                    var nextEnv = bodyEnv
+                    nextEnv.state = p
+                    try out.append(contentsOf: solveInit(def.body, partials: [p], env: nextEnv.withLocals(binds)))
                 }
                 return out
             }
@@ -1063,7 +1109,7 @@ public struct TLAEvaluator: Sendable {
             }
 
         case .identifier(let name):
-            if let def = env.definitions[name], def.params.isEmpty {
+            if env.locals[name] == nil, let (def, bodyEnv) = env.lookupDefinition(name), def.params.isEmpty {
                 let labeled = partials.map { pt -> PartialTransition in
                     var copy = pt
                     if copy.label == nil, name != "Next" {
@@ -1071,12 +1117,12 @@ public struct TLAEvaluator: Sendable {
                     }
                     return copy
                 }
-                return try solveAction(def.body, partials: labeled, env: env)
+                return try solveAction(def.body, partials: labeled, env: bodyEnv)
             }
             return try filterActionPredicate(expr, partials: partials, env: env)
 
         case .apply(.identifier(let name), let argExprs):
-            if let def = env.definitions[name] {
+            if let (def, bodyEnv) = env.lookupDefinition(name) {
                 guard def.params.count == argExprs.count else {
                     throw TLAEvalError("Operator '\(name)' expects \(def.params.count) args, got \(argExprs.count)")
                 }
@@ -1094,7 +1140,9 @@ public struct TLAEvaluator: Sendable {
                     if copy.label == nil {
                         copy.label = "\(name)(\(argDescs.joined(separator: ", ")))"
                     }
-                    try out.append(contentsOf: solveAction(def.body, partials: [copy], env: e.withLocals(binds)))
+                    var nextEnv = bodyEnv
+                    nextEnv.nextState = pt.nextVars
+                    try out.append(contentsOf: solveAction(def.body, partials: [copy], env: nextEnv.withLocals(binds)))
                 }
                 return out
             }

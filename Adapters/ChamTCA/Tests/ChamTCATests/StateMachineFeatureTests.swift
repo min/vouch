@@ -220,5 +220,69 @@ extension AdapterTests {
             }
             await store.send(.intent(.increment)) { $0.machine.count = 1 }
         }
+
+        @Test("H12: Externally cancelling a TCA effect deregisters inFlight and dispatches cancellationIntent")
+        func externalEffectCancellationReconcilesAndNotifiesMachine() async {
+            struct CancellableMachine: StateMachine {
+                struct State: Hashable, Sendable {
+                    var loading = false
+                    var wasCancelled = false
+                }
+
+                enum Intent: Hashable, Sendable { case load, loaded, cancelled }
+                enum Operation: Hashable, Sendable { case fetch }
+                typealias Work = AsyncWork<Operation, Intent>
+                let initialState = State()
+
+                func reduce(_ state: inout State, intent: Intent) -> [Work] {
+                    switch intent {
+                    case .load:
+                        state.loading = true
+                        return [.run(.fetch, onComplete: .loaded)]
+                    case .loaded:
+                        state.loading = false
+                        return []
+                    case .cancelled:
+                        state.loading = false
+                        state.wasCancelled = true
+                        return []
+                    }
+                }
+
+                func cancellationIntent(for intent: Intent) -> Intent? {
+                    intent == .load ? .cancelled : nil
+                }
+            }
+
+            let started = LockIsolated(false)
+            let store = Store(initialState: StateMachineFeature<CancellableMachine>.State(CancellableMachine())) {
+                StateMachineFeature(CancellableMachine(), run: { _ in
+                    started.setValue(true)
+                    try await Task.sleep(for: .seconds(60))
+                })
+            } withDependencies: { dependencies in
+                dependencies.uuid = UUIDGenerator { UUID() }
+                dependencies.continuousClock = ContinuousClock()
+            }
+
+            let task = store.send(.intent(.load))
+            while !started.value {
+                await Task.yield()
+            }
+            #expect(store.machine.loading)
+            #expect(store.inFlight.count == 1)
+
+            // Cancel externally via the StoreTask (not via `.cancel(.load)`).
+            task.cancel()
+            await task.finish()
+
+            // Wait briefly for the MainActor reconciliation task to process `.externallyCancelled`.
+            for _ in 0..<50 where !store.inFlight.isEmpty || !store.machine.wasCancelled {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(store.inFlight.isEmpty)
+            #expect(!store.machine.loading)
+            #expect(store.machine.wasCancelled)
+        }
     }
 }

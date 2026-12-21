@@ -69,5 +69,11 @@ struct MacroDiagnosticsTests {
         #expect(throws: ProofKeyMacroError.self) {
             _ = try expandProofKey(#"struct S { @ProofProjected(.isNonEmpty, as: "") var items: [Int] = [] }"#)
         }
+        #expect(throws: ProofKeyMacroError.self) {
+            _ = try expandProofKey("struct S {\n#if DEBUG\nvar flag: Bool = false\n#endif\n}")
+        }
+        #expect(throws: ProofKeyMacroError.self) {
+            _ = try expandProofKey("struct S { var (a, b): (Int, Int) = (0, 0) }")
+        }
     }
 }

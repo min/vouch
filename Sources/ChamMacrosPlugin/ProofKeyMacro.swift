@@ -7,6 +7,8 @@ enum ProofKeyMacroError: Error, CustomStringConvertible {
     case cannotInferPropertyType(String)
     case invalidProofProjectedAttribute(String)
     case invalidProjectedName(String)
+    case unsupportedConditionalMember
+    case unsupportedPatternBinding(String)
 
     var description: String {
         switch self {
@@ -20,6 +22,12 @@ enum ProofKeyMacroError: Error, CustomStringConvertible {
                 + "or provide an explicit type: and closure."
         case .invalidProjectedName(let name):
             "@ProofProjected 'as:' argument on '\(name)' must be a non-empty string literal."
+        case .unsupportedConditionalMember:
+            "@ProofKey does not support '#if' conditional compilation blocks inside the struct; "
+                + "move the '#if' outside the type or implement 'ProofKey' manually so stored fields are not silently omitted."
+        case .unsupportedPatternBinding(let pattern):
+            "@ProofKey does not support stored property pattern '\(pattern)'; "
+                + "declare each stored property as a separate named binding."
         }
     }
 }
@@ -136,6 +144,9 @@ public struct ProofKeyMacro: MemberMacro, ExtensionMacro {
         var fields: [ProjectedField] = []
 
         for member in structDecl.memberBlock.members {
+            if member.decl.is(IfConfigDeclSyntax.self) {
+                throw ProofKeyMacroError.unsupportedConditionalMember
+            }
             guard let varDecl = member.decl.as(VariableDeclSyntax.self) else { continue }
             if varDecl.modifiers.contains(where: { $0.name.text == "static" || $0.name.text == "class" }) {
                 continue
@@ -152,7 +163,9 @@ public struct ProofKeyMacro: MemberMacro, ExtensionMacro {
 
             for binding in varDecl.bindings {
                 if isComputed(binding) { continue }
-                guard let ident = binding.pattern.as(IdentifierPatternSyntax.self) else { continue }
+                guard let ident = binding.pattern.as(IdentifierPatternSyntax.self) else {
+                    throw ProofKeyMacroError.unsupportedPatternBinding(binding.pattern.trimmedDescription)
+                }
                 let propName = ident.identifier.text
 
                 if let projectedAttr {

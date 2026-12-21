@@ -2,8 +2,11 @@ import Foundation
 
 // MARK: - @ProofIgnored
 
-/// Marker protocol for `@ProofIgnored` values, used by `ChamTesting` to omit ignored fields from diff reports.
-package protocol ProofIgnoredProtocol {}
+/// Marker protocol for `@ProofIgnored` values, used by `ChamTesting` to omit ignored fields from diff reports
+/// and detect states merged due to `@ProofIgnored`.
+package protocol ProofIgnoredProtocol {
+    func proofIgnoredPayloadDiffers(from other: Any) -> Bool
+}
 
 /// Property wrapper for production `State` fields (e.g., `[Order]`, `Date`, `Error` strings)
 /// that should be preserved at runtime in `ViewModel` but excluded from equality & hashing
@@ -43,13 +46,29 @@ public struct ProofIgnored<Value: Sendable>: Hashable, Sendable, CustomStringCon
         set { wrappedValue[keyPath: keyPath] = newValue }
     }
 
-    public static func == (lhs: ProofIgnored<Value>, rhs: ProofIgnored<Value>) -> Bool {
+    package func proofIgnoredPayloadDiffers(from other: Any) -> Bool {
+        guard let other = other as? Self else { return true }
+        guard let lhs = wrappedValue as? any Equatable,
+              let rhs = other.wrappedValue as? any Equatable else {
+            return String(describing: wrappedValue) != String(describing: other.wrappedValue)
+        }
+        return !erasedEquatableEquals(lhs, rhs)
+    }
+}
+
+private func erasedEquatableEquals<T: Equatable>(_ lhs: T, _ rhs: Any) -> Bool {
+    guard let typed = rhs as? T else { return false }
+    return lhs == typed
+}
+
+public extension ProofIgnored {
+    static func == (lhs: ProofIgnored<Value>, rhs: ProofIgnored<Value>) -> Bool {
         true
     }
 
-    public func hash(into hasher: inout Hasher) {}
+    func hash(into hasher: inout Hasher) {}
 
-    public var description: String {
+    var description: String {
         "\(wrappedValue)"
     }
 }

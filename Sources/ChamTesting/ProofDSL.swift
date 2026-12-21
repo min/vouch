@@ -889,34 +889,35 @@ public func AlwaysEventually<M: StateMachine>(
 
 // swift-format-ignore: AlwaysUseLowerCamelCase
 /// Configures `VerificationOptions` inline inside a `machine.verify { ... }` block.
+///
+/// Only parameters you explicitly pass are modified, so `Options(...)` composes cleanly with
+/// earlier modifiers like `requireFullCoverage()` or `simulateCancelRaces()`.
 public func Options<M: StateMachine>(
-    maxStates: Int = 100_000,
+    maxStates: Int? = nil,
     maxDepth: Int? = nil,
-    maxInFlightWork: Int = 8,
-    maxStreamEmissions: Int = 2,
-    checkDeadlock: Bool = false,
-    checkLiveness: Bool = true,
-    allowCancelRaces: Bool = false,
-    requireFullCoverage: Bool = false,
-    strategy: SearchStrategy = .bfs,
-    allowBoundedExploration: Bool = false,
-    exploreSilentCancellation: Bool = false
+    maxInFlightWork: Int? = nil,
+    maxStreamEmissions: Int? = nil,
+    checkDeadlock: Bool? = nil,
+    checkLiveness: Bool? = nil,
+    allowCancelRaces: Bool? = nil,
+    requireFullCoverage: Bool? = nil,
+    strategy: SearchStrategy? = nil,
+    allowBoundedExploration: Bool? = nil,
+    exploreSilentCancellation: Bool? = nil
 ) -> ProofRule<M> {
-    .options(
-        VerificationOptions(
-            maxStates: maxStates,
-            maxDepth: maxDepth,
-            maxInFlightWork: maxInFlightWork,
-            maxStreamEmissions: maxStreamEmissions,
-            checkDeadlock: checkDeadlock,
-            checkLiveness: checkLiveness,
-            allowCancelRaces: allowCancelRaces,
-            requireFullCoverage: requireFullCoverage,
-            strategy: strategy,
-            allowBoundedExploration: allowBoundedExploration,
-            exploreSilentCancellation: exploreSilentCancellation
-        )
-    )
+    .configureOptions { opts in
+        if let maxStates { opts.maxStates = maxStates }
+        if let maxDepth { opts.maxDepth = maxDepth }
+        if let maxInFlightWork { opts.maxInFlightWork = maxInFlightWork }
+        if let maxStreamEmissions { opts.maxStreamEmissions = maxStreamEmissions }
+        if let checkDeadlock { opts.checkDeadlock = checkDeadlock }
+        if let checkLiveness { opts.checkLiveness = checkLiveness }
+        if let allowCancelRaces { opts.allowCancelRaces = allowCancelRaces }
+        if let requireFullCoverage { opts.requireFullCoverage = requireFullCoverage }
+        if let strategy { opts.strategy = strategy }
+        if let allowBoundedExploration { opts.allowBoundedExploration = allowBoundedExploration }
+        if let exploreSilentCancellation { opts.exploreSilentCancellation = exploreSilentCancellation }
+    }
 }
 
 // swiftlint:enable identifier_name

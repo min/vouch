@@ -53,7 +53,7 @@ enum WrapperClassification {
 }
 
 @MainActor
-enum PresentationDiff {
+package enum PresentationDiff {
     /// Types statically proven to never contain a `ProofIgnored` or `SharedValue` wrapper.
     /// Pre-seeded with standard library leaf types and populated lazily on first inspection.
     private static var knownWrapperFree: Set<ObjectIdentifier> = [
@@ -214,18 +214,62 @@ enum PresentationDiff {
         }
         return mirror.children.contains { containsSharedBox($0.value, in: ids) }
     }
+
+    /// Returns `true` when `value` embeds any ``SharedValue`` bound to a live ``SharedBox``.
+    package nonisolated static func containsLiveSharedBox(_ value: Any) -> Bool {
+        if let shared = value as? any SharedValueProtocol {
+            return shared.hasLiveBox
+        }
+        let mirror = Mirror(reflecting: value)
+        if mirror.children.isEmpty || mirror.displayStyle == .class {
+            return false
+        }
+        return mirror.children.contains { containsLiveSharedBox($0.value) }
+    }
+
+    /// Returns `true` when `value` embeds any ``ProofIgnored`` wrapper (at any nesting depth).
+    package nonisolated static func containsProofIgnored(_ value: Any) -> Bool {
+        if value is any ProofIgnoredProtocol {
+            return true
+        }
+        let mirror = Mirror(reflecting: value)
+        if mirror.children.isEmpty || mirror.displayStyle == .class {
+            return false
+        }
+        return mirror.children.contains { containsProofIgnored($0.value) }
+    }
+
+    /// Non-isolated comparison of `@ProofIgnored` payloads used by `ChamTesting` to count merged states.
+    package nonisolated static func proofIgnoredDiffers(_ old: Any, _ new: Any) -> Bool {
+        if let ignored = old as? any ProofIgnoredProtocol {
+            return ignored.proofIgnoredPayloadDiffers(from: new)
+        }
+        let oldMirror = Mirror(reflecting: old)
+        let newMirror = Mirror(reflecting: new)
+        if oldMirror.displayStyle == .class || newMirror.displayStyle == .class {
+            return false
+        }
+        let oldChildren = oldMirror.children.makeIterator()
+        let newChildren = newMirror.children.makeIterator()
+        while let lhs = oldChildren.next() {
+            guard let rhs = newChildren.next(), lhs.label == rhs.label else { return true }
+            if proofIgnoredDiffers(lhs.value, rhs.value) { return true }
+        }
+        return newChildren.next() != nil
+    }
 }
 
-/// Deduplication used by every slice observer (`observe(\.slice)`, ``StateSlice``, ``ScopedViewModel``).
+/// Deduplication used by every slice observer (`observe(\.slice)`, ``StateSlice``, ``ScopedViewModel``,
+/// and ``ObservableState``).
 @MainActor
-enum PresentationContext {
+public enum PresentationContext {
     /// Boxes whose change triggered the notification currently being delivered. Box-backed
     /// `@SharedValue`s read through to the box, so the previous and next slice compare equal even though
     /// what they render changed; a slice embedding one of these boxes must not be deduplicated.
     static var changedBoxes: Set<ObjectIdentifier> = []
 
     /// `true` when a slice observer that last delivered `old` can skip `new`.
-    static func isUnchanged<Slice: Equatable>(_ old: Slice?, _ new: Slice) -> Bool {
+    public static func isUnchanged<Slice: Equatable>(_ old: Slice?, _ new: Slice) -> Bool {
         guard let old else { return false }
         if let fast = old as? any FastSameStorageCheckable, fast.hasIdenticalStorage(to: new) {
             return changedBoxes.isEmpty || !PresentationDiff.containsSharedBox(new, in: changedBoxes)

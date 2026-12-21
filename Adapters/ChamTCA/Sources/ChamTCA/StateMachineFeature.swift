@@ -67,6 +67,8 @@ public struct StateMachineFeature<M: StateMachine>: Reducer {
             case emitted(M.Intent)
             /// The work ended, optionally with a final intent.
             case finished(M.Intent?)
+            /// The work's effect was cancelled externally (outside `.cancel(_:)` / `.cancelAllWork` / `shouldCancel`).
+            case externallyCancelled
         }
 
         let id: UUID
@@ -194,7 +196,10 @@ public struct StateMachineFeature<M: StateMachine>: Reducer {
             let matched = state.inFlight.filter { $0.origin == origin }
             guard !matched.isEmpty else { return .none }
             state.inFlight.removeAll { $0.origin == origin }
-            var effects = matched.map { Effect<Action>.cancel(id: WorkCancelID(id: $0.id)) }
+            var effects = matched.map { entry -> Effect<Action> in
+                InternalCancelRegistry.markCancelled(entry.id)
+                return .cancel(id: WorkCancelID(id: entry.id))
+            }
             if let cancelIntent = machine.cancellationIntent(for: origin) {
                 effects.append(dispatch(cancelIntent, into: &state))
             }
@@ -203,7 +208,10 @@ public struct StateMachineFeature<M: StateMachine>: Reducer {
         case .cancelAllWork:
             let cancelled = state.inFlight
             state.inFlight.removeAll()
-            return .merge(cancelled.map { .cancel(id: WorkCancelID(id: $0.id)) })
+            return .merge(cancelled.map { entry in
+                InternalCancelRegistry.markCancelled(entry.id)
+                return .cancel(id: WorkCancelID(id: entry.id))
+            })
 
         case .work(let event):
             // The gate: work that was cancelled or already finished is no longer registered, and
@@ -216,6 +224,10 @@ public struct StateMachineFeature<M: StateMachine>: Reducer {
                 state.inFlight.remove(at: index)
                 guard let intent else { return .none }
                 return dispatch(intent, into: &state)
+            case .externallyCancelled:
+                let entry = state.inFlight.remove(at: index)
+                guard let cancelIntent = machine.cancellationIntent(for: entry.origin) else { return .none }
+                return dispatch(cancelIntent, into: &state)
             }
         }
     }
@@ -246,7 +258,10 @@ public struct StateMachineFeature<M: StateMachine>: Reducer {
         if !cancelled.isEmpty {
             let cancelledIDs = Set(cancelled.map(\.id))
             state.inFlight.removeAll { cancelledIDs.contains($0.id) }
-            effects += cancelled.map { .cancel(id: WorkCancelID(id: $0.id)) }
+            effects += cancelled.map { entry in
+                InternalCancelRegistry.markCancelled(entry.id)
+                return .cancel(id: WorkCancelID(id: entry.id))
+            }
         }
 
         for item in spawned {
@@ -267,37 +282,92 @@ public struct StateMachineFeature<M: StateMachine>: Reducer {
         let priority: TaskPriority? = if case .background(let priority) = executor { priority } else { nil }
 
         return .run(priority: priority) { [clock, mainActorRunner, baseServices] send in
-            if let debounce, debounce > .zero {
-                try await clock.sleep(for: debounce)
-            }
-            guard !Task.isCancelled else { return }
             let sink = IntentSink<M.Intent>(
                 send: { intent in await send(.work(WorkEvent(id: id, delivery: .emitted(intent)))) },
                 finish: { intent in await send(.work(WorkEvent(id: id, delivery: .finished(intent)))) }
             )
-            let services = baseServices.merging(ServiceValues.current)
-            await ServiceValues.$current.withValue(services) {
-                switch executor {
-                case .background:
-                    await runner(work, sink)
-                case .mainActor:
-                    if let mainActorRunner {
-                        await mainActorRunner(work, sink)
-                    } else {
-                        reportIssue(
-                            "Work \(work) asks for the .mainActor executor, but the reducer has no onMainActor: "
-                                + "handler; it ran on the background handler instead."
-                        )
-                        await runner(work, sink)
-                    }
+            let reconciled = ExternalCancelGate()
+            let reconcileExternalCancellation: @Sendable () -> Void = {
+                guard !sink.hasFinished, reconciled.claim() else { return }
+                guard !InternalCancelRegistry.consumeCancelled(id) else { return }
+                // TCA's `Send` drops actions sent from a cancelled task, so external cancellations must
+                // reconcile from a fresh task outside the cancelled effect.
+                Task { @MainActor in
+                    send(.work(WorkEvent(id: id, delivery: .externallyCancelled)))
                 }
             }
-            // Deregisters work that ended without a final intent.
-            if !sink.hasFinished {
-                await send(.work(WorkEvent(id: id, delivery: .finished(nil))))
+
+            await withTaskCancellationHandler {
+                do {
+                    if let debounce, debounce > .zero {
+                        try await clock.sleep(for: debounce)
+                    }
+                    guard !Task.isCancelled else {
+                        reconcileExternalCancellation()
+                        return
+                    }
+                    let services = baseServices.merging(ServiceValues.current)
+                    await ServiceValues.$current.withValue(services) {
+                        switch executor {
+                        case .background:
+                            await runner(work, sink)
+                        case .mainActor:
+                            if let mainActorRunner {
+                                await mainActorRunner(work, sink)
+                            } else {
+                                reportIssue(
+                                    "Work \(work) asks for the .mainActor executor, but the reducer has no onMainActor: "
+                                        + "handler; it ran on the background handler instead."
+                                )
+                                await runner(work, sink)
+                            }
+                        }
+                    }
+                    if Task.isCancelled {
+                        reconcileExternalCancellation()
+                    } else if !sink.hasFinished, reconciled.claim() {
+                        // Deregisters work that ended without a final intent.
+                        await send(.work(WorkEvent(id: id, delivery: .finished(nil))))
+                    }
+                } catch {
+                    if Task.isCancelled {
+                        reconcileExternalCancellation()
+                    } else if !sink.hasFinished, reconciled.claim() {
+                        await send(.work(WorkEvent(id: id, delivery: .finished(nil))))
+                    }
+                }
+            } onCancel: {
+                reconcileExternalCancellation()
             }
         }
         .cancellable(id: WorkCancelID(id: id))
+    }
+}
+
+/// Distinguishes cancellations initiated by `StateMachineFeature` itself (which already updated
+/// `state.inFlight` and dispatched any `cancellationIntent`) from external TCA effect cancellations.
+private enum InternalCancelRegistry {
+    private static let cancelled = LockIsolated<Set<UUID>>([])
+
+    static func markCancelled(_ id: UUID) {
+        _ = cancelled.withValue { $0.insert(id) }
+    }
+
+    static func consumeCancelled(_ id: UUID) -> Bool {
+        cancelled.withValue { $0.remove(id) != nil }
+    }
+}
+
+/// Ensures at most one terminal reconciliation (`.externallyCancelled` or `.finished(nil)`) fires per effect.
+private final class ExternalCancelGate: Sendable {
+    private let claimed = LockIsolated(false)
+
+    func claim() -> Bool {
+        claimed.withValue { flag in
+            guard !flag else { return false }
+            flag = true
+            return true
+        }
     }
 }
 

@@ -153,7 +153,7 @@ public struct SignpostStateMachine<Base: StateMachine>: StateMachine {
     public func reduce(_ state: inout State, intent: Intent) -> [Work] {
         #if canImport(os)
             let signposter = OSSignposter(subsystem: subsystem, category: category)
-            let interval = signposter.beginInterval("reduce", "\(String(describing: intent), privacy: .public)")
+            let interval = signposter.beginInterval("reduce", "\(String(describing: intent), privacy: .private)")
             defer { signposter.endInterval("reduce", interval) }
             return base.reduce(&state, intent: intent)
         #else

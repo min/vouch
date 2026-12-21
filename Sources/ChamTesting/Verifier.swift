@@ -1355,8 +1355,6 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             )
         }
 
-        /// Applies `intent`'s cooperative cancellation to `base`, adds the spawned work, and emits the
-        /// transition (plus the non-cooperative raced variant when `allowCancelRaces` is on).
         func emitDispatch(
             _ event: Event,
             intent: M.Intent,
@@ -1367,6 +1365,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             isTerminal: Bool = false,
             alsoCancel: (InFlightEntry) -> Bool = { _ in false }
         ) {
+            // Applies `intent`'s cooperative cancellation to `base`, adds the spawned work, and emits the
+            // transition (plus the non-cooperative raced variant when `allowCancelRaces` is on).
             var nextState = snap.state
             let spawned = machine.reduce(&nextState, intent: intent)
             // Work that already lost a cancel race is no longer registered, so it cannot be cancelled again.

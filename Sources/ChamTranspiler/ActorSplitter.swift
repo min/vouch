@@ -114,8 +114,8 @@ public struct ActorSplitter: Sendable {
             if SwiftASTWalk.containsAwait(expr) { throw unsupportedAwait(method, what) }
         }
 
-        /// The value produced by an awaited call is only modelled for `choose(in:)`.
         func requireModelledValue(_ inner: SwiftExpr) throws {
+            // The value produced by an awaited call is only modelled for `choose(in:)`.
             try requireNoAwait(inner, "nested await inside `await \(SwiftASTWalk.describe(inner))`")
             guard isChooseCall(inner) else {
                 throw SwiftTranspileError(
@@ -135,8 +135,8 @@ public struct ActorSplitter: Sendable {
             var currentLabel = entryLabel
             var buffer: [SwiftStmt] = []
 
-            /// Ends the current atomic step at a suspension point and starts a new one on resume.
             func suspend(hint: String) {
+                // Ends the current atomic step at a suspension point and starts a new one on resume.
                 let resumeLabel = freshLabel(hint)
                 steps.append(
                     ActorAtomicStep(
@@ -150,8 +150,8 @@ public struct ActorSplitter: Sendable {
                 currentLabel = resumeLabel
             }
 
-            /// Branches BEFORE any await inside the alternatives, re-joining for the statements that follow.
             func emitBranches(_ branches: [[SwiftStmt]], remaining: [SwiftStmt]) throws {
+                // Branches BEFORE any await inside the alternatives, re-joining for the statements that follow.
                 let joinLabel = remaining.isEmpty ? exitLabel : freshLabel("join")
                 for branch in branches {
                     try emitRegion(entryLabel: currentLabel, stmts: buffer + branch, exitLabel: joinLabel)

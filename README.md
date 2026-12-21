@@ -73,7 +73,7 @@ targets: [
 
 ### Describe a refresh
 
-This feed tracks only the request phase. A refresh starts one operation named `"fetch"`. The reducer declares both possible outcomes alongside the operation.
+In a `StateMachine`, inputs are modelled as an `Intent` enum, async outputs are `AsyncWork` values, and `reduce(_:intent:)` is the transition function that updates `State` and returns any work to start. In this feed example, a `.refresh` input starts one `"fetch"` operation and declares both possible completion outcomes (`.loaded` and `.failed`) alongside it.
 
 ```swift
 import Vouch

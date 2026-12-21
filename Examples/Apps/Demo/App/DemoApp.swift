@@ -1,5 +1,5 @@
+import ChamExamples
 import SwiftUI
-import VerityExamples
 
 /// Hosts the four example screens with in-memory services, so they can be run and UI-tested.
 @main
@@ -42,7 +42,7 @@ struct DemoApp: App {
                         }
                     }
                 }
-                .navigationTitle("Verity examples")
+                .navigationTitle("Cham examples")
             }
         }
     }

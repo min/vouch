@@ -1,5 +1,5 @@
 // Swift Concurrency actor with an optional: the cached token is `nil` until the first fetch.
-// Run: swift run verity Examples/OptionalToken.swift
+// Run: swift run cham Examples/OptionalToken.swift
 
 @Tasks(2)
 @NoDeadlock

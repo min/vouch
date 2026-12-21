@@ -1,186 +1,94 @@
 <div align="center">
 
-<img alt="Verity" src="assets/verity-icon.png" width="144" height="144">
+<img alt="Cham" src="assets/cham-icon.png" width="144" height="144">
 
-<h1>Verity</h1>
+<h1>Cham</h1>
 
 <p>
-  <strong>Formal verification and proofs for Swift 6 — write your feature's state and async logic once, run it in SwiftUI or UIKit, and formally prove your <code>Intent</code>s and invariants in <code>swift test</code>.</strong>
+  <strong>Cham (참, "true") — Formal verification for Swift state machines in <code>swift test</code></strong>
 </p>
 
 <p>
   <img src="https://img.shields.io/badge/Swift-6.0-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift 6.0">
-  <img src="https://img.shields.io/badge/Platforms-iOS%2017+%20%7C%20macOS%2014+%20%7C%20visionOS%201+-0F172A?style=flat-square" alt="Platforms">
+  <img src="https://img.shields.io/badge/Platforms-iOS%2017+%20%7C%20macOS%2014+%20%7C%20tvOS%2017+%20%7C%20watchOS%2010+%20%7C%20visionOS%201+-0F172A?style=flat-square" alt="Platforms: iOS 17+, macOS 14+, tvOS 17+, watchOS 10+, visionOS 1+">
   <img src="https://img.shields.io/badge/Core%20targets-zero%20dependencies-34D399?style=flat-square" alt="Core targets have zero dependencies">
   <img src="https://img.shields.io/badge/License-MIT-0F172A?style=flat-square" alt="MIT License">
-  <img src="https://img.shields.io/badge/Coverage-96.7%25-6366F1?style=flat-square" alt="96.7% Coverage">
+  <img src="https://img.shields.io/badge/Coverage-96.7%25-6366F1?style=flat-square" alt="96.7% Coverage" title="Coverage reported in commit 59cff99">
 </p>
 
 <p>
-  <a href="#what-is-verity">What</a> ·
-  <a href="#why-verity">Why</a> ·
-  <a href="#how-it-works">How It Works</a> ·
-  <a href="#how-verity-proves-your-code">Under the Hood</a> ·
-  <a href="#modules">Modules</a> ·
   <a href="#installation">Installation</a> ·
-  <a href="#documentation">Docs</a> ·
-  <a href="#cli-quick-start">CLI</a>
+  <a href="#walkthrough">Walkthrough</a> ·
+  <a href="#how-a-proof-is-generated-from-your-code">How proofs work</a> ·
+  <a href="#what-a-pass-means-and-what-it-does-not">Proof scope</a> ·
+  <a href="#modules">Modules</a> ·
+  <a href="#examples-and-integrations">Examples</a> ·
+  <a href="#standalone-cli">CLI</a> ·
+  <a href="#documentation">Docs</a>
 </p>
 
 </div>
 
----
+Can a feed get stuck in `.loading` if a refresh fails or gets cancelled? Cham uses model checking to answer questions like this about the Swift code that drives your screen.
 
-## What is Verity?
-
-Verity brings **formal verification** (exhaustive model checking) and **formal proofs** directly into everyday Swift 6 development — without maintaining a separate spec file that drifts from production code.
-
-Most hard app bugs happen when **state updates** and **async tasks** (network requests, background work, cancellations) collide in unexpected orders. Verity separates **what your feature should do** from **actually running async tasks** so the exact same code can both power your UI and be formally proved:
+A `StateMachine` represents each event as an `Intent`. Its reducer, `reduce(_:intent:)`, updates state synchronously and describes any asynchronous work to start. Keeping the reducer deterministic lets you use it in two places.
 
 <p align="center">
-  <img alt="Verity overview — Your Feature Logic runs live in your SwiftUI/UIKit app and is formally proved in swift test" src="assets/verity-architecture.png" width="600">
+  <img alt="The same feature logic drives state updates and async work in the app and supplies the transitions checked in tests." src="assets/cham-architecture.png" width="600">
 </p>
 
-1. **Describe your feature's rules once (`StateMachine`)** — Define the `Intent`s (user or system events like `.refresh`, `.selectFilter`, or `.logout`) your feature accepts, how state updates immediately, and what async tasks should run. No `Task {}` or networking code lives here.
-2. **Run it live in your app (`ViewModel`)** — Drives SwiftUI (`@Observable`, two-way bindings) or UIKit (`observe`, `AsyncStream`), runs heavy tasks off the main thread automatically, cancels stale work, and applies results back on the main thread one at a time.
-3. **Write formal proofs in tests (`VerityTesting`)** — Inside `swift test`, declare which `Intent`s can fire along with **safety invariants** (rules that must always hold) and **liveness properties** (things that must eventually finish). Verity exhaustively explores **every reachable order** of those `Intent`s, late/out-of-order async responses, failures, and mid-flight cancellations — without UI tests, sleeps, or flaky mocks.
+- In the app, `ViewModel` runs the work and sends its results back to the reducer on `@MainActor`. SwiftUI and UIKit can observe the resulting state.
+- In tests, `ChamTesting` calls the reducer with the intents and work outcomes you declare. It explores their reachable orderings without running the work or driving the UI.
 
-Beyond app features, Verity also ships an **experimental** standalone TLA+ model checker and Swift `actor` transpiler (`VerityCore`, `VerityTranspiler`, `verity` CLI) for checking concurrent algorithms, Swift `actor` `await` reentrancy, and `.tla`/`.cfg` specs. The transpiler accepts a small, documented subset of Swift and rejects the rest; the TLA+ engine is checked against the reference TLC model checker on a corpus of specs in CI, which shows agreement on that corpus and not on TLA+ in general ([details](docs/CLIAndTLA.md#conformance-with-tlc)).
+## Installation
 
----
+Cham 0.2.0 uses Swift 6.0 and supports iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, and later versions.
 
-## Why Verity?
-
-### Unit tests check examples. Formal proofs check every reachable interleaving.
-
-<p align="center">
-  <img alt="Unit Tests vs. Verity Formal Proofs — one scripted path vs. every reachable order of declared intents, late responses, and mid-flight cancels" src="assets/verity-verification-flow.png" width="600">
-</p>
-
-The hardest bugs to catch in real apps aren't simple logic errors — they're **timing and concurrency bugs**:
-
-- A slow network response arrives late and overwrites newer data.
-- A user logs out while three requests are in flight, and a late completion puts stale data back on screen.
-- A cancellation arrives a millisecond after a background task already finished.
-- A partial error or retry leaves a loading spinner stuck forever.
-- A Swift `actor` suspends at `await`, another task enters and changes state, and the first task resumes with stale assumptions.
-
-| | Traditional Unit Tests | Verity Formal Proofs |
-|---|---|---|
-| **What you write** | Step-by-step scripted scenarios | Formal **invariants** that must always hold (e.g., *"never show data after logout"*) and **liveness** properties that must eventually hold (e.g., *"loading always finishes"*) |
-| **Async & timing edge cases** | Easy to miss or flaky with timers | Exhaustively explores **every reachable order** of your declared `Intent`s, late or failed async responses, and cancellations within your proof bounds |
-| **When a bug exists** | Only caught if you scripted that exact sequence | Prints the **shortest counterexample trace** to reproduce it (under the default BFS search), plus a Swift skeleton that replays the trace |
-| **Spec drift** | — | **Zero** — proves your **real production feature logic** directly instead of a separate model |
-
-### Built for Production Swift Apps
-
-- **Zero app-binary bloat** — Your app target imports only `Verity`. The verification engine (`VerityTesting`) lives exclusively in your test target.
-- **Works with SwiftUI & UIKit** — Native `@Observable` + `Binding` support for SwiftUI, and deduplicated `observe` / `AsyncStream` APIs for `UIViewController` and `UIView`.
-- **Strict Swift 6, dependency-free core** — Builds cleanly with `-warnings-as-errors` and zero `@unchecked Sendable`. `Verity`, `VerityTesting`, and the engine targets link no third-party code; the package declares `swift-syntax` only for the optional `VerityMacros` product (SwiftPM still resolves it when you add the package).
-- **Self-checked** — This repo's test suite uses Verity to exhaustively check a hand-written model of `ViewModel`'s reentrant dispatch, cancellation gate, and task cleanup (safety properties of the model, not of the `ViewModel` source itself), alongside tests of the live `ViewModel`.
-
----
-
-## How It Works
-
-### 1. Hook up your feature in your app (`import Verity`)
-
-Your `StateMachine` handles state transitions synchronously on the main thread, and `ViewModel` executes any returned async tasks in the background:
+Add `https://github.com/min/cham.git` in Xcode or use these entries in `Package.swift`. The package is pre-1.0, so the example limits updates to the 0.2.x series.
 
 ```swift
-import Verity
-
-let viewModel = ViewModel(DashboardMachine()) { task in
-    switch task {
-    case .fetchDashboard: try await api.fetchDashboard()
-    case .filterItems(let filter, _): await filterEngine.run(filter)
-    }
-}
+dependencies: [
+    .package(url: "https://github.com/min/cham.git", .upToNextMinor(from: "0.2.0")),
+],
+targets: [
+    .target(
+        name: "MyApp",
+        dependencies: [.product(name: "Cham", package: "cham")]
+    ),
+    .testTarget(
+        name: "MyAppTests",
+        dependencies: [
+            "MyApp",
+            .product(name: "ChamTesting", package: "cham"),
+        ]
+    ),
+]
 ```
 
-### 2. Write a formal proof in your tests (`import VerityTesting`)
+`Cham` and `ChamTesting` have no third-party dependencies. SwiftPM still resolves `swift-syntax` when you add the package because it powers the compiler plugin for the optional `ChamMacros` product.
 
-Instead of scripting one happy path, declare which `Intent`s can fire (and how many times) alongside the **invariants** and **liveness** rules your proof must satisfy:
+## Walkthrough
+
+### Describe a refresh
+
+This feed tracks only the request phase. A refresh starts one operation named `"fetch"`. The reducer declares both possible outcomes alongside the operation.
 
 ```swift
-import Testing
-import VerityTesting
+import Cham
 
-@Test func verifyDashboard() {
-    let result = DashboardMachine().verify {
-        // Declared intents to explore (with preconditions & bounds)
-        allow(.refresh)
-            .unless(\.phase == .loading)
-            .upTo(2)
-
-        allow(each: DashboardMachine.Filter.self, via: DashboardMachine.Intent.selectFilter)
-            .upTo(2)
-
-        // Rules that must ALWAYS hold (across every timing & order)
-        whenever(!\.isFiltering && \.displayedFilter != nil)
-            .mustHold("settled filter matches selection", \.displayedFilter == \.filter)
-
-        whenever(\.phase == .failed)
-            .mustNotHold("no filter shown during failure", \.displayedFilter != nil)
-
-        neverDecreases("generation is monotonic", \.generation)
-
-        // Rules that must EVENTUALLY happen (no stuck spinners)
-        whenever(\.phase == .loading)
-            .mustEventually("loading settles", \.phase != .loading)
-
-        eventuallyFinishes("filtering settles", \.isFiltering)
-
-        // Anti-vacuity checks & background cancellation-race exploration
-        mustReach("loaded", \.phase == .loaded)
-        simulateCancelRaces()
-        requireFullCoverage()
-    }
-    #expect(result.passed, "\(result.report)")
-}
-```
-
-### 3. When a proof fails, Verity prints the shortest counterexample
-
-```text
-FAIL  BuggyFeedMachine — INVARIANT VIOLATED: noDataWhenLoggedOut
-      12 distinct states, 12 transitions (1.46ms)
-
-Counterexample trace (4 states):
-  State 1: <Init>
-     phase = idle
-     isLoggedIn = true
-     activeRequestID = 0
-     displayedVersion = 0
-  State 2: <user: tapRefresh>
-   * phase: idle -> loading
-   * activeRequestID: 0 -> 1
-   * inFlight = [fetchFeed(requestID: 1)]
-  State 3: <user: tapLogout>
-   * phase: loading -> idle
-   * isLoggedIn: true -> false
-     inFlight = [fetchFeed(requestID: 1)]
-  State 4: <work fetchFeed(requestID: 1) -> fetchSucceeded(requestID: 1)>
-   * phase: idle -> loaded
-   * displayedVersion: 0 -> 1
-   * inFlight = []
-```
-
-Lines marked `*` are the fields that changed in that step. Here the late `fetchSucceeded` put data back on screen after logout.
-
----
-
-## How Verity Proves Your Code
-
-### How a proof is generated from your code
-
-There is no separate spec and no code generation. A proof is your own `reduce` function, called on every state the feature can reach. Take a small machine:
-
-```swift
 struct FeedMachine: StateMachine {
-    enum Phase: Hashable, Sendable { case idle, loading, loaded, failed }
-    struct State: Hashable, Sendable { var phase = Phase.idle }
-    enum Intent: Hashable, Sendable { case refresh, loaded, failed }
+    enum Phase: Hashable, Sendable {
+        case idle, loading, loaded, failed
+    }
+
+    struct State: Hashable, Sendable {
+        var phase = Phase.idle
+    }
+
+    enum Intent: Hashable, Sendable {
+        case refresh, loaded, failed
+    }
+
     typealias Work = AsyncWork<String, Intent>
     let initialState = State()
 
@@ -189,158 +97,201 @@ struct FeedMachine: StateMachine {
         case .refresh:
             state.phase = .loading
             return [.throwing("fetch", onSuccess: .loaded, onFailure: .failed)]
-        case .loaded: state.phase = .loaded; return []
-        case .failed: state.phase = .failed; return []
+        case .loaded:
+            state.phase = .loaded
+            return []
+        case .failed:
+            state.phase = .failed
+            return []
         }
     }
 }
 ```
 
-and a proof that declares `allow(.refresh).unless(\.phase == .loading).upTo(1)`. Verity builds this graph, where each node is a **snapshot**: your `State`, the bag of work currently in flight, and how much of each `.upTo` budget is used.
+### Run the request in the app
 
-```text
-(idle, in flight: —)
-   └─ user: refresh ─────────────▶ (loading, in flight: fetch)
-                                      ├─ work: fetch succeeds ─▶ (loaded, in flight: —)
-                                      └─ work: fetch fails ────▶ (failed, in flight: —)
+Supply the fetch function when you create the view model. Since the machine has only one operation, the handler can ignore its name.
+
+```swift
+@MainActor
+func makeFeedViewModel(
+    fetch: @escaping @Sendable () async throws -> Void
+) -> ViewModel<FeedMachine> {
+    ViewModel(FeedMachine(), run: { _ in try await fetch() })
+}
 ```
 
-From every snapshot, Verity generates each possible next step by calling your code:
+Calling `viewModel.send(.refresh)` sets the phase to `.loading` before the request runs. For this `.throwing` work item, a normal return delivers `.loaded` and an error delivers `.failed`.
 
-1. **An allowed intent fires.** For each `allow(...)` rule whose `.when` / `.unless` holds and whose `.upTo` budget remains, it calls `reduce(&state, intent:)`. The work items `reduce` returns are added to the in-flight bag, and anything your machine's `shouldCancel` or a cancel group supersedes is removed, exactly as `ViewModel` does at runtime.
-2. **An in-flight work item completes.** For each item in the bag and each outcome it declares (`onSuccess` and `onFailure` above), it removes the item and calls `reduce` with that outcome. Any item can complete at any time, which is what produces late and out-of-order responses. A stream emits without leaving the bag; a *finite* stream (`.stream(_:emits:onSuccess:onFailure:)`, for example a server-sent reply) also has terminal outcomes that end it.
-3. **An in-flight intent is cancelled.** If the machine declares a `cancellationIntent`, it drops that intent's work and dispatches it. `simulateCancelRaces()` adds the case where the result was already on its way when the cancel landed.
+### Check that loading ends
 
-Two snapshots with equal keys are the same node, so the search ends when no step produces a new snapshot. The key is the state itself when `State` is `Hashable`, or the compact `ProofKey` you project it onto when it is not (see below). Your rules are then evaluated on that graph:
+Allow at most one refresh per path. Assuming the fetch eventually finishes, the machine must always leave `.loading`. That liveness rule alone would pass even if the machine always succeeded. The two `mustReach` rules check that both success and failure are reachable.
 
-- **Safety** (`always`, `never`, `whenever(...).mustHold`) is checked on every generated state, and **transition rules** (`neverDecreases`, `onEveryTransition`) on every edge. The default breadth-first search finds the shortest path to a violation.
-- **Liveness** (`mustEventually`, `eventuallyFinishes`, `eventually`, `alwaysEventually`) is checked by finding cycles (Tarjan SCC) and dead ends that never satisfy the property. A cycle only counts if it is *fair*: ordinary work that stays in flight is assumed to complete eventually, so a loop that merely ignores a pending response is not a counterexample.
-- **Anti-vacuity** (`mustReach`, `requireFullCoverage`) fails the proof if an expected state was never reached or a declared intent never had any effect.
+```swift
+import Testing
+import ChamTesting
+@testable import MyApp
 
-The standalone engine works the same way one level down: for a Swift `actor` spec, `VerityTranspiler` splits each `async` method at its statement-level `await`s into atomic program-counter steps, and `VerityCore` explores every interleaving of `@Tasks(N)` concurrent callers.
+@Test func refreshSettles() {
+    let result = FeedMachine().verify {
+        allow(.refresh).unless(\.phase == .loading).upTo(1)
+        whenever(\.phase == .loading).mustEventually("loading settles", \.phase != .loading)
+        mustReach("loaded", \.phase == .loaded)
+        mustReach("failed", \.phase == .failed)
+        requireFullCoverage()
+    }
+    #expect(result.passed, "\(result.report)")
+    #expect(result.isExhaustive)
+    #expect(result.statistics.distinctStates == 4)
+    #expect(result.statistics.transitionsExplored == 3)
+}
+```
 
-### What a pass means, and what it does not
+Only `.refresh` is an external intent. The fetch supplies the other two intents. The first transition uses the entire refresh budget, so the graph ends at `.loaded` or `.failed`.
 
-> **A passing proof guarantees:** for the intents you declared, the outcomes your work declares, and the `.upTo` budgets you set, **no ordering** of intents, completions, and cancellations violates your invariants or gets stuck in a fair cycle that never satisfies a liveness rule.
+```text
+(idle, no work)
+  └─ .refresh → (loading, fetch in flight)
+                   ├─ .loaded → (loaded, no work)
+                   └─ .failed → (failed, no work)
+```
 
-- **A pass is exhaustive or it is not a pass.** If `maxStates`, `maxDepth`, or `maxInFlightWork` cuts the search short, `result.passed` is `false` and liveness is reported as not checked. Opt in with `allowBoundedExploration()` to accept a bounded check; the report is then headed `PASS (BOUNDED CHECK - NOT A PROOF)`. The CLI prints `INCOMPLETE` and exits with code 3.
-- **Only declared behaviour is explored.** An intent you did not `allow`, or an outcome your work does not declare, is not part of the proof.
-- **A sliced proof proves the slice.** `ignoreWork`, `sliceWork`, `sliceTerminalWork`, and `ignoreExternalCancellations()` let a large machine be proved in focused parts by leaving out completions or cancellations. The result then has `isExhaustive == false` and the report carries a `NOTE` naming what was left out.
-- **Dynamic work is assumed, not checked.** `.dynamic` and `.dynamicStream` work declares no outcomes, so a proof must supply them (`sliceWork`, `ignoreWork`, `onWork`) and the runtime cannot check what is delivered. Such a result carries `.dynamicWorkOutcomesAssumed`, is not exhaustive, and says so in its report. `.fireAndForget` work is modelled exactly.
-- **A `ProofKey` is an abstraction you vouch for.** For data-heavy state (message lists, free text) you can give the machine a compact `ProofKey` so `State` only needs `Equatable`. States with the same key are explored once, so the key must hold everything the reducer branches on. When states that differ were merged under one key, the report says how many (`result.projectedStatesMerged`).
-- **`@ProofIgnored` fields are outside the proof.** They are excluded from state identity. Invariants that read them are still evaluated on every generated state, but if your reducer *branches* on an ignored field, only the first value seen is explored. Keep control flow on ordinary fields.
-- **Streams are not assumed to emit.** A liveness rule that depends on a stream delivering something fails. Stream emissions are explored up to `maxStreamEmissions` (default 2) per stream, which the report notes.
-- **Cancelling without a `cancellationIntent`** (`cancelAllWork()`, or `cancel(_:)` on a machine that declares none) is explored only when you add `simulateSilentCancellation()`.
-- **The work itself is not executed.** The proof covers your state logic for every outcome; that your network call really produces one of the declared outcomes is up to the handler you pass to `ViewModel`. Where the runtime can see a handler break that contract (an undeclared outcome, single-shot work or a finite stream that ends without delivering one), it reports a runtime issue through `\.runtimeIssue` instead of staying silent.
-- **The actor transpiler accepts a subset of Swift** and rejects everything else with an error instead of guessing. See [CLI, Swift Actors & TLA+](docs/CLIAndTLA.md) for the list.
+[ReadmeExampleTests.swift](Tests/ChamTests/ReadmeExampleTests.swift) checks these four snapshots and three transitions. Run it from the repository root with `swift test --filter ReadmeExampleTests`.
 
----
+### What if the request is cancelled?
+
+`FeedMachine` uses the default `cancellationIntent(for:)`, which returns `nil`. If the app calls `viewModel.cancel(.refresh)` while the fetch is in flight, the work disappears without sending an intent. The proof above excludes that case.
+
+Add `simulateSilentCancellation()` inside the same `verify` block. The `loading settles` rule now fails. Here is the counterexample from `result.report`.
+
+```text
+Counterexample trace (3 states):
+  State 1: <Init>
+     phase = idle
+  State 2: <user: refresh>
+   * phase: idle -> loading
+   * inFlight = [fetch]
+  State 3: <cancel(refresh) [no cancellationIntent]>  <-- cycle starts here
+     (state unchanged)
+   * inFlight = []
+  --> loops back to State 3
+```
+
+The last state can persist forever. Nothing remains to deliver `.loaded` or `.failed`. To handle `cancel(.refresh)`, add a `.cancelled` intent, return it from `cancellationIntent(for:)` for `.refresh`, and reset the phase to `.idle` in the reducer. A call to `cancelAllWork()` would still drop the work silently.
+
+## How a proof is generated from your code
+
+A scripted test chooses one sequence of events. A proof describes which steps are possible and which properties should hold across the resulting graph. For a `StateMachine`, the verifier calls your Swift reducer directly. No separate specification or translation to TLA+ is required.
+
+<p align="center">
+  <img alt="A scripted test follows one refresh to success. A proof can also explore declared intents, late responses and cancellations, and show the path to a violation." src="assets/cham-verification-flow.png" width="600">
+</p>
+
+Each node is a **snapshot**. Its key combines the state's `ProofKey`, the work in flight (including duplicate requests and their originating intents), the amount of each `.upTo` budget used, and any stream emission counts. This is why `.loading` with a pending fetch and `.loading` after cancellation are different nodes.
+
+From each snapshot, the verifier considers every enabled step.
+
+- **External intents.** An `allow` rule can fire when its guard holds and its budget permits. For each intent it dispatches, the verifier calls `reduce`, removes work cancelled by `shouldCancel` or a cancel group, and adds the returned work.
+- **Work outcomes.** Any pending request can finish next. The verifier tries each declared outcome in turn. A stream can emit repeatedly and stays in flight until cancellation or a terminal outcome. A `.fireAndForget` item finishes without sending an intent.
+- **Cancellation.** By default, the verifier explores external cancellation when `cancellationIntent(for:)` returns an intent. `simulateCancelRaces()` also allows a result already on its way to arrive once after cancellation. `simulateSilentCancellation()` covers `cancelAllWork()` and calls to `cancel(_:)` for which the machine returns no cancellation intent.
+
+**Safety** rules such as `always` and `never` check the initial state and every generated successor. Transition rules such as `neverDecreases` and `onEveryTransition` check each edge. These checks run before the verifier merges equivalent snapshots. The default breadth-first search finds a shortest path to a safety violation.
+
+**Liveness** rules such as `mustEventually` check the completed graph for states where progress can stop and cycles where the required condition never holds. The checker assumes that a request or finite stream that remains able to finish will eventually finish. This is called *weak fairness*. It makes no such assumption about external intents, cancellations, or stream emissions.
+
+**Reachability and coverage** guard against passing a check because the relevant path was never exercised. `mustReach` requires a matching state somewhere in the graph. `requireFullCoverage()` requires each declared external intent to change state or in-flight work at least once.
+
+## What a pass means, and what it does not
+
+For an exhaustive check, assert both `result.passed` and `result.isExhaustive`. Together they mean the verifier explored the declared model and found no reachable violation of the safety rules or fair execution that breaks a liveness rule.
+
+The scope comes from your inputs. The feed proof covers one refresh with two possible outcomes. Its `.unless` guard and `.upTo(1)` budget constrain the proof only. The app can still send a second refresh.
+
+### Reading the result
+
+On failure, read `result.report` for the reason and any counterexample. For a regression test, start with `result.swiftTestSnippet` and add your own assertion. If a run passes with `isExhaustive == false`, check `result.boundsHit` for the reason.
+
+| What limited the search | How to interpret the result |
+|---|---|
+| `maxStates`, `maxDepth`, or `maxInFlightWork` cut off exploration | The run fails by default and skips liveness checks. With `allowBoundedExploration()`, it can return `PASS (BOUNDED CHECK - NOT A PROOF)`. |
+| A stream reached `maxStreamEmissions` | The default is two emissions per stream. The report flags the limit. Finite streams can still finish after reaching it. |
+| `sliceWork`, `sliceTerminalWork`, `ignoreWork`, or excluded external cancellations | The result covers only the slice. `ignoreExternalCancellations()` is flagged when it actually removes a possible cancellation. |
+| `.dynamic` or `.dynamicStream` work | These declare no outcomes. Supply the possibilities with `onWork` or `sliceWork`, or exclude the work with `ignoreWork`. Otherwise verification fails. The result records `.dynamicWorkOutcomesAssumed` in `boundsHit`. |
+
+### Choosing what counts as the same state
+
+When `State` is `Hashable`, the default `ProofKey` is the state itself. For large payloads, implement `proofKey(for:)` to project an `Equatable & Sendable` state onto a smaller, hashable key. For a display-only field, `@ProofIgnored` excludes its value from synthesized equality and hashing.
+
+The verifier checks invariants on each generated state, but only the first state for a given snapshot key drives further exploration, liveness, and `mustReach`. The key must preserve every distinction that affects those checks or the reducer's decisions. Never branch on an ignored field.
+
+`result.projectedStatesMerged` counts generated states that differed from the state already stored under the same custom key. The verifier cannot tell whether the projection is sound.
+
+### Checking the runtime
+
+A proof does not run network calls, check UI wiring, or establish that a service fulfills its contract. `ViewModel` reports detectable contract violations through `\.runtimeIssue`, including an `execute:` handler returning an undeclared outcome. Dynamic work has no declared outcomes to validate against. Use `TestDriver` or live view model tests to exercise the handlers.
+
+The repository also [checks a hand-written model of `ViewModel`](Tests/ChamTests/ViewModelFormalProofTests.swift) for dispatch, cancellation, and task cleanup. Those safety results apply to the model. Separate tests exercise the implementation.
 
 ## Modules
 
-Verity is split into focused SwiftPM products — most apps only need **`Verity`** (in the app target) and **`VerityTesting`** (in tests). The lower-level TLA+ and Swift `actor` verification engine is also available standalone and is experimental. Its answers are compared with the reference TLC model checker on a corpus of specs in CI ([how](docs/CLIAndTLA.md#conformance-with-tlc)).
+The [package manifest](Package.swift) defines seven products. Most apps use `Cham` in the app target and `ChamTesting` in the test target.
 
-| Product | Where to Use | Purpose | Dependencies |
-|---|---|---|---|
-| **`Verity`** | App target | `StateMachine`, `AsyncWork` (`.run`/`.throwing`/`.branching`/`.stream`/`.debounced`), `VerityClock`/`TestClock`, `@ProofIgnored`, `Compose`/`Scope`/`IfPresent`/`IfCase`/`ForEachChild`/`ForEachStack`, `IdentifiedList`, `NavigationPathState`, `AlertState`/`ConfirmationDialogState`, `BindingUpdate`, `StateSlice`, `@Service` (`\.clock`, `\.dismiss`), `SharedBox`/`@SharedValue`, `.printChanges`/`.signpost`, `ViewModel` | None |
-| **`VerityTesting`** | Test target | `machine.verify { ... }` zero-`$0` fluent proof DSL, state-space cardinality advisor, `TestDriver` (`receive(case:)`, `.full`/`.off` exhaustivity), field-level diff traces, and coverage enforcement | `Verity`, `VerityCore` |
-| **`VerityMacros`** | Optional | `@CaseLenses` (`CaseLens` + `is<Case>` predicates) and `@ObservableState` (per-field SwiftUI `Observation` tracking) | `Verity`, `swift-syntax` |
-| **`VerityCore`** | Standalone engine (experimental) | Pure-Swift TLA+ parser, evaluator, BFS/DFS model checker, liveness/fairness checker (`WF`/`SF`), and coverage reports | None |
-| **`VerityTranspiler`** | Standalone engine (experimental) | Swift-to-TLA+ transpiler (`struct`, `enum`, `actor`, `choose`/`either`) with automatic `actor` `async`/`await` reentrancy splitting | `VerityCore` |
-| **`VerityChecker`** | Standalone engine (experimental) | High-level verification API (`VerityCheck.checkSwift`, `checkTLA`, `transpileSwift`) + `EmbeddedModelChecker` | `VerityCore`, `VerityTranspiler` |
-| **`verity`** | CLI (experimental) | Command-line tool (`check`, `transpile`, `--coverage`, `--emit-tla`, `--emit-test`, `--format json`) | `VerityCore`, `VerityTranspiler`, `VerityChecker` |
+| Product | Purpose | Dependencies |
+|---|---|---|
+| `Cham` | Define features with `StateMachine`, `ExecutableStateMachine`, `ComposedStateMachine`, or `DelegatingStateMachine`. Run them with `ViewModel` or script scenarios with `TestDriver`. Includes `AsyncWork`, `ProofKey`, and `@ProofIgnored`. | None |
+| `ChamTesting` | Write proofs with `verify`, key-path predicates, and `ProofGroup`. Inspect counterexamples, coverage, and state-space diagnostics. | `Cham`, `ChamCore` |
+| `ChamMacros` (optional) | Generate case lenses, observation support, and state projections with `@CaseLenses`, `@ObservableState`, and `@ProofKey` (`@ProofProjected`, `@ProofExcluded`). | `Cham`, `swift-syntax` via the plugin |
+| `ChamCore` | Parse, evaluate, and check a subset of TLA+. | None |
+| `ChamTranspiler` | Translate a subset of Swift, including actor specifications, into TLA+. | `ChamCore` |
+| `ChamChecker` | Run standalone checks from Swift with `ChamCheck` and `EmbeddedModelChecker`. | `ChamCore`, `ChamTranspiler` |
+| `cham` | Check specifications and inspect generated TLA+ from the command line. | `ChamCore`, `ChamTranspiler`, `ChamChecker` |
 
----
+In `Cham`, `AsyncWork` supports declared outcomes through `.run`, `.throwing`, `.branching`, `.stream`, and `.debounced`. Use `.fireAndForget` when the work sends no intent. Use `.dynamic` or `.dynamicStream` when the handler can deliver intents you cannot enumerate in advance.
 
-## Complete examples
+For one-time signals such as dismissal, `DelegatingStateMachine` lets `reduce(_:intent:events:)` emit synchronous events. `ViewModel` delivers them to `onDelegate:` in order after committing state. The default two-argument reducer used by proofs discards those events. Assert them separately with `TestDriver.expectDelegates(_:)`.
 
-[`Examples/Apps`](Examples/Apps) holds two full features, each with a `StateMachine`, a SwiftUI screen, a UIKit screen on the same view model, proofs, and runtime tests:
+## Examples and integrations
 
-- **Search** — debounce, pagination, pull-to-refresh, and stale responses. Writing it, the proof caught a real bug in the first draft (re-submitting the same query left the screen stuck on "Searching…").
-- **Checkout** — authorize, bank challenge, capture, with cancel-and-retry. The proof shows that a cancelled attempt's late authorization can never be charged, and finds the exact trace when the guard is removed.
+[Examples/Apps](Examples/Apps) contains two features with SwiftUI and UIKit screens, proofs, and runtime tests with fake services. The [demo app](Examples/Apps/Demo) also has separate UI tests.
 
----
+- [Search](Examples/Apps/Tests/ChamExamplesTests/SearchProofTests.swift) combines debouncing, pagination, and refresh. With the stale-response guard disabled, a late reply can replace the results for a newer query. The proof catches this only when it includes cancellation races.
+- [Checkout](Examples/Apps/Tests/ChamExamplesTests/CheckoutProofTests.swift) models authorization, a bank challenge, and capture. With the attempt check disabled, the proof finds a cancelled payment's authorization arriving during the next attempt.
 
-## Using Verity inside a Composable Architecture app
+### The Composable Architecture
 
-You do not have to adopt Verity's `ViewModel` to use its proofs. [`Adapters/VerityTCA`](Adapters/VerityTCA) hosts a `StateMachine` as a TCA reducer, so an existing TCA app can write one risky feature as a `StateMachine`, prove it, and run it in the store it already has:
+The separate [ChamTCA package](Adapters/ChamTCA) hosts a Cham machine as a `StateMachineFeature` reducer in an existing store. Proofs still target the Cham machine. The adapter cannot verify arbitrary TCA reducers.
 
-```swift
-let store = Store(initialState: StateMachineFeature<FeedMachine>.State(FeedMachine())) {
-    StateMachineFeature(FeedMachine(), run: { operation in try await api.perform(operation) })
-}
-store.send(.intent(.refresh))
+The adapter's [conformance tests](Adapters/ChamTCA/Tests/ChamTCATests/ConformanceTests.swift) compare state and in-flight work across the store, `ViewModel`, and a reference model after each event. See the [adapter setup](Adapters/ChamTCA/README.md) for installation by local path.
+
+## Standalone CLI
+
+The standalone TLA+ engine and Swift actor transpiler are **experimental**. The CLI accepts `.tla` files with a companion `.cfg` or a [documented subset of Swift](docs/CLIAndTLA.md#supported-swift-subset). For actors, the transpiler splits methods at supported statement-level `await` points so the checker can explore interleavings of concurrent callers. Unsupported constructs produce errors.
+
+Run these commands from the repository root. The first actor allows two concurrent refreshes. The fixed version sets `isRefreshing` before suspending.
+
+```bash
+# Expect a counterexample, then a pass.
+swift run cham Examples/TokenRefreshActor.swift
+swift run cham Examples/TokenRefreshActorFixed.swift
+
+# Inspect the generated TLA+ and configuration.
+swift run cham transpile Examples/TokenRefreshActor.swift
+
+# Check a TLA+ specification and show action coverage.
+swift run cham Examples/Mutex.tla --coverage
 ```
 
-The reducer follows the same dispatch and cancellation rules as `ViewModel`, which are the rules proofs model. A conformance test drives both runtimes with the same random event scripts and requires identical results after every event. The adapter is a separate package, so the core package keeps no third-party runtime dependencies. See its [README](Adapters/VerityTCA/README.md).
+A violation exits with code 1. If `--max-states` or `--max-depth` cuts the search short, the CLI reports `INCOMPLETE` and exits with code 3.
 
----
-
-## Installation
-
-Verity is pre-1.0: the API can change between minor versions (`0.1` to `0.2`), and patch versions only fix bugs. `from: "0.1.0"` therefore stays on `0.1.x`.
-
-Add `Verity` to your `Package.swift` (or via Xcode → **Add Package Dependencies**):
-
-```swift
-dependencies: [
-    .package(url: "https://github.com/min/verity.git", from: "0.1.0"),
-],
-targets: [
-    .target(
-        name: "MyApp",
-        dependencies: [
-            .product(name: "Verity", package: "verity"),
-        ]
-    ),
-    .testTarget(
-        name: "MyAppTests",
-        dependencies: [
-            "MyApp",
-            .product(name: "VerityTesting", package: "verity"),
-        ]
-    ),
-]
-```
-
----
+CI runs the reference TLC model checker on a [conformance corpus](Tests/TLCConformance) of hand-written and transpiled specifications. [The comparison](docs/CLIAndTLA.md#conformance-with-tlc) establishes agreement on the supported cases in that corpus. It does not establish general TLA+ equivalence.
 
 ## Documentation
 
-| Guide | Covers |
-|---|---|
-| [Architecture (`Verity`)](docs/Architecture.md) | `StateMachine`, `ViewModel`, `AsyncWork`, `@ProofIgnored`, composing features with `Compose` & `Scope` |
-| [Writing Proofs (`VerityTesting`)](docs/WritingProofs.md) | Zero-`$0` fluent DSL (`allow`, `whenever`, `KeyPath` predicates), `neverDecreases`, `mustReach`, `ProofGroup`, cancel races, coverage |
-| [SwiftUI & UIKit Integration](docs/UIKitAndSwiftUI.md) | `@Observable`, `binding`, `UIViewController`/`UIView` `observe`, `ScopedViewModel` |
-| [CLI, Swift Actors & TLA+](docs/CLIAndTLA.md) | `verity` CLI, catching Swift `actor` `await` reentrancy bugs, raw `.tla`/`.cfg` specs |
-
----
-
-## CLI Quick Start
-
-```bash
-# Run all test suites (strict Swift 6)
-swift test
-
-# Check a standalone Swift spec and emit a regression test on failure
-swift run verity Examples/Counter.swift --emit-test
-
-# Catch a Swift actor async/await reentrancy bug automatically
-swift run verity Examples/TokenRefreshActor.swift
-
-# Verify the fixed actor is reentrancy-safe
-swift run verity Examples/TokenRefreshActorFixed.swift
-
-# Check raw .tla + .cfg specs with action coverage
-swift run verity Examples/DieHard.tla --coverage
-swift run verity Examples/Mutex.tla --coverage
-
-# Inspect generated .tla and .cfg output
-swift run verity transpile Examples/TokenRefreshActor.swift
-```
-
----
+- [Architecture](docs/Architecture.md) covers work scheduling, state projection, composition, services, and delegates.
+- [Writing proofs](docs/WritingProofs.md) covers the proof DSL, cancellation, bounds, coverage, and reading counterexamples.
+- [SwiftUI and UIKit](docs/UIKitAndSwiftUI.md) covers observation, bindings, navigation, and scoped view models.
+- [CLI, Swift actors, and TLA+](docs/CLIAndTLA.md) lists supported language constructs, CLI options, and exit codes.
 
 ## License
 
-Verity is available under the MIT License. See [LICENSE](LICENSE).
+Cham is available under the [MIT License](LICENSE).

@@ -1,5 +1,5 @@
+import ChamExamples
 import Foundation
-import VerityExamples
 
 /// In-memory stand-ins for a search backend and a payment provider.
 enum DemoServices {

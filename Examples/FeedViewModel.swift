@@ -1,5 +1,5 @@
+import Cham
 import Foundation
-import Verity
 
 /// Example MVI `StateMachine` that drives a SwiftUI `ViewModel<FeedMachine>` at runtime
 /// and is exhaustively verified via `FeedMachine().verify()` in `swift test`.

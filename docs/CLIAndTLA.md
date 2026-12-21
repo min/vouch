@@ -1,29 +1,29 @@
-# CLI, Swift Actor Reentrancy & Raw TLA+ (`verity`)
+# CLI, Swift Actor Reentrancy & Raw TLA+ (`cham`)
 
-The `verity` CLI verifies both `.swift` files (transpiled via `VerityTranspiler`) and standalone `.tla` + `.cfg` files (executed natively on `VerityCore`, zero JVM required).
+The `cham` CLI verifies both `.swift` files (transpiled via `ChamTranspiler`) and standalone `.tla` + `.cfg` files (executed natively on `ChamCore`, zero JVM required).
 
 ## Commands
 
 ```bash
 # Check a Swift spec or actor (default: 2 concurrent tasks for actors)
-swift run verity Examples/TokenRefreshActor.swift
-swift run verity Examples/TokenRefreshActorFixed.swift --coverage
+swift run cham Examples/TokenRefreshActor.swift
+swift run cham Examples/TokenRefreshActorFixed.swift --coverage
 
 # Check a raw .tla + sibling .cfg file
-swift run verity Examples/DieHard.tla
-swift run verity Examples/Mutex.tla --coverage
+swift run cham Examples/DieHard.tla
+swift run cham Examples/Mutex.tla --coverage
 
 # Emit the generated .tla and .cfg from Swift
-swift run verity transpile Examples/TokenRefreshActor.swift
+swift run cham transpile Examples/TokenRefreshActor.swift
 
 # Machine-readable JSON output + generated regression test
-swift run verity Examples/Counter.swift --format json
-swift run verity Examples/Counter.swift --emit-test
+swift run cham Examples/Counter.swift --format json
+swift run cham Examples/Counter.swift --emit-test
 ```
 
 ## Swift `actor` Reentrancy Verification
 
-For `actor` types with `async` methods, `VerityTranspiler`'s `ActorSplitter` splits every statement-level `await` into `pc`-indexed atomic steps across `@Tasks(N)` concurrent tasks and persists task-local variables across `await` boundaries — catching check-then-act and lost-update reentrancy bugs that compile with zero warnings under Swift 6.
+For `actor` types with `async` methods, `ChamTranspiler`'s `ActorSplitter` splits every statement-level `await` into `pc`-indexed atomic steps across `@Tasks(N)` concurrent tasks and persists task-local variables across `await` boundaries — catching check-then-act and lost-update reentrancy bugs that compile with zero warnings under Swift 6.
 
 ## Supported Options
 
@@ -86,20 +86,20 @@ An `await` anywhere else (in a condition, as an operand or argument) is rejected
 
 ## TLA+ Notes
 
-`VerityCore` implements the subset of TLA+ that the examples and tests exercise; unsupported operators and temporal formula shapes produce an error. Two behaviours worth knowing:
+`ChamCore` implements the subset of TLA+ that the examples and tests exercise; unsupported operators and temporal formula shapes produce an error. Two behaviours worth knowing:
 
 - As in TLC, invariants are checked on initial and successor states even when a `CONSTRAINT` excludes them from further exploration.
-- Emitted modules are valid input for TLC as well as `VerityCore`; the modules generated for the actor examples are part of the [TLC conformance corpus](#conformance-with-tlc). Swift's `nil` is emitted as a model value (`CONSTANT Nil`, with `Nil = Nil` in the `.cfg`), which is unequal to every other value.
+- Emitted modules are valid input for TLC as well as `ChamCore`; the modules generated for the actor examples are part of the [TLC conformance corpus](#conformance-with-tlc). Swift's `nil` is emitted as a model value (`CONSTANT Nil`, with `Nil = Nil` in the `.cfg`), which is unequal to every other value.
 - As in TLC, comparing values of different basic kinds (`7 = "done"`, `TRUE = 1`) is an error, not `FALSE`.
 
 ## Conformance with TLC
 
-Verity's TLA+ engine is a reimplementation, so it is checked against the reference implementation, [TLC](https://github.com/tlaplus/tlaplus).
+Cham's TLA+ engine is a reimplementation, so it is checked against the reference implementation, [TLC](https://github.com/tlaplus/tlaplus).
 
 - `Tests/TLCConformance/specs` holds hand-written TLA+ specs covering safety, deadlock, action properties, weak and strong fairness, liveness, and the value semantics where reimplementations usually drift (sequences as functions, records as functions, negative `%` and `\div`, set equality).
 - `Tests/TLCConformance/transpiled` holds the TLA+ that the Swift transpiler generates for the actor examples in `Examples/`. A test pins these files to the transpiler's current output.
 - `Scripts/tlc-conformance.py` runs TLC (pinned version, checksum verified) on every spec and writes `Tests/TLCConformance/expected.json`.
-- `TLCConformanceTests` requires Verity's engine to match that file for each spec: the same verdict, the same violated property, the same number of distinct states on a pass, and the same counterexample length for safety violations. Where TLC cannot evaluate a spec, Verity must refuse it too.
+- `TLCConformanceTests` requires Cham's engine to match that file for each spec: the same verdict, the same violated property, the same number of distinct states on a pass, and the same counterexample length for safety violations. Where TLC cannot evaluate a spec, Cham must refuse it too.
 - CI re-runs TLC and fails if `expected.json` is out of date, so the expectations cannot drift from what TLC says.
 
 The Swift tests need no Java. To regenerate after adding a spec or changing the transpiler (needs Java 11+):

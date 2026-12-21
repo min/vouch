@@ -3,7 +3,7 @@ import CompilerPluginSupport
 import PackageDescription
 
 let package = Package(
-    name: "Verity",
+    name: "Cham",
     platforms: [
         .macOS(.v14),
         .iOS(.v17),
@@ -13,53 +13,53 @@ let package = Package(
     ],
     products: [
         // App-target MVI runtime (zero external dependencies)
-        .library(name: "Verity", targets: ["Verity"]),
-        // Test-target formal proof checker for Verity StateMachines (zero external dependencies)
-        .library(name: "VerityTesting", targets: ["VerityTesting"]),
+        .library(name: "Cham", targets: ["Cham"]),
+        // Test-target formal proof checker for Cham StateMachines (zero external dependencies)
+        .library(name: "ChamTesting", targets: ["ChamTesting"]),
         // Optional Swift macro helpers (@CaseLenses)
-        .library(name: "VerityMacros", targets: ["VerityMacros"]),
+        .library(name: "ChamMacros", targets: ["ChamMacros"]),
 
         // Standalone TLA+ & Swift formal verification engine + CLI (zero UI deps)
-        .library(name: "VerityCore", targets: ["VerityCore"]),
-        .library(name: "VerityTranspiler", targets: ["VerityTranspiler"]),
-        .library(name: "VerityChecker", targets: ["VerityChecker"]),
-        .executable(name: "verity", targets: ["VerityCLI"]),
+        .library(name: "ChamCore", targets: ["ChamCore"]),
+        .library(name: "ChamTranspiler", targets: ["ChamTranspiler"]),
+        .library(name: "ChamChecker", targets: ["ChamChecker"]),
+        .executable(name: "cham", targets: ["ChamCLI"]),
     ],
     dependencies: [
-        // Only linked by the optional `VerityMacros` product (`Verity` and `VerityTesting` remain zero-dependency).
+        // Only linked by the optional `ChamMacros` product (`Cham` and `ChamTesting` remain zero-dependency).
         .package(url: "https://github.com/swiftlang/swift-syntax.git", "600.0.0"..<"603.0.0"),
     ],
     targets: [
         .target(
-            name: "Verity",
+            name: "Cham",
             dependencies: []
         ),
         .target(
-            name: "VerityTesting",
-            dependencies: ["Verity", "VerityCore"]
+            name: "ChamTesting",
+            dependencies: ["Cham", "ChamCore"]
         ),
         .target(
-            name: "VerityCore",
+            name: "ChamCore",
             dependencies: []
         ),
         .target(
-            name: "VerityTranspiler",
-            dependencies: ["VerityCore"]
+            name: "ChamTranspiler",
+            dependencies: ["ChamCore"]
         ),
         .target(
-            name: "VerityChecker",
-            dependencies: ["VerityCore", "VerityTranspiler"]
+            name: "ChamChecker",
+            dependencies: ["ChamCore", "ChamTranspiler"]
         ),
         .executableTarget(
-            name: "VerityCLI",
-            dependencies: ["VerityCore", "VerityTranspiler", "VerityChecker"]
+            name: "ChamCLI",
+            dependencies: ["ChamCore", "ChamTranspiler", "ChamChecker"]
         ),
         .target(
-            name: "VerityMacros",
-            dependencies: ["Verity", "VerityMacrosPlugin"]
+            name: "ChamMacros",
+            dependencies: ["Cham", "ChamMacrosPlugin"]
         ),
         .macro(
-            name: "VerityMacrosPlugin",
+            name: "ChamMacrosPlugin",
             dependencies: [
                 .product(name: "SwiftSyntax", package: "swift-syntax"),
                 .product(name: "SwiftSyntaxBuilder", package: "swift-syntax"),
@@ -68,33 +68,33 @@ let package = Package(
             ]
         ),
         .testTarget(
-            name: "VerityMacrosTests",
+            name: "ChamMacrosTests",
             dependencies: [
-                "Verity",
-                "VerityMacros",
-                "VerityTesting",
+                "Cham",
+                "ChamMacros",
+                "ChamTesting",
                 // Linked directly so diagnostics can be tested by calling the macro implementation.
-                "VerityMacrosPlugin",
+                "ChamMacrosPlugin",
                 .product(name: "SwiftSyntax", package: "swift-syntax"),
                 .product(name: "SwiftParser", package: "swift-syntax"),
                 .product(name: "SwiftSyntaxMacroExpansion", package: "swift-syntax"),
             ]
         ),
         .testTarget(
-            name: "VerityTests",
-            dependencies: ["Verity", "VerityTesting"]
+            name: "ChamTests",
+            dependencies: ["Cham", "ChamTesting"]
         ),
         .testTarget(
-            name: "VerityCoreTests",
-            dependencies: ["VerityCore"]
+            name: "ChamCoreTests",
+            dependencies: ["ChamCore"]
         ),
         .testTarget(
-            name: "VerityTranspilerTests",
-            dependencies: ["VerityCore", "VerityTranspiler"]
+            name: "ChamTranspilerTests",
+            dependencies: ["ChamCore", "ChamTranspiler"]
         ),
         .testTarget(
-            name: "VerityCheckerTests",
-            dependencies: ["VerityCore", "VerityTranspiler", "VerityChecker"]
+            name: "ChamCheckerTests",
+            dependencies: ["ChamCore", "ChamTranspiler", "ChamChecker"]
         ),
     ]
 )

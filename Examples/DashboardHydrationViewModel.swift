@@ -1,5 +1,5 @@
+import Cham
 import Foundation
-import Verity
 
 /// Complex real-world MVI example:
 /// Hydrating a dashboard screen concurrently from 3 independent data sources
@@ -8,7 +8,7 @@ import Verity
 /// targeted retry of failed sources, pull-to-refresh generation guards, and intent cancellation.
 ///
 /// Proofs for this machine (with each intent budgeted via `.upTo`) live in
-/// `Tests/VerityTests/DashboardHydrationTests.swift`, which mirrors this file. Unbudgeted, its state space
+/// `Tests/ChamTests/DashboardHydrationTests.swift`, which mirrors this file. Unbudgeted, its state space
 /// exceeds the default `maxStates`, and a truncated run is not a proof.
 ///
 /// It is also

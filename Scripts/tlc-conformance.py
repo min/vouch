@@ -35,7 +35,7 @@ CORPUS = ROOT / "Tests" / "TLCConformance"
 EXPECTED = CORPUS / "expected.json"
 GROUPS = ["specs", "transpiled"]
 # Swift actor examples whose generated TLA+ is checked. Keep in step with TLCConformanceTests.swift.
-TRANSPILED_EXAMPLES = ["Counter", "BankTransfer", "TokenRefreshActor", "TokenRefreshActorFixed"]
+TRANSPILED_EXAMPLES = ["Counter", "BankTransfer", "TokenRefreshActor", "TokenRefreshActorFixed", "OptionalToken"]
 JAR = ROOT / ".build" / "tlc" / f"tla2tools-{TLC_VERSION}.jar"
 
 
@@ -79,6 +79,9 @@ def parse(output, name):
         result["property"] = match.group(1)
     elif "Error: Temporal properties were violated." in output:
         result["outcome"] = "temporal"
+    elif re.search(r"Error: (Evaluating \S+ \S+ failed\.|Attempted to )", output):
+        # TLC could not evaluate the spec (for example, comparing an integer with a string).
+        result["outcome"] = "error"
     else:
         sys.exit(f"{name}: could not read TLC's verdict:\n{output}")
 

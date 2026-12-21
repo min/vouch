@@ -63,7 +63,9 @@ struct TLCConformanceTests {
     }
 
     /// Swift actor examples whose generated TLA+ is in the corpus. Keep in step with the script.
-    static let transpiledExamples = ["Counter", "BankTransfer", "TokenRefreshActor", "TokenRefreshActorFixed"]
+    static let transpiledExamples = [
+        "Counter", "BankTransfer", "TokenRefreshActor", "TokenRefreshActorFixed", "OptionalToken",
+    ]
 
     @Test("The checked-in transpiled specs are what the transpiler emits today", arguments: transpiledExamples)
     func transpiledSpecsAreCurrent(example: String) throws {
@@ -83,7 +85,8 @@ struct TLCConformanceTests {
     @Test("Verity agrees with TLC", arguments: specNames)
     func agreesWithTLC(name: String) throws {
         let expected = try #require(try Self.expectations()[name])
-        if Self.unsupported[name] != nil {
+        // "error" means TLC could not evaluate the spec; Verity must refuse it too, not answer.
+        if Self.unsupported[name] != nil || expected.outcome == "error" {
             #expect(throws: (any Error).self, "must be refused, not answered") {
                 try VerityCheck.checkTLA(
                     filePath: Self.corpus.appendingPathComponent("\(name).tla").path,

@@ -11,6 +11,15 @@ import Foundation
 /// - Copy-on-write collections (`Array`) short-circuit in O(1) via buffer pointer identity when unchanged.
 /// - Pure value types with no `ProofIgnored`, `SharedValue`, or `enum` fields are cached once on
 ///   `@MainActor` in ``PresentationDiff/knownWrapperFree`` so subsequent checks skip `Mirror` in O(1).
+///
+/// The cache is per type, so it is only filled where one value speaks for every value of its type.
+/// Type-erased storage does not: `AnyHashable`, collections of existentials, and collection types
+/// without a ``WrapperClassifiable`` conformance are always walked.
+///
+/// Known limit: a struct that stores an existential (`any P`) directly, with a hand-written `==`, is
+/// classified from the first value seen, because reflection does not expose a field's declared type.
+/// Wrap such a field in an `enum`, which is always walked, if its concrete types differ in whether
+/// they hold a `ProofIgnored` or `SharedValue`.
 @MainActor
 protocol PresentationDiffable {
     /// `true` when `self` and `other` are proof-equal but would render differently.
@@ -58,7 +67,10 @@ enum PresentationDiff {
     ]
 
     /// Types definitively known to contain a `ProofIgnored`, `SharedValue`, or `enum`.
-    private static var knownMayContainWrapper: Set<ObjectIdentifier> = []
+    ///
+    /// `AnyHashable` is pre-seeded: it erases its payload's type, so what it holds today says nothing
+    /// about what it will hold later.
+    private static var knownMayContainWrapper: Set<ObjectIdentifier> = [ObjectIdentifier(AnyHashable.self)]
 
     static func isKnownWrapperFree(_ type: Any.Type) -> Bool {
         knownWrapperFree.contains(ObjectIdentifier(type))
@@ -107,6 +119,12 @@ enum PresentationDiff {
             // Another case of the same enum could carry a `ProofIgnored` or `SharedValue` payload.
             knownMayContainWrapper.insert(typeID)
             return .mayContainWrapper
+        case .collection, .set, .dictionary:
+            // A collection type without a `WrapperClassifiable` conformance (`ContiguousArray`,
+            // `ArraySlice`, third-party collections). Its elements cannot be classified from one
+            // value, and an empty one has no children at all, so it is always walked.
+            knownMayContainWrapper.insert(typeID)
+            return .mayContainWrapper
         default:
             break
         }
@@ -133,6 +151,19 @@ enum PresentationDiff {
         }
         knownWrapperFree.insert(typeID)
         return .wrapperFree
+    }
+
+    /// Classifies a collection's element type from one `sample` element.
+    ///
+    /// One element only speaks for the others when the declared element type is concrete. When the
+    /// sample's dynamic type differs from `declared`, the element type is an existential (or a class
+    /// with subclasses), other elements may be of other types, and the collection must be walked.
+    static func classifyElement(_ sample: Any, declared: Any.Type) -> WrapperClassification {
+        guard type(of: sample) == declared else {
+            knownMayContainWrapper.insert(ObjectIdentifier(declared))
+            return .mayContainWrapper
+        }
+        return classify(sample)
     }
 
     static func isEqual<T: Equatable>(_ lhs: T, _ rhs: Any) -> Bool {
@@ -250,7 +281,7 @@ extension Optional: WrapperClassifiable {
         if PresentationDiff.isKnownWrapperFree(Wrapped.self) { return .wrapperFree }
         if PresentationDiff.isKnownMayContainWrapper(Wrapped.self) { return .mayContainWrapper }
         guard case .some(let unwrapped) = self else { return .indeterminate }
-        return PresentationDiff.classify(unwrapped)
+        return PresentationDiff.classifyElement(unwrapped, declared: Wrapped.self)
     }
 }
 
@@ -272,14 +303,16 @@ extension Array: PresentationDiffable, FastSameStorageCheckable, WrapperClassifi
         if PresentationDiff.isKnownWrapperFree(Element.self) { return .wrapperFree }
         if PresentationDiff.isKnownMayContainWrapper(Element.self) { return .mayContainWrapper }
         guard let sample = first else { return .indeterminate }
-        return PresentationDiff.classify(sample)
+        return PresentationDiff.classifyElement(sample, declared: Element.self)
     }
 
     func presentationDiffers(from other: Any) -> Bool {
         guard let other = other as? [Element], other.count == count else { return true }
         if isEmpty || hasIdenticalStorage(to: other) { return false }
         if PresentationDiff.isKnownWrapperFree(Element.self) { return false }
-        if let sample = first, PresentationDiff.classify(sample) == .wrapperFree { return false }
+        if let sample = first, PresentationDiff.classifyElement(sample, declared: Element.self) == .wrapperFree {
+            return false
+        }
         for (lhs, rhs) in zip(self, other) where PresentationDiff.differs(lhs, rhs) {
             return true
         }
@@ -288,7 +321,9 @@ extension Array: PresentationDiffable, FastSameStorageCheckable, WrapperClassifi
 
     func containsSharedBox(in ids: Set<ObjectIdentifier>) -> Bool {
         if isEmpty || PresentationDiff.isKnownWrapperFree(Element.self) { return false }
-        if let sample = first, PresentationDiff.classify(sample) == .wrapperFree { return false }
+        if let sample = first, PresentationDiff.classifyElement(sample, declared: Element.self) == .wrapperFree {
+            return false
+        }
         return contains { PresentationDiff.containsSharedBox($0, in: ids) }
     }
 }
@@ -298,13 +333,16 @@ extension Dictionary: PresentationDiffable, WrapperClassifiable {
         if PresentationDiff.isKnownWrapperFree(Value.self) { return .wrapperFree }
         if PresentationDiff.isKnownMayContainWrapper(Value.self) { return .mayContainWrapper }
         guard let sample = values.first else { return .indeterminate }
-        return PresentationDiff.classify(sample)
+        return PresentationDiff.classifyElement(sample, declared: Value.self)
     }
 
     func presentationDiffers(from other: Any) -> Bool {
         guard let other = other as? [Key: Value], other.count == count else { return true }
         if isEmpty || PresentationDiff.isKnownWrapperFree(Value.self) { return false }
-        if let sample = values.first, PresentationDiff.classify(sample) == .wrapperFree { return false }
+        if let sample = values.first,
+           PresentationDiff.classifyElement(sample, declared: Value.self) == .wrapperFree {
+            return false
+        }
         for (key, lhs) in self {
             guard let rhs = other[key] else { return true }
             if PresentationDiff.differs(lhs, rhs) { return true }
@@ -314,7 +352,10 @@ extension Dictionary: PresentationDiffable, WrapperClassifiable {
 
     func containsSharedBox(in ids: Set<ObjectIdentifier>) -> Bool {
         if isEmpty || PresentationDiff.isKnownWrapperFree(Value.self) { return false }
-        if let sample = values.first, PresentationDiff.classify(sample) == .wrapperFree { return false }
+        if let sample = values.first,
+           PresentationDiff.classifyElement(sample, declared: Value.self) == .wrapperFree {
+            return false
+        }
         return values.contains { PresentationDiff.containsSharedBox($0, in: ids) }
     }
 }
@@ -324,13 +365,15 @@ extension Set: PresentationDiffable, WrapperClassifiable {
         if PresentationDiff.isKnownWrapperFree(Element.self) { return .wrapperFree }
         if PresentationDiff.isKnownMayContainWrapper(Element.self) { return .mayContainWrapper }
         guard let sample = first else { return .indeterminate }
-        return PresentationDiff.classify(sample)
+        return PresentationDiff.classifyElement(sample, declared: Element.self)
     }
 
     func presentationDiffers(from other: Any) -> Bool {
         guard let other = other as? Set<Element>, other.count == count else { return true }
         if isEmpty || PresentationDiff.isKnownWrapperFree(Element.self) { return false }
-        if let sample = first, PresentationDiff.classify(sample) == .wrapperFree { return false }
+        if let sample = first, PresentationDiff.classifyElement(sample, declared: Element.self) == .wrapperFree {
+            return false
+        }
         for lhs in self {
             guard let index = other.firstIndex(of: lhs) else { return true }
             if PresentationDiff.differs(lhs, other[index]) { return true }
@@ -340,7 +383,9 @@ extension Set: PresentationDiffable, WrapperClassifiable {
 
     func containsSharedBox(in ids: Set<ObjectIdentifier>) -> Bool {
         if isEmpty || PresentationDiff.isKnownWrapperFree(Element.self) { return false }
-        if let sample = first, PresentationDiff.classify(sample) == .wrapperFree { return false }
+        if let sample = first, PresentationDiff.classifyElement(sample, declared: Element.self) == .wrapperFree {
+            return false
+        }
         return contains { PresentationDiff.containsSharedBox($0, in: ids) }
     }
 }
@@ -350,13 +395,15 @@ extension IdentifiedList: PresentationDiffable, WrapperClassifiable {
         if PresentationDiff.isKnownWrapperFree(Element.self) { return .wrapperFree }
         if PresentationDiff.isKnownMayContainWrapper(Element.self) { return .mayContainWrapper }
         guard let sample = first else { return .indeterminate }
-        return PresentationDiff.classify(sample)
+        return PresentationDiff.classifyElement(sample, declared: Element.self)
     }
 
     func presentationDiffers(from other: Any) -> Bool {
         guard let other = other as? Self, other.ids == ids else { return true }
         if isEmpty || PresentationDiff.isKnownWrapperFree(Element.self) { return false }
-        if let sample = first, PresentationDiff.classify(sample) == .wrapperFree { return false }
+        if let sample = first, PresentationDiff.classifyElement(sample, declared: Element.self) == .wrapperFree {
+            return false
+        }
         for id in ids {
             guard let lhs = self[id: id], let rhs = other[id: id] else { return true }
             if PresentationDiff.differs(lhs, rhs) { return true }
@@ -366,7 +413,9 @@ extension IdentifiedList: PresentationDiffable, WrapperClassifiable {
 
     func containsSharedBox(in ids: Set<ObjectIdentifier>) -> Bool {
         if isEmpty || PresentationDiff.isKnownWrapperFree(Element.self) { return false }
-        if let sample = first, PresentationDiff.classify(sample) == .wrapperFree { return false }
+        if let sample = first, PresentationDiff.classifyElement(sample, declared: Element.self) == .wrapperFree {
+            return false
+        }
         return contains { PresentationDiff.containsSharedBox($0, in: ids) }
     }
 }

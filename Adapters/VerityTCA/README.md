@@ -56,3 +56,7 @@ SwiftPM cannot depend on a package in a subdirectory of a repository by URL. For
 ```swift
 .package(path: "path/to/verity/Adapters/VerityTCA")
 ```
+
+## Dependencies and task-locals
+
+`StateMachineFeature` runs work inside TCA effects, so `@Dependency` values and other task-locals reach it the way they reach any TCA effect. It does not apply Verity's `WorkContextBridge`; that exists for `ViewModel` and `TestDriver`, which have no effect system to carry context for them.

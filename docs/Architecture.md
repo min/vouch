@@ -113,9 +113,31 @@ Compose independent child `StateMachine`s into a parent domain with `Compose` or
 - **`TestClock`**: Virtual time for tests. Work started by `ViewModel` runs on another executor, so call `await clock.waitForSleepers()` before `await clock.advance(by:)` to be sure the debounce has reached its sleep.
 - **`AsyncWork.branching`**: Work with several declared outcomes (from either an explicit `[Intent]` array or a `CaseIterable` enum). Proofs explore every outcome; at runtime `ExecutableStateMachine.execute`, `execute:`, or `onBranch:` performs the operation and returns which outcome happened. Without one, multi-outcome work delivers nothing and reports an issue — the runtime never guesses.
 
+### Composing by hand (`AsyncWork.map`, `reduceMapped`, `reduceOptional`)
+
+When a parent's `reduce` forwards to a child `ExecutableStateMachine` directly, without `Compose`, the child's work has to be lifted into the parent's `Operation` and `Intent` types:
+
+```swift
+case .child(let childIntent):
+    return Child().reduceOptional(
+        &state.child,                       // Child.State?; returns [] while nil
+        intent: childIntent,
+        operation: Operation.child,
+        intent: Intent.child,
+        cancelGroupPrefix: "modal"          // child group "load" becomes "modal.load"
+    )
+```
+
+- `AsyncWork.map(operation:intent:cancelGroupPrefix:)` lifts one work item and keeps its kind, declared outcomes, executor, debounce and cancel behaviour. `reduceMapped` and `reduceOptional` run the child's `reduce` and map everything it returns.
+- `executeMapped`, `executeOnMainActorMapped` and `streamMapped` run a child operation and map what it delivers; `IntentSink.map` does the same for a sink.
+- `shouldCancelMapped` asks the child whether to cancel a parent work item. The child sees its operation and (unprefixed) cancel group, not the work's declared outcomes.
+
+Prefer `Compose` / `ComposedStateMachine` when they fit: they also cancel a dismissed child's work and lift its invariants into proofs. The helpers above do neither.
+
 ## App Ecosystem (`@Service`, `SharedBox`, `@SharedValue`, Alerts & Instrumentation)
 
 - **Task-local DI (`ServiceKey`, `ServiceValues`, `@Service`, `withServices`, `unimplementedService`)**: Zero-dependency `@TaskLocal` dependency injection with built-in `\.clock` and `\.dismiss` (`DismissEffect` / `withDismiss`) services, plus `unimplementedService(_:)` / `unimplementedService(_:returning:)` helpers for `testValue` endpoints that fail loudly via `\.runtimeIssue` when a test forgets `withServices`.
+- **Task-locals in work (`WorkContextBridge`)**: Background work starts from the task that called `send`, so it inherits that task's `@TaskLocal` values while still running off the main actor. Values that were only set while the `ViewModel` was created (a `swift-dependencies` scope, a tracing span) are not in effect when a later tap sends an intent. A `WorkContextBridge` carries them over: its `capture` closure runs once when the `ViewModel` or `TestDriver` is created and returns a runner that re-establishes the context around every work task. Set one per scope with `withServices { $0.workContext = bridge }`, or once per process with `WorkContextBridge.registerDefault(_:)`. The runner must call its body exactly once. A default registered after a `ViewModel` exists does not affect that `ViewModel`.
 - **Shared & Persisted State (`SharedBox`, `@SharedValue`)**: Thread-safe reactive shared state (`values: AsyncStream<Value>`) backed by `InMemoryPersistence`, `UserDefaultsPersistence`, or atomic `FilePersistence`, plus `@SharedValue` for embedding in `State` structs with pure value semantics during proofs. A `ViewModel` whose state embeds a box re-notifies its observers when that box changes, whether the write came from its own reducer or from elsewhere.
 - **Alerts & Confirmation Dialogs**: Value-type `AlertState`, `ConfirmationDialogState`, `DialogButton`, and `DialogIntent` with SwiftUI `.verityAlert` / `.verityConfirmationDialog` modifiers.
 - **Debug & Profiling Wrappers**: Chain `.printChanges("Feature")` for field-level console diffs or `.signpost()` for `OSSignposter` Instruments intervals on any `StateMachine`.

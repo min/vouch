@@ -458,6 +458,22 @@ public struct TLAEvaluator: Sendable {
         }
     }
 
+    /// TLC refuses to compare values of different basic kinds (`7 = "a"`, `TRUE = 1`) and reports an
+    /// error; answering FALSE would hide a type mistake in the spec. Model values are exempt: a model
+    /// value is unequal to every other value.
+    private func requireComparable(_ lhs: TLAValue, _ rhs: TLAValue) throws {
+        func kind(_ value: TLAValue) -> String? {
+            switch value {
+            case .bool: "boolean"
+            case .int: "integer"
+            case .string: "string"
+            default: nil
+            }
+        }
+        guard let left = kind(lhs), let right = kind(rhs), left != right else { return }
+        throw TLAEvalError("Attempted to check equality of \(left) \(lhs) with \(right) \(rhs)")
+    }
+
     private func evalBinary(_ op: TLABinaryOp, _ lhs: TLAExpr, _ rhs: TLAExpr, in env: TLAEnv) throws -> TLAValue {
         // Short-circuiting logic ops
         switch op {
@@ -484,8 +500,12 @@ public struct TLAEvaluator: Sendable {
         let rv = try eval(rhs, in: env)
 
         switch op {
-        case .eq: return .bool(lv == rv)
-        case .neq: return .bool(lv != rv)
+        case .eq:
+            try requireComparable(lv, rv)
+            return .bool(lv == rv)
+        case .neq:
+            try requireComparable(lv, rv)
+            return .bool(lv != rv)
         case .lt:
             guard let a = lv.intValue, let b = rv.intValue else { throw TLAEvalError("'<' requires integers") }
             return .bool(a < b)

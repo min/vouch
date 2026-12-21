@@ -81,3 +81,5 @@ Outside a view/controller, use the top-level `observeState { ... }` function (st
 ## Scoped View Models
 
 `scope(state:intent:)` can be chained (`vm.scope(...).scope(...)`); each scope resolves through the root `ViewModel`, which it holds weakly. If the root is released, a scope keeps returning the last state it saw, ignores `send`, and its `states` stream finishes.
+
+`scopeIfPresent(state:intent:)` scopes to an optional child and returns `nil` while it is absent. It is available on both `ViewModel` and `ScopedViewModel`. Once created, the scope keeps returning the last non-`nil` child state after the parent clears it, so a sheet that is animating away can still render.

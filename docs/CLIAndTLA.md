@@ -89,7 +89,8 @@ An `await` anywhere else (in a condition, as an operand or argument) is rejected
 `VerityCore` implements the subset of TLA+ that the examples and tests exercise; unsupported operators and temporal formula shapes produce an error. Two behaviours worth knowing:
 
 - As in TLC, invariants are checked on initial and successor states even when a `CONSTRAINT` excludes them from further exploration.
-- Emitted modules are meant for `VerityCore`. They have not been validated against Java TLC, and `nil` is emitted as the string `"__nil__"`, which TLC will not compare against integers.
+- Emitted modules are valid input for TLC as well as `VerityCore`; the modules generated for the actor examples are part of the [TLC conformance corpus](#conformance-with-tlc). Swift's `nil` is emitted as a model value (`CONSTANT Nil`, with `Nil = Nil` in the `.cfg`), which is unequal to every other value.
+- As in TLC, comparing values of different basic kinds (`7 = "done"`, `TRUE = 1`) is an error, not `FALSE`.
 
 ## Conformance with TLC
 
@@ -98,7 +99,7 @@ Verity's TLA+ engine is a reimplementation, so it is checked against the referen
 - `Tests/TLCConformance/specs` holds hand-written TLA+ specs covering safety, deadlock, action properties, weak and strong fairness, liveness, and the value semantics where reimplementations usually drift (sequences as functions, records as functions, negative `%` and `\div`, set equality).
 - `Tests/TLCConformance/transpiled` holds the TLA+ that the Swift transpiler generates for the actor examples in `Examples/`. A test pins these files to the transpiler's current output.
 - `Scripts/tlc-conformance.py` runs TLC (pinned version, checksum verified) on every spec and writes `Tests/TLCConformance/expected.json`.
-- `TLCConformanceTests` requires Verity's engine to match that file for each spec: the same verdict, the same violated property, the same number of distinct states on a pass, and the same counterexample length for safety violations.
+- `TLCConformanceTests` requires Verity's engine to match that file for each spec: the same verdict, the same violated property, the same number of distinct states on a pass, and the same counterexample length for safety violations. Where TLC cannot evaluate a spec, Verity must refuse it too.
 - CI re-runs TLC and fails if `expected.json` is out of date, so the expectations cannot drift from what TLC says.
 
 The Swift tests need no Java. To regenerate after adding a spec or changing the transpiler (needs Java 11+):

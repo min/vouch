@@ -19,6 +19,97 @@ struct PresentationDiffSoundnessTests {
         case active(ProofIgnored<String>)
     }
 
+    private struct ContiguousMachine: StateMachine {
+        struct State: Hashable, Sendable {
+            var items: ContiguousArray<WrappedPayload> = []
+        }
+
+        enum Intent: Hashable, Sendable {
+            case noop
+            case push(ProofIgnored<String>)
+            case mutateFirst(ProofIgnored<String>)
+        }
+
+        let initialState = State()
+
+        func reduce(_ state: inout State, intent: Intent) -> [Never] {
+            switch intent {
+            case .noop: break
+            case .push(let text): state.items.append(WrappedPayload(detail: text.wrappedValue))
+            case .mutateFirst(let text): state.items[0] = WrappedPayload(detail: text.wrappedValue)
+            }
+            return []
+        }
+    }
+
+    private struct Selection: Hashable, @unchecked Sendable {
+        var base: AnyHashable
+    }
+
+    private struct ErasedSelectionMachine: StateMachine {
+        struct State: Hashable, Sendable {
+            var selection = Selection(base: 0)
+        }
+
+        enum Intent: Hashable, Sendable {
+            case selectPlain
+            case select(ProofIgnored<String>)
+        }
+
+        let initialState = State()
+
+        func reduce(_ state: inout State, intent: Intent) -> [Never] {
+            switch intent {
+            case .selectPlain: state.selection = Selection(base: 1)
+            case .select(let text): state.selection = Selection(base: WrappedPayload(detail: text.wrappedValue))
+            }
+            return []
+        }
+    }
+
+    private protocol Row: Sendable {
+        var key: Int { get }
+    }
+
+    private struct PlainRow: Row {
+        let key: Int
+    }
+
+    private struct DetailRow: Row {
+        let key: Int
+        @ProofIgnored var detail: String
+    }
+
+    private struct ExistentialRowsMachine: StateMachine {
+        /// Equal when the keys match, so a changed `detail` is visible only to the presentation walk.
+        struct State: Hashable, Sendable {
+            var rows: [any Row] = [PlainRow(key: 0), DetailRow(key: 1, detail: "v1")]
+
+            static func == (lhs: Self, rhs: Self) -> Bool {
+                lhs.rows.map(\.key) == rhs.rows.map(\.key)
+            }
+
+            func hash(into hasher: inout Hasher) {
+                hasher.combine(rows.map(\.key))
+            }
+        }
+
+        enum Intent: Hashable, Sendable {
+            case noop
+            case setDetail(ProofIgnored<String>)
+        }
+
+        let initialState = State()
+
+        func reduce(_ state: inout State, intent: Intent) -> [Never] {
+            switch intent {
+            case .noop: break
+            case .setDetail(let text): state.rows[1] = DetailRow(key: 1, detail: text.wrappedValue)
+            }
+            return []
+        }
+    }
+
     private struct DeferredOptionalMachine: StateMachine {
         struct State: Hashable, Sendable {
             var item: WrappedPayload?
@@ -189,5 +280,58 @@ struct PresentationDiffSoundnessTests {
         #expect(seen.contains(0))
         #expect(seen.contains(1))
         #expect(seen.contains(2))
+    }
+
+    @Test("A collection type without a fast path is never cached as wrapper-free while it is empty")
+    @MainActor
+    func contiguousArrayStartingEmpty() {
+        let vm = ViewModel(ContiguousMachine())
+        var observed: [[String]] = []
+        let token = vm.observe(\.items) { observed.append($0.map(\.detail)) }
+        defer { token.cancel() }
+
+        vm.send(.noop)
+        vm.send(.push("v1"))
+        vm.send(.mutateFirst("v2"))
+        vm.send(.mutateFirst("v3"))
+
+        #expect(observed == [[], ["v1"], ["v2"], ["v3"]])
+    }
+
+    @Test("A type-erased field is not classified from the first payload it happens to hold")
+    @MainActor
+    func anyHashableFieldChangingPayloadType() {
+        let vm = ViewModel(ErasedSelectionMachine())
+        var observed: [String] = []
+        let token = vm.observe(\.selection) { selection in
+            observed.append((selection.base.base as? WrappedPayload)?.detail ?? "plain")
+        }
+        defer { token.cancel() }
+
+        // Two equal plain selections in a row make the walk classify the field while it is wrapper-free.
+        vm.send(.selectPlain)
+        vm.send(.selectPlain)
+        vm.send(.select("a"))
+        vm.send(.select("b"))
+        vm.send(.select("c"))
+
+        #expect(observed == ["plain", "plain", "a", "b", "c"])
+    }
+
+    @Test("An array of existentials is not classified from its first element")
+    @MainActor
+    func existentialArrayWithMixedElements() {
+        let vm = ViewModel(ExistentialRowsMachine())
+        var observed: [String] = []
+        let token = vm.observe(\.self) { state in
+            observed.append((state.rows[1] as? DetailRow)?.detail ?? "?")
+        }
+        defer { token.cancel() }
+
+        vm.send(.noop)
+        vm.send(.setDetail("v2"))
+        vm.send(.setDetail("v3"))
+
+        #expect(observed == ["v1", "v2", "v3"])
     }
 }

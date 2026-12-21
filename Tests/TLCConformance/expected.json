@@ -130,6 +130,9 @@
     "distinctStates": 288,
     "outcome": "pass"
   },
+  "specs/TypeMismatch": {
+    "outcome": "error"
+  },
   "specs/ValueEquality": {
     "distinctStates": 3,
     "outcome": "pass"
@@ -146,6 +149,11 @@
     "outcome": "invariant",
     "property": "small",
     "traceLength": 4
+  },
+  "transpiled/OptionalToken": {
+    "outcome": "invariant",
+    "property": "fetchedOnce",
+    "traceLength": 5
   },
   "transpiled/TokenManager": {
     "outcome": "invariant",

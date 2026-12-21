@@ -45,7 +45,7 @@ Most hard app bugs happen when **state updates** and **async tasks** (network re
 2. **Run it live in your app (`ViewModel`)** — Drives SwiftUI (`@Observable`, two-way bindings) or UIKit (`observe`, `AsyncStream`), runs heavy tasks off the main thread automatically, cancels stale work, and applies results back on the main thread one at a time.
 3. **Write formal proofs in tests (`VerityTesting`)** — Inside `swift test`, declare which `Intent`s can fire along with **safety invariants** (rules that must always hold) and **liveness properties** (things that must eventually finish). Verity exhaustively explores **every reachable order** of those `Intent`s, late/out-of-order async responses, failures, and mid-flight cancellations — without UI tests, sleeps, or flaky mocks.
 
-Beyond app features, Verity also ships an **experimental** standalone TLA+ model checker and Swift `actor` transpiler (`VerityCore`, `VerityTranspiler`, `verity` CLI) for checking concurrent algorithms, Swift `actor` `await` reentrancy, and `.tla`/`.cfg` specs. The transpiler accepts a small, documented subset of Swift and rejects the rest; the TLA+ engine has not been validated against TLC.
+Beyond app features, Verity also ships an **experimental** standalone TLA+ model checker and Swift `actor` transpiler (`VerityCore`, `VerityTranspiler`, `verity` CLI) for checking concurrent algorithms, Swift `actor` `await` reentrancy, and `.tla`/`.cfg` specs. The transpiler accepts a small, documented subset of Swift and rejects the rest; the TLA+ engine is checked against the reference TLC model checker on a corpus of specs in CI, which shows agreement on that corpus and not on TLA+ in general ([details](docs/CLIAndTLA.md#conformance-with-tlc)).
 
 ---
 
@@ -278,11 +278,13 @@ The reducer follows the same dispatch and cancellation rules as `ViewModel`, whi
 
 ## Installation
 
+Verity is pre-1.0: the API can change between minor versions (`0.1` to `0.2`), and patch versions only fix bugs. `from: "0.1.0"` therefore stays on `0.1.x`.
+
 Add `Verity` to your `Package.swift` (or via Xcode → **Add Package Dependencies**):
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/min/verity.git", branch: "main"),
+    .package(url: "https://github.com/min/verity.git", from: "0.1.0"),
 ],
 targets: [
     .target(

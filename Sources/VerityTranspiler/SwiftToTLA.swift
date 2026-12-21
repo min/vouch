@@ -1,6 +1,18 @@
 import Foundation
 import VerityCore
 
+/// The TLA+ constant that stands for Swift's `nil`.
+let swiftNilConstant = "Nil"
+
+private extension SwiftVarDecl {
+    /// `var token: Int?` with no initializer starts as `nil`, as in Swift.
+    var isImplicitlyNil: Bool {
+        guard !isLet, initializer == nil, let typeName else { return false }
+        let type = typeName.trimmingCharacters(in: .whitespaces)
+        return type.hasSuffix("?") || type.hasPrefix("Optional<")
+    }
+}
+
 public struct SwiftTranspileError: Error, CustomStringConvertible, Sendable {
     public let message: String
 
@@ -155,6 +167,7 @@ public struct SwiftToTLATranspiler: Sendable {
         // Emit `Init`
         let initConj = try file.topLevelVars.filter { !$0.isLet }.map { v -> TLAExpr in
             guard let initExpr = v.initializer else {
+                if v.isImplicitlyNil { return .binary(.eq, .identifier(v.name), .identifier(swiftNilConstant)) }
                 throw SwiftTranspileError("State variable '\(v.name)' requires an initial value")
             }
             return try .binary(.eq, .identifier(v.name), ctx.lowerInitializer(initExpr, of: v.name))
@@ -281,6 +294,10 @@ public struct SwiftToTLATranspiler: Sendable {
         var initConj: [TLAExpr] = []
         for v in decl.vars where !v.isLet {
             guard let initExpr = v.initializer else {
+                if v.isImplicitlyNil {
+                    initConj.append(.binary(.eq, .identifier(v.name), .identifier(swiftNilConstant)))
+                    continue
+                }
                 throw SwiftTranspileError("Stored property '\(v.name)' requires an initial value")
             }
             try initConj.append(.binary(.eq, .identifier(v.name), ctx.lowerInitializer(initExpr, of: v.name)))
@@ -301,7 +318,7 @@ public struct SwiftToTLATranspiler: Sendable {
                         .eq, .identifier("local_\(loc)"),
                         .funcLiteral(
                             bounds: [TLAQuantifierBound(names: ["t"], domain: .identifier("Tasks"))],
-                            body: .string("__nil__")
+                            body: .identifier(swiftNilConstant)
                         )
                     )
                 )
@@ -442,19 +459,34 @@ public struct SwiftToTLATranspiler: Sendable {
         }
         defs.append(TLADefinition(name: "Spec", body: .conj(specConj)))
 
-        let module = TLAModule(
+        var module = TLAModule(
             name: name,
             extends: ["Integers", "Sequences", "FiniteSets", "TLC"],
             constants: [],
             variables: stateVars,
             definitions: defs
         )
-        let config = TLAConfig(
+        var config = TLAConfig(
             specification: "Spec",
             invariants: invariants,
             properties: properties,
             checkDeadlock: checkDeadlock
         )
+        // Swift's `nil` becomes a model value. A model value is unequal to every other value, so
+        // `token = Nil` is well-defined whatever `token` holds. (A string stand-in is not: TLC refuses
+        // to compare a string with an integer.) It is declared only when the module uses it.
+        let usesNil = TLAFormatter.format(module: module)
+            .range(of: "\\b\(swiftNilConstant)\\b", options: .regularExpression) != nil
+        if usesNil {
+            module = TLAModule(
+                name: name,
+                extends: module.extends,
+                constants: [swiftNilConstant],
+                variables: stateVars,
+                definitions: defs
+            )
+            config.constants[swiftNilConstant] = .modelValue(swiftNilConstant)
+        }
         return TranspileOutput(module: module, config: config)
     }
 
@@ -1054,7 +1086,7 @@ private struct LoweringContext {
 
         case .string(let s): return .string(s)
 
-        case .nilLiteral: return .string("__nil__")
+        case .nilLiteral: return .identifier(swiftNilConstant)
 
         case .dotCase(let c): return .string(c)
 

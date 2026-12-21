@@ -29,16 +29,16 @@
 
 </div>
 
-Can a feed get stuck in `.loading` if a refresh fails or gets cancelled? Vouch uses model checking to answer questions like this about the Swift code that drives your screen.
+**Vouch** is a Swift 6 state-machine library with a built-in model checker that runs inside `swift test`. You write your feature logic once—state, events (`Intent`), and async work—run it live in SwiftUI or UIKit through an `@Observable` `ViewModel`, and exhaustively verify every reachable ordering of declared intents, failures, late responses, and cancellations. When a race or stuck state is possible (such as a feed stuck in `.loading` after a cancel), Vouch fails the test with the shortest sequence of steps that triggers it.
 
-A `StateMachine` represents each event as an `Intent`. Its reducer, `reduce(_:intent:)`, updates state synchronously and describes any asynchronous work to start. Keeping the reducer deterministic lets you use it in two places.
+There is no separate specification language, no JVM, and no third-party runtime dependency: the verifier executes your actual Swift `reduce(_:intent:)` directly.
 
 <p align="center">
   <img alt="The same feature logic drives state updates and async work in the app and supplies the transitions checked in tests." src="assets/vouch-architecture.png" width="600">
 </p>
 
-- In the app, `ViewModel` runs the work and sends its results back to the reducer on `@MainActor`. SwiftUI and UIKit can observe the resulting state.
-- In tests, `VouchTesting` calls the reducer with the intents and work outcomes you declare. It explores their reachable orderings without running the work or driving the UI.
+- **In your app:** `ViewModel` runs `reduce(_:intent:)` synchronously on `@MainActor`, executes returned `AsyncWork` off the main actor, cancels stale tasks, and feeds outcomes back in order while SwiftUI and UIKit observe the state.
+- **In `swift test`:** `VouchTesting` calls the same `reduce(_:intent:)` across every reachable combination of declared intents, work outcomes, and cancellations—without running real network calls or driving the UI.
 
 ## Installation
 

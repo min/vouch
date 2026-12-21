@@ -1697,6 +1697,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         stepFn: (Int, Event, Snapshot) -> VerificationStep<M>
     ) -> VerificationTrace<M>? {
         let allowed: Set<Int>
+        var leadsToTriggers: Set<Int> = []
         switch prop {
         case .eventually(_, let pred):
             let notP = Set(snapshots.indices.filter { !pred(snapshots[$0].state) })
@@ -1704,20 +1705,123 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         case .leadsTo(_, let fromPred, let toPred):
             let pStates = Set(snapshots.indices.filter { fromPred(snapshots[$0].state) })
             let notQ = Set(snapshots.indices.filter { !toPred(snapshots[$0].state) })
-            allowed = reachable(from: Array(pStates.intersection(notQ)), within: notQ, edges: edges)
+            leadsToTriggers = pStates.intersection(notQ)
+            allowed = reachable(from: Array(leadsToTriggers), within: notQ, edges: edges)
         case .alwaysEventually(_, let pred):
             allowed = Set(snapshots.indices.filter { !pred(snapshots[$0].state) })
         }
 
+        func validPrefix(to targets: Set<Int>) -> (anchor: Int, steps: [VerificationStep<M>])? {
+            // Build a valid witness prefix from `initId` into `targets ⊆ allowed` respecting `prop`:
+            // - `.eventually(P)`: stays inside `allowed` (`!P`) from `initId` to `target`.
+            // - `.leadsTo(P, Q)`: reaches some `trigger ∈ P ∧ !Q`, then stays inside `allowed` (`!Q`) to `target`.
+            // - `.alwaysEventually(P)`: shortest path from `initId` to `target`.
+            guard !targets.isEmpty else { return nil }
+            switch prop {
+            case .alwaysEventually:
+                var bestAnchor: Int?
+                var bestSteps: [VerificationStep<M>] = []
+                for t in targets.sorted() {
+                    let candidate = traceFn(t)
+                    if bestAnchor == nil || candidate.count < bestSteps.count {
+                        bestAnchor = t
+                        bestSteps = candidate
+                    }
+                }
+                guard let anchor = bestAnchor else { return nil }
+                return (anchor, bestSteps)
+
+            case .eventually:
+                if targets.contains(initId) {
+                    return (initId, [stepFn(0, .initial, snapshots[initId])])
+                }
+                var cameFrom: [Int: (prev: Int, edge: Edge)] = [:]
+                var queue = [initId]
+                var head = 0
+                var found: Int?
+                search: while head < queue.count {
+                    let u = queue[head]; head += 1
+                    for e in edges[u]
+                        where allowed.contains(e.target) && e.target != initId && cameFrom[e.target] == nil {
+                        cameFrom[e.target] = (u, e)
+                        if targets.contains(e.target) {
+                            found = e.target
+                            break search
+                        }
+                        queue.append(e.target)
+                    }
+                }
+                guard let anchor = found else { return nil }
+                var trail: [Edge] = []
+                var cur = anchor
+                while let hop = cameFrom[cur] {
+                    trail.append(hop.edge)
+                    cur = hop.prev
+                }
+                var steps = [stepFn(0, .initial, snapshots[initId])]
+                for e in trail.reversed() {
+                    steps.append(stepFn(steps.count, e.event, snapshots[e.target]))
+                }
+                return (anchor, steps)
+
+            case .leadsTo:
+                // Reverse BFS from `targets` staying inside `allowed` (`!Q`) to find the shortest
+                // valid suffix from any trigger `t ∈ P ∧ !Q` to a target.
+                var reverseEdges: [Int: [(from: Int, edge: Edge)]] = [:]
+                for u in allowed {
+                    for e in edges[u] where allowed.contains(e.target) {
+                        reverseEdges[e.target, default: []].append((u, e))
+                    }
+                }
+                var dist: [Int: Int] = [:]
+                var nextHop: [Int: Edge] = [:]
+                var queue: [Int] = []
+                for t in targets.sorted() where allowed.contains(t) {
+                    dist[t] = 0
+                    queue.append(t)
+                }
+                var head = 0
+                while head < queue.count {
+                    let v = queue[head]; head += 1
+                    let d = dist[v] ?? 0
+                    for (u, edge) in reverseEdges[v] ?? [] where dist[u] == nil {
+                        dist[u] = d + 1
+                        nextHop[u] = edge
+                        queue.append(u)
+                    }
+                }
+                var bestTrigger: Int?
+                var bestTotal = Int.max
+                var bestStem: [VerificationStep<M>] = []
+                for t in leadsToTriggers.sorted() {
+                    guard let suffixLen = dist[t] else { continue }
+                    let stem = traceFn(t)
+                    let total = stem.count + suffixLen
+                    if total < bestTotal {
+                        bestTotal = total
+                        bestTrigger = t
+                        bestStem = stem
+                    }
+                }
+                guard var cur = bestTrigger else { return nil }
+                var steps = bestStem
+                while !targets.contains(cur), let edge = nextHop[cur] {
+                    steps.append(stepFn(steps.count, edge.event, snapshots[edge.target]))
+                    cur = edge.target
+                }
+                return (cur, steps)
+            }
+        }
+
         // 1. Stuttering / terminal state in `allowed` where nothing is forced to happen
         //    (e.g. a UI stuck in `.loading` with no completable work in flight).
-        for u in allowed.sorted() where !edges[u].contains(where: { isFairCompletion($0) != nil }) {
-            let steps = traceFn(u)
+        let stuttering = Set(allowed.filter { u in !edges[u].contains(where: { isFairCompletion($0) != nil }) })
+        if let witness = validPrefix(to: stuttering) {
             return VerificationTrace(
                 kind: .liveness,
                 propertyName: prop.name,
-                steps: steps,
-                loopStartIndex: steps.count - 1
+                steps: witness.steps,
+                loopStartIndex: witness.steps.count - 1
             )
         }
 
@@ -1758,8 +1862,9 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 continue
             }
 
-            guard let anchor = scc.min() else { continue }
-            var steps = traceFn(anchor)
+            guard let witness = validPrefix(to: scc) else { continue }
+            let anchor = witness.anchor
+            var steps = witness.steps
             let loopStart = steps.count - 1
 
             // Build the lasso: a closed walk from `anchor` that completes or replaces every persistently
@@ -1767,10 +1872,10 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             var walk: [Edge] = []
             var cur = anchor
             for work in mustSettle.sorted(by: { "\($0)" < "\($1)" }) {
-                guard let witness = settledInSCC[work] else { continue }
-                walk += path(from: cur, to: witness.from, within: scc, edges: edges)
-                walk.append(witness.edge)
-                cur = witness.edge.target
+                guard let settled = settledInSCC[work] else { continue }
+                walk += path(from: cur, to: settled.from, within: scc, edges: edges)
+                walk.append(settled.edge)
+                cur = settled.edge.target
             }
             if walk.isEmpty, let first = edges[anchor].first(where: { scc.contains($0.target) }) {
                 walk.append(first)

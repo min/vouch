@@ -962,4 +962,100 @@ struct SoundnessRegressionTests {
         #expect(boxResult.counterexample?.propertyName.contains("SharedBox") == true)
         #expect(box.value == 0)
     }
+
+    @Test("Liveness leadsTo counterexample always visits the trigger state even when a shorter shortcut exists")
+    func leadsToCounterexampleMustVisitTrigger() throws {
+        struct ShortcutStuckMachine: StateMachine {
+            enum Phase: Hashable, Sendable { case start, pending, stuck, done }
+            struct State: Hashable, Sendable { var phase = Phase.start }
+            enum Intent: Hashable, Sendable { case shortcutToStuck, enterPending, abandonToStuck, finish }
+            typealias Work = AsyncWork<String, Intent>
+            let initialState = State()
+
+            func reduce(_ state: inout State, intent: Intent) -> [Work] {
+                switch (state.phase, intent) {
+                case (.start, .shortcutToStuck):
+                    state.phase = .stuck
+                    return []
+                case (.start, .enterPending):
+                    state.phase = .pending
+                    return [.throwing("op", onSuccess: .finish, onFailure: .abandonToStuck)]
+                case (.pending, .abandonToStuck):
+                    state.phase = .stuck
+                    return []
+                case (.pending, .finish):
+                    state.phase = .done
+                    return []
+                default:
+                    return []
+                }
+            }
+        }
+
+        // `start -> stuck` (length 2) is shorter than `start -> pending -> stuck` (length 3),
+        // and `.pending` has fair work in flight so only `.stuck` can stutter forever.
+        // The counterexample must pass through `.pending` instead of taking the shortcut.
+        let result = ShortcutStuckMachine().verify {
+            allow(.shortcutToStuck).when(\.phase == .start)
+            allow(.enterPending).when(\.phase == .start)
+            whenever(\.phase == .pending).mustEventually("pending finishes", \.phase == .done)
+        }
+        #expect(!result.passed)
+        let trace = try #require(result.counterexample)
+        #expect(trace.kind == .liveness)
+        #expect(trace.steps.map(\.state.phase) == [.start, .pending, .stuck])
+        #expect(trace.loopStartIndex == 2)
+    }
+
+    @Test("Liveness leadsTo cycle counterexample visits trigger before entering a fair cycle")
+    func leadsToCycleCounterexampleMustVisitTrigger() throws {
+        struct ShortcutCycleMachine: StateMachine {
+            enum Phase: Hashable, Sendable { case start, pending, loopA, loopB, done }
+            struct State: Hashable, Sendable { var phase = Phase.start }
+            enum Intent: Hashable, Sendable { case shortcutToLoop, enterPending, toLoopA, ping, pong, finish }
+            typealias Work = AsyncWork<String, Intent>
+            let initialState = State()
+
+            func reduce(_ state: inout State, intent: Intent) -> [Work] {
+                switch (state.phase, intent) {
+                case (.start, .shortcutToLoop):
+                    state.phase = .loopA
+                    return [.run("a", onComplete: .ping)]
+                case (.start, .enterPending):
+                    state.phase = .pending
+                    return [.throwing("p", onSuccess: .finish, onFailure: .toLoopA)]
+                case (.pending, .toLoopA):
+                    state.phase = .loopA
+                    return [.run("a", onComplete: .ping)]
+                case (.pending, .finish):
+                    state.phase = .done
+                    return []
+                case (.loopA, .ping):
+                    state.phase = .loopB
+                    return [.run("b", onComplete: .pong)]
+                case (.loopB, .pong):
+                    state.phase = .loopA
+                    return [.run("a", onComplete: .ping)]
+                default:
+                    return []
+                }
+            }
+        }
+
+        // Both `.start -> .loopA` and `.start -> .pending -> .loopA` reach the fair cycle `loopA <-> loopB`,
+        // but only the stem through `.pending` actually witnesses `whenever(.pending).mustEventually(.done)`.
+        let result = ShortcutCycleMachine().verify {
+            allow(.shortcutToLoop).when(\.phase == .start)
+            allow(.enterPending).when(\.phase == .start)
+            whenever(\.phase == .pending).mustEventually("pending finishes", \.phase == .done)
+        }
+        #expect(!result.passed)
+        let trace = try #require(result.counterexample)
+        #expect(trace.kind == .liveness)
+        let phases = trace.steps.map(\.state.phase)
+        let pendingIdx = try #require(phases.firstIndex(of: .pending))
+        #expect(!phases[pendingIdx...].contains(.done))
+        #expect(phases.first == .start)
+        #expect(trace.loopStartIndex != nil)
+    }
 }

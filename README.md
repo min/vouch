@@ -13,7 +13,6 @@
   <img src="https://img.shields.io/badge/Platforms-iOS%2017+%20%7C%20macOS%2014+%20%7C%20tvOS%2017+%20%7C%20watchOS%2010+%20%7C%20visionOS%201+-0F172A?style=flat-square" alt="Platforms: iOS 17+, macOS 14+, tvOS 17+, watchOS 10+, visionOS 1+">
   <img src="https://img.shields.io/badge/Core%20targets-zero%20dependencies-34D399?style=flat-square" alt="Core targets have zero dependencies">
   <img src="https://img.shields.io/badge/License-MIT-0F172A?style=flat-square" alt="MIT License">
-  <img src="https://img.shields.io/badge/Coverage-96.7%25-6366F1?style=flat-square" alt="96.7% Coverage" title="Coverage reported in commit 59cff99">
 </p>
 
 <p>
@@ -29,16 +28,16 @@
 
 </div>
 
-**Vouch** is a Swift 6 state-machine library with a built-in model checker that runs inside `swift test`. You write your feature logic once (state, inputs, and async outputs), run it live in SwiftUI or UIKit through an `@Observable` `ViewModel`, and exhaustively verify every reachable ordering of declared inputs, async outputs, and cancellations. When a race or stuck state is possible (such as a feed stuck in `.loading` after a cancel), Vouch fails the test with the shortest sequence of steps that triggers it.
+**Vouch** is a Swift 6 state-machine library with a built-in model checker that runs inside `swift test`. You write your feature logic once (state, inputs, and async outputs), run it live in SwiftUI or UIKit through an `Observable` `ViewModel`, and exhaustively verify every reachable ordering of declared inputs and async outputs (with opt-in checks for cancellations and late-reply races). When a race or stuck state is possible (such as a feed stuck in `.loading` after a cancel), Vouch returns a step-by-step counterexample (and the shortest path for safety violations) so your test fails with the exact trace.
 
-Unlike external model checkers such as TLA+/TLC, there is no separate specification language, no JVM toolchain, and no third-party runtime dependency. Because each async task declares its possible outcomes right in Swift and each proof lists which external inputs can fire, Vouch explores every reachable combination directly on your `reduce` function with breadth-first search, tracking both state and in-flight work until no new states remain. You can write and prove the state machine before building any UI or networking code, and because the proof runs against the same Swift code your app ships, the spec and implementation cannot drift apart.
+Unlike external model checkers such as TLA+/TLC, there is no separate specification language, no JVM toolchain, and no third-party runtime dependency. Because each async task declares its possible outcomes right in Swift and each proof lists which external inputs can fire, Vouch explores every reachable combination directly on your `reduce` function with breadth-first search, tracking both state and in-flight work until no new states remain. You can write and prove the state machine before building any UI or networking code, and because the proof runs against the same `reduce` function your app ships, the state-machine logic and what you verify cannot drift apart.
 
 <p align="center">
   <img alt="The same feature logic drives state updates and async work in the app and supplies the transitions checked in tests." src="assets/vouch-architecture.png" width="600">
 </p>
 
-- **In your app:** `ViewModel` processes each input on `@MainActor`, runs the returned async work off the main actor, cancels stale tasks, and feeds outputs back in order while SwiftUI and UIKit observe the state.
-- **In `swift test`:** `VouchTesting` runs the same transition function across every reachable combination of declared inputs, async outputs, and cancellations, without making real network calls or driving the UI.
+- **In your app:** `ViewModel` processes each input on `@MainActor`, runs the returned async work off the main actor by default, cancels stale tasks when you declare `shouldCancel` or a cancel group, and feeds outputs back in order while SwiftUI and UIKit observe the state.
+- **In `swift test`:** `VouchTesting` runs the same transition function across every reachable combination of declared inputs and async outputs (plus opt-in cancellation and late-reply checks), without making real network calls or driving the UI.
 
 ## Installation
 
@@ -179,7 +178,7 @@ Counterexample trace (3 states):
   --> loops back to State 3
 ```
 
-The last state can persist forever. Nothing remains to deliver `.loaded` or `.failed`. To handle `cancel(.refresh)`, add a `.cancelled` intent, return it from `cancellationIntent(for:)` for `.refresh`, and reset the phase to `.idle` in the reducer. A call to `cancelAllWork()` would still drop the work silently.
+The last state can persist forever. Nothing remains to deliver `.loaded` or `.failed`. To handle `cancel(.refresh)`, add a `.cancelled` intent, return it from `cancellationIntent(for:)` for `.refresh`, and reset the phase to `.idle` in the reducer. Because `cancelAllWork()` still drops work silently without sending an intent, leaving `simulateSilentCancellation()` enabled will still fail the proof through `cancelAllWork()`; once `cancellationIntent(for:)` is defined, the default proof explores `cancel(.refresh)` automatically without `simulateSilentCancellation()`.
 
 ## How a proof is generated from your code
 
@@ -195,7 +194,7 @@ From each snapshot, the verifier considers every enabled step.
 
 - **External intents.** An `allow` rule can fire when its guard holds and its budget permits. For each intent it dispatches, the verifier calls `reduce`, removes work cancelled by `shouldCancel` or a cancel group, and adds the returned work.
 - **Work outcomes.** Any pending request can finish next. The verifier tries each declared outcome in turn. A stream can emit repeatedly and stays in flight until cancellation or a terminal outcome. A `.fireAndForget` item finishes without sending an intent.
-- **Cancellation.** By default, the verifier explores external cancellation when `cancellationIntent(for:)` returns an intent. `simulateCancelRaces()` also allows a result already on its way to arrive once after cancellation. `simulateSilentCancellation()` covers `cancelAllWork()` and calls to `cancel(_:)` for which the machine returns no cancellation intent.
+- **Cancellation.** By default, the verifier explores external cancellation when `cancellationIntent(for:)` returns an intent. `simulateCancelRaces()` also allows a cancelled task's result to arrive once after cancellation; `ViewModel` and `VouchTCA` already drop results from cancelled tasks at runtime, so this mode is a defensive over-approximation that checks whether your reducer handles late replies on its own. `simulateSilentCancellation()` covers `cancelAllWork()` and calls to `cancel(_:)` for which the machine returns no cancellation intent.
 
 **Safety** rules such as `always` and `never` check the initial state and every generated successor. Transition rules such as `neverDecreases` and `onEveryTransition` check each edge. These checks run before the verifier merges equivalent snapshots. The default breadth-first search finds a shortest path to a safety violation.
 
@@ -205,7 +204,7 @@ From each snapshot, the verifier considers every enabled step.
 
 ## What a pass means, and what it does not
 
-For an exhaustive check, assert both `result.passed` and `result.isExhaustive`. Together they mean the verifier explored the declared model and found no reachable violation of the safety rules or fair execution that breaks a liveness rule.
+For an exhaustive check, assert both `result.passed` and `result.isExhaustive`. Together they mean the verifier explored the declared model without hitting exploration bounds and found no reachable violation of the safety rules or fair execution that breaks a liveness rule (soundness of any custom `ProofKey` or `@ProofIgnored` projection still rests on you, as noted below).
 
 The scope comes from your inputs. The feed proof covers one refresh with two possible outcomes. Its `.unless` guard and `.upTo(1)` budget constrain the proof only. The app can still send a second refresh.
 
@@ -215,9 +214,9 @@ On failure, read `result.report` for the reason and any counterexample. For a re
 
 | What limited the search | How to interpret the result |
 |---|---|
-| `maxStates`, `maxDepth`, or `maxInFlightWork` cut off exploration | The run fails by default and skips liveness checks. With `allowBoundedExploration()`, it can return `PASS (BOUNDED CHECK - NOT A PROOF)`. |
+| `maxStates`, `maxDepth`, or `maxInFlightWork` cut off exploration | The run fails by default and skips liveness checks (defaults: `maxStates = 100,000`, `maxInFlightWork = 8`). With `allowBoundedExploration()`, it can return `PASS (BOUNDED CHECK - NOT A PROOF)`. |
 | A stream reached `maxStreamEmissions` | The default is two emissions per stream. The report flags the limit. Finite streams can still finish after reaching it. |
-| `sliceWork`, `sliceTerminalWork`, `ignoreWork`, or excluded external cancellations | The result covers only the slice. `ignoreExternalCancellations()` is flagged when it actually removes a possible cancellation. |
+| `sliceWork`, `sliceTerminalWork`, `onWork` (omitting declared outcomes), `ignoreWork`, or excluded external cancellations | The result covers only the slice. `ignoreExternalCancellations()` is flagged when it actually removes a possible cancellation. |
 | `.dynamic` or `.dynamicStream` work | These declare no outcomes. Supply the possibilities with `onWork` or `sliceWork`, or exclude the work with `ignoreWork`. Otherwise verification fails. The result records `.dynamicWorkOutcomesAssumed` in `boundsHit`. |
 
 ### Choosing what counts as the same state
@@ -226,7 +225,7 @@ When `State` is `Hashable`, the default `ProofKey` is the state itself. For larg
 
 The verifier checks invariants on each generated state, but only the first state for a given snapshot key drives further exploration, liveness, and `mustReach`. The key must preserve every distinction that affects those checks or the reducer's decisions. Never branch on an ignored field.
 
-`result.projectedStatesMerged` counts generated states that differed from the state already stored under the same custom key. The verifier cannot tell whether the projection is sound.
+`result.projectedStatesMerged` counts generated states (on passing runs) that differed from the state already stored under the same custom `ProofKey` or `@ProofIgnored` projection. The verifier cannot tell whether the projection is sound.
 
 ### Checking the runtime
 
@@ -254,14 +253,14 @@ For one-time signals such as dismissal, `DelegatingStateMachine` lets `reduce(_:
 
 ## Examples and integrations
 
-[Examples/Apps](Examples/Apps) contains two features with SwiftUI and UIKit screens, proofs, and runtime tests with fake services. The [demo app](Examples/Apps/Demo) also has separate UI tests.
+[Examples/Apps](Examples/Apps) contains two features with SwiftUI and UIKit screens, proofs, and runtime tests with fake services. The [demo app](Examples/Apps/Demo) also includes UI tests (not run in CI).
 
-- [Search](Examples/Apps/Tests/VouchExamplesTests/SearchProofTests.swift) combines debouncing, pagination, and refresh. With the stale-response guard disabled, a late reply can replace the results for a newer query. The proof catches this only when it includes cancellation races.
-- [Checkout](Examples/Apps/Tests/VouchExamplesTests/CheckoutProofTests.swift) models authorization, a bank challenge, and capture. With the attempt check disabled, the proof finds a cancelled payment's authorization arriving during the next attempt.
+- [Search](Examples/Apps/Tests/VouchExamplesTests/SearchProofTests.swift) combines debouncing, pagination, and refresh. With the stale-response guard disabled, `simulateCancelRaces()` shows how a late reply can replace the results for a newer query (a defensive reducer check, since `ViewModel` itself drops cancelled task results).
+- [Checkout](Examples/Apps/Tests/VouchExamplesTests/CheckoutProofTests.swift) models authorization, a bank challenge, and capture. With the attempt check disabled, `simulateCancelRaces()` catches a cancelled payment's authorization arriving during the next attempt.
 
 ### Proof size and timing
 
-Measured with `swift test` (Debug build) on the checked-in proofs:
+Measured with `swift test` (Debug build, Apple Silicon) on the checked-in proofs:
 
 | Proof | Interleaved inputs and work | Distinct states | Transitions | Time |
 |---|---|---:|---:|---:|
@@ -270,7 +269,7 @@ Measured with `swift test` (Debug build) on the checked-in proofs:
 | [Dashboard](Tests/VouchTests/DashboardHydrationTests.swift) | 3 parallel sources, partial failure/retry, background filter, cancel races | 8,740 | 37,716 | ~1.2 s |
 | [Search](Examples/Apps/Tests/VouchExamplesTests/SearchProofTests.swift) | 3 query edits, debounce, 2 pages, refresh, retry, cancel races | 14,650 | 114,490 | ~4.5 s |
 
-Because Vouch deduplicates snapshots (state, in-flight work, and counters) into a graph, two different histories that reach the same snapshot are merged and only explored once from there. A graph of 14,650 states and 114,490 transitions covers millions of distinct event orderings. By default, exploration is capped at `maxStates = 100,000` (configurable via `maxStates(...)`) and fails if the cap is hit rather than silently passing a partial check.
+Because Vouch deduplicates snapshots (state, in-flight work, and counters) into a graph, two different histories that reach the same snapshot are merged and only explored once from there. A graph of 14,650 states and 114,490 transitions covers millions of distinct event orderings. By default, exploration is capped at `maxStates = 100,000` and `maxInFlightWork = 8` (both configurable) and fails if a cap is hit rather than silently passing a partial check.
 
 ### The Composable Architecture
 
@@ -296,7 +295,7 @@ swift run vouch transpile Examples/TokenRefreshActor.swift
 swift run vouch Examples/Mutex.tla --coverage
 ```
 
-A violation exits with code 1. If `--max-states` or `--max-depth` cuts the search short, the CLI reports `INCOMPLETE` and exits with code 3.
+A violation exits with code 1, usage or parse/evaluation errors exit with code 2, and if `--max-states` (default 200,000) or `--max-depth` cuts the search short, the CLI reports `INCOMPLETE` and exits with code 3.
 
 CI runs the reference TLC model checker on a [conformance corpus](Tests/TLCConformance) of hand-written and transpiled specifications. [The comparison](docs/CLIAndTLA.md#conformance-with-tlc) establishes agreement on the supported cases in that corpus. It does not establish general TLA+ equivalence.
 

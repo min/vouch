@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-#if canImport(UIKit)
+#if canImport(UIKit) && !os(watchOS)
     import ObjectiveC
     import UIKit
 #elseif canImport(AppKit)
@@ -71,7 +71,7 @@ private final class ObservationLoop {
     }
 }
 
-#if canImport(UIKit) || canImport(AppKit)
+#if (canImport(UIKit) && !os(watchOS)) || canImport(AppKit)
     @MainActor
     private enum AssociatedObservationKey {
         static var bag: UInt8 = 0
@@ -126,7 +126,7 @@ private final class ObservationLoop {
     }
 #endif
 
-#if canImport(UIKit)
+#if canImport(UIKit) && !os(watchOS)
     @MainActor
     public extension UIViewController {
         /// Tracks every `@Observable` property read inside `apply` (including ``ViewModel`` and

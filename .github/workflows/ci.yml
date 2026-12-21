@@ -74,6 +74,11 @@ jobs:
       - name: Build examples for iOS (UIKit screens)
         working-directory: Examples/Apps
         run: xcodebuild -scheme VouchExamples -destination 'generic/platform=iOS Simulator' build -quiet
+      - name: Build Vouch for watchOS
+        run: |
+          swift build --sdk "$(xcrun --sdk watchsimulator --show-sdk-path)" \
+            --triple arm64-apple-watchos10.0-simulator \
+            --product Vouch -Xswiftc -warnings-as-errors
 
   tlc-conformance:
     # Runs the real TLC model checker over the conformance corpus and fails if its answers differ

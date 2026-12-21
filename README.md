@@ -29,16 +29,16 @@
 
 </div>
 
-**Vouch** is a Swift 6 state-machine library with a built-in model checker that runs inside `swift test`. You write your feature logic once (state, events as `Intent`, and async work), run it live in SwiftUI or UIKit through an `@Observable` `ViewModel`, and exhaustively verify every reachable ordering of declared intents, failures, late responses, and cancellations. When a race or stuck state is possible (such as a feed stuck in `.loading` after a cancel), Vouch fails the test with the shortest sequence of steps that triggers it.
+**Vouch** is a Swift 6 state-machine library with a built-in model checker that runs inside `swift test`. You write your feature logic once (state, inputs, and async outputs), run it live in SwiftUI or UIKit through an `@Observable` `ViewModel`, and exhaustively verify every reachable ordering of declared inputs, async outputs, and cancellations. When a race or stuck state is possible (such as a feed stuck in `.loading` after a cancel), Vouch fails the test with the shortest sequence of steps that triggers it.
 
-Unlike external model checkers such as TLA+/TLC, there is no separate specification language, no JVM toolchain, and no third-party runtime dependency: the verifier executes your actual Swift `reduce(_:intent:)` directly.
+Unlike external model checkers such as TLA+/TLC, there is no separate specification language, no JVM toolchain, and no third-party runtime dependency: the verifier runs your actual Swift transition function (`reduce`) directly.
 
 <p align="center">
   <img alt="The same feature logic drives state updates and async work in the app and supplies the transitions checked in tests." src="assets/vouch-architecture.png" width="600">
 </p>
 
-- **In your app:** `ViewModel` runs `reduce(_:intent:)` synchronously on `@MainActor`, executes returned `AsyncWork` off the main actor, cancels stale tasks, and feeds outcomes back in order while SwiftUI and UIKit observe the state.
-- **In `swift test`:** `VouchTesting` calls the same `reduce(_:intent:)` across every reachable combination of declared intents, work outcomes, and cancellations, without running real network calls or driving the UI.
+- **In your app:** `ViewModel` processes each input on `@MainActor`, runs the returned async work off the main actor, cancels stale tasks, and feeds outputs back in order while SwiftUI and UIKit observe the state.
+- **In `swift test`:** `VouchTesting` runs the same transition function across every reachable combination of declared inputs, async outputs, and cancellations, without making real network calls or driving the UI.
 
 ## Installation
 

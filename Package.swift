@@ -3,7 +3,7 @@ import CompilerPluginSupport
 import PackageDescription
 
 let package = Package(
-    name: "Cham",
+    name: "Vouch",
     platforms: [
         .macOS(.v14),
         .iOS(.v17),
@@ -13,53 +13,53 @@ let package = Package(
     ],
     products: [
         // App-target MVI runtime (zero external dependencies)
-        .library(name: "Cham", targets: ["Cham"]),
-        // Test-target formal proof checker for Cham StateMachines (zero external dependencies)
-        .library(name: "ChamTesting", targets: ["ChamTesting"]),
+        .library(name: "Vouch", targets: ["Vouch"]),
+        // Test-target formal proof checker for Vouch StateMachines (zero external dependencies)
+        .library(name: "VouchTesting", targets: ["VouchTesting"]),
         // Optional Swift macro helpers (@CaseLenses)
-        .library(name: "ChamMacros", targets: ["ChamMacros"]),
+        .library(name: "VouchMacros", targets: ["VouchMacros"]),
 
         // Standalone TLA+ & Swift formal verification engine + CLI (zero UI deps)
-        .library(name: "ChamCore", targets: ["ChamCore"]),
-        .library(name: "ChamTranspiler", targets: ["ChamTranspiler"]),
-        .library(name: "ChamChecker", targets: ["ChamChecker"]),
-        .executable(name: "cham", targets: ["ChamCLI"]),
+        .library(name: "VouchCore", targets: ["VouchCore"]),
+        .library(name: "VouchTranspiler", targets: ["VouchTranspiler"]),
+        .library(name: "VouchChecker", targets: ["VouchChecker"]),
+        .executable(name: "vouch", targets: ["VouchCLI"]),
     ],
     dependencies: [
-        // Only linked by the optional `ChamMacros` product (`Cham` and `ChamTesting` remain zero-dependency).
+        // Only linked by the optional `VouchMacros` product (`Vouch` and `VouchTesting` remain zero-dependency).
         .package(url: "https://github.com/swiftlang/swift-syntax.git", "600.0.0"..<"603.0.0"),
     ],
     targets: [
         .target(
-            name: "Cham",
+            name: "Vouch",
             dependencies: []
         ),
         .target(
-            name: "ChamTesting",
-            dependencies: ["Cham", "ChamCore"]
+            name: "VouchTesting",
+            dependencies: ["Vouch", "VouchCore"]
         ),
         .target(
-            name: "ChamCore",
+            name: "VouchCore",
             dependencies: []
         ),
         .target(
-            name: "ChamTranspiler",
-            dependencies: ["ChamCore"]
+            name: "VouchTranspiler",
+            dependencies: ["VouchCore"]
         ),
         .target(
-            name: "ChamChecker",
-            dependencies: ["ChamCore", "ChamTranspiler"]
+            name: "VouchChecker",
+            dependencies: ["VouchCore", "VouchTranspiler"]
         ),
         .executableTarget(
-            name: "ChamCLI",
-            dependencies: ["ChamCore", "ChamTranspiler", "ChamChecker"]
+            name: "VouchCLI",
+            dependencies: ["VouchCore", "VouchTranspiler", "VouchChecker"]
         ),
         .target(
-            name: "ChamMacros",
-            dependencies: ["Cham", "ChamMacrosPlugin"]
+            name: "VouchMacros",
+            dependencies: ["Vouch", "VouchMacrosPlugin"]
         ),
         .macro(
-            name: "ChamMacrosPlugin",
+            name: "VouchMacrosPlugin",
             dependencies: [
                 .product(name: "SwiftSyntax", package: "swift-syntax"),
                 .product(name: "SwiftSyntaxBuilder", package: "swift-syntax"),
@@ -68,33 +68,33 @@ let package = Package(
             ]
         ),
         .testTarget(
-            name: "ChamMacrosTests",
+            name: "VouchMacrosTests",
             dependencies: [
-                "Cham",
-                "ChamMacros",
-                "ChamTesting",
+                "Vouch",
+                "VouchMacros",
+                "VouchTesting",
                 // Linked directly so diagnostics can be tested by calling the macro implementation.
-                "ChamMacrosPlugin",
+                "VouchMacrosPlugin",
                 .product(name: "SwiftSyntax", package: "swift-syntax"),
                 .product(name: "SwiftParser", package: "swift-syntax"),
                 .product(name: "SwiftSyntaxMacroExpansion", package: "swift-syntax"),
             ]
         ),
         .testTarget(
-            name: "ChamTests",
-            dependencies: ["Cham", "ChamTesting"]
+            name: "VouchTests",
+            dependencies: ["Vouch", "VouchTesting"]
         ),
         .testTarget(
-            name: "ChamCoreTests",
-            dependencies: ["ChamCore"]
+            name: "VouchCoreTests",
+            dependencies: ["VouchCore"]
         ),
         .testTarget(
-            name: "ChamTranspilerTests",
-            dependencies: ["ChamCore", "ChamTranspiler"]
+            name: "VouchTranspilerTests",
+            dependencies: ["VouchCore", "VouchTranspiler"]
         ),
         .testTarget(
-            name: "ChamCheckerTests",
-            dependencies: ["ChamCore", "ChamTranspiler", "ChamChecker"]
+            name: "VouchCheckerTests",
+            dependencies: ["VouchCore", "VouchTranspiler", "VouchChecker"]
         ),
     ]
 )

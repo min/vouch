@@ -1,18 +1,18 @@
-# Writing Formal Proofs (`ChamTesting`)
+# Writing Formal Proofs (`VouchTesting`)
 
-Import `ChamTesting` in your test target and call `.verify { ... }` on any `StateMachine`.
+Import `VouchTesting` in your test target and call `.verify { ... }` on any `StateMachine`.
 
 <p align="center">
-  <img alt="Unit Tests vs. Cham Formal Proofs" src="../assets/cham-verification-flow.png" width="600">
+  <img alt="Unit Tests vs. Vouch Formal Proofs" src="../assets/vouch-verification-flow.png" width="600">
 </p>
 
 ## Zero-`$0` Fluent Proof DSL
 
-Cham provides a natural-English, `KeyPath`-driven proof DSL (`StatePredicate`) so formal proofs read cleanly without `$0` closures or nested callback boilerplate:
+Vouch provides a natural-English, `KeyPath`-driven proof DSL (`StatePredicate`) so formal proofs read cleanly without `$0` closures or nested callback boilerplate:
 
 ```swift
 import Testing
-import ChamTesting
+import VouchTesting
 
 @Test func verifyDashboard() {
     let result = DashboardMachine().verify {
@@ -130,9 +130,9 @@ A proof calls your machine's own `reduce` on every state the feature can reach. 
 
 **Snapshots.** Each node of the search graph is keyed by a snapshot key: `machine.proofKey(for: state)` (which defaults to `state` itself when `State: Hashable`), the bag of in-flight work (a multiset, so two identical requests in flight are two entries, each remembering the intent that started it), and how much of each `.upTo` budget has been used. Two snapshots with equal keys are the same node. `reduce` and invariants run on the full `State` of every generated successor; liveness, `mustReach`, and further exploration use the first `State` seen for each key.
 
-**Steps.** From each snapshot, Cham generates every possible next step:
+**Steps.** From each snapshot, Vouch generates every possible next step:
 
-| Step | When it is possible | What Cham does |
+| Step | When it is possible | What Vouch does |
 |---|---|---|
 | User intent | An `allow(...)` rule's `.when` / `.unless` holds and its `.upTo` budget remains | Calls `reduce`, adds the returned work to the bag, removes work that `shouldCancel` or a cancel group supersedes |
 | Work completes | For each in-flight item and each outcome it declares | Removes one instance of the item and calls `reduce` with that outcome |
@@ -172,10 +172,10 @@ Both custom `ProofKey` projections (`func proofKey(for state: State) -> ProofKey
 
 ## Xcode Hosted Unit Tests (`TEST_HOST`)
 
-`TestDriver` ships inside `Cham` itself so scenario tests do not need to link `ChamTesting`. When running `.verify { ... }` proofs inside an Xcode app's hosted unit test bundle (`TEST_HOST`):
+`TestDriver` ships inside `Vouch` itself so scenario tests do not need to link `VouchTesting`. When running `.verify { ... }` proofs inside an Xcode app's hosted unit test bundle (`TEST_HOST`):
 
 - **Best option:** put formal proofs in a SwiftPM `.testTarget` (or a non-hosted unit test target). Proofs are pure Swift and run in milliseconds without booting a simulator.
-- **If proofs live in a hosted unit test bundle:** link `ChamTesting` on the app target rather than separately on the test bundle (do **not** link `Cham` in the app and `ChamTesting` in the test bundle, or Xcode will embed two copies of `Cham` across the host and test binaries). With dead-code stripping enabled (`-dead_strip`), unreferenced `ChamTesting` / `ChamCore` symbols are stripped from Release builds.
+- **If proofs live in a hosted unit test bundle:** link `VouchTesting` on the app target rather than separately on the test bundle (do **not** link `Vouch` in the app and `VouchTesting` in the test bundle, or Xcode will embed two copies of `Vouch` across the host and test binaries). With dead-code stripping enabled (`-dead_strip`), unreferenced `VouchTesting` / `VouchCore` symbols are stripped from Release builds.
 
 ## Work without declared outcomes
 

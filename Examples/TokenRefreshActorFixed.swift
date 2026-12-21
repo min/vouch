@@ -1,5 +1,5 @@
 // Fixed Swift Concurrency actor: marks `isRefreshing = true` BEFORE suspending at `await`.
-// Run: swift run cham Examples/TokenRefreshActorFixed.swift
+// Run: swift run vouch Examples/TokenRefreshActorFixed.swift
 
 @Tasks(2)
 @NoDeadlock

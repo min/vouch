@@ -3,7 +3,7 @@
 // `getToken()` can both pass `if !tokenValid`, suspend at `await fetchToken()`,
 // and trigger duplicate concurrent refreshes.
 //
-// Run: swift run cham Examples/TokenRefreshActor.swift
+// Run: swift run vouch Examples/TokenRefreshActor.swift
 
 @Tasks(2)
 @NoDeadlock

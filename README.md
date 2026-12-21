@@ -1,11 +1,11 @@
 <div align="center">
 
-<img alt="Cham" src="assets/cham-icon.png" width="144" height="144">
+<img alt="Vouch" src="assets/vouch-icon.png" width="144" height="144">
 
-<h1>Cham</h1>
+<h1>Vouch</h1>
 
 <p>
-  <strong>Cham (참, "true") — Formal verification for Swift state machines in <code>swift test</code></strong>
+  <strong>Formal verification for Swift state machines in <code>swift test</code></strong>
 </p>
 
 <p>
@@ -29,45 +29,45 @@
 
 </div>
 
-Can a feed get stuck in `.loading` if a refresh fails or gets cancelled? Cham uses model checking to answer questions like this about the Swift code that drives your screen.
+Can a feed get stuck in `.loading` if a refresh fails or gets cancelled? Vouch uses model checking to answer questions like this about the Swift code that drives your screen.
 
 A `StateMachine` represents each event as an `Intent`. Its reducer, `reduce(_:intent:)`, updates state synchronously and describes any asynchronous work to start. Keeping the reducer deterministic lets you use it in two places.
 
 <p align="center">
-  <img alt="The same feature logic drives state updates and async work in the app and supplies the transitions checked in tests." src="assets/cham-architecture.png" width="600">
+  <img alt="The same feature logic drives state updates and async work in the app and supplies the transitions checked in tests." src="assets/vouch-architecture.png" width="600">
 </p>
 
 - In the app, `ViewModel` runs the work and sends its results back to the reducer on `@MainActor`. SwiftUI and UIKit can observe the resulting state.
-- In tests, `ChamTesting` calls the reducer with the intents and work outcomes you declare. It explores their reachable orderings without running the work or driving the UI.
+- In tests, `VouchTesting` calls the reducer with the intents and work outcomes you declare. It explores their reachable orderings without running the work or driving the UI.
 
 ## Installation
 
-Cham 0.3.0 uses Swift 6.0 and supports iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, and later versions.
+Vouch 0.3.0 uses Swift 6.0 and supports iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, and later versions.
 
-Add `https://github.com/min/cham.git` in Xcode or use these entries in `Package.swift`. The package is pre-1.0, so the example limits updates to the 0.3.x series.
+Add `https://github.com/min/vouch.git` in Xcode or use these entries in `Package.swift`. The package is pre-1.0, so the example limits updates to the 0.3.x series.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/min/cham.git", .upToNextMinor(from: "0.3.0")),
+    .package(url: "https://github.com/min/vouch.git", .upToNextMinor(from: "0.3.0")),
 ],
 targets: [
     .target(
         name: "MyApp",
-        dependencies: [.product(name: "Cham", package: "cham")]
+        dependencies: [.product(name: "Vouch", package: "vouch")]
     ),
     .testTarget(
         name: "MyAppTests",
         dependencies: [
             "MyApp",
-            .product(name: "ChamTesting", package: "cham"),
+            .product(name: "VouchTesting", package: "vouch"),
         ]
     ),
 ]
 ```
 
-`Cham` and `ChamTesting` have no third-party dependencies. SwiftPM still resolves `swift-syntax` when you add the package because it powers the compiler plugin for the optional `ChamMacros` product.
+`Vouch` and `VouchTesting` have no third-party dependencies. SwiftPM still resolves `swift-syntax` when you add the package because it powers the compiler plugin for the optional `VouchMacros` product.
 
-> **Migrating from Verity 0.2.0:** `0.3.0` is the first release under the `Cham` name (`Verity` → `Cham`, `VerityTesting` → `ChamTesting`, `VerityMacros` → `ChamMacros`, `VerityTCA` → `ChamTCA`, and `verity` CLI → `cham`). Tag `0.2.0` remains unchanged for existing `Verity` checkouts.
+> **Migrating from Verity 0.2.0:** `0.3.0` is the first release under the `Vouch` name (`Verity` → `Vouch`, `VerityTesting` → `VouchTesting`, `VerityMacros` → `VouchMacros`, `VerityTCA` → `VouchTCA`, and `verity` CLI → `vouch`). Tag `0.2.0` remains unchanged for existing `Verity` checkouts.
 
 ## Walkthrough
 
@@ -76,7 +76,7 @@ targets: [
 This feed tracks only the request phase. A refresh starts one operation named `"fetch"`. The reducer declares both possible outcomes alongside the operation.
 
 ```swift
-import Cham
+import Vouch
 
 struct FeedMachine: StateMachine {
     enum Phase: Hashable, Sendable {
@@ -131,7 +131,7 @@ Allow at most one refresh per path. Assuming the fetch eventually finishes, the 
 
 ```swift
 import Testing
-import ChamTesting
+import VouchTesting
 @testable import MyApp
 
 @Test func refreshSettles() {
@@ -158,7 +158,7 @@ Only `.refresh` is an external intent. The fetch supplies the other two intents.
                    └─ .failed → (failed, no work)
 ```
 
-[ReadmeExampleTests.swift](Tests/ChamTests/ReadmeExampleTests.swift) checks these four snapshots and three transitions. Run it from the repository root with `swift test --filter ReadmeExampleTests`.
+[ReadmeExampleTests.swift](Tests/VouchTests/ReadmeExampleTests.swift) checks these four snapshots and three transitions. Run it from the repository root with `swift test --filter ReadmeExampleTests`.
 
 ### What if the request is cancelled?
 
@@ -186,7 +186,7 @@ The last state can persist forever. Nothing remains to deliver `.loaded` or `.fa
 A scripted test chooses one sequence of events. A proof describes which steps are possible and which properties should hold across the resulting graph. For a `StateMachine`, the verifier calls your Swift reducer directly. No separate specification or translation to TLA+ is required.
 
 <p align="center">
-  <img alt="A scripted test follows one refresh to success. A proof can also explore declared intents, late responses and cancellations, and show the path to a violation." src="assets/cham-verification-flow.png" width="600">
+  <img alt="A scripted test follows one refresh to success. A proof can also explore declared intents, late responses and cancellations, and show the path to a violation." src="assets/vouch-verification-flow.png" width="600">
 </p>
 
 Each node is a **snapshot**. Its key combines the state's `ProofKey`, the work in flight (including duplicate requests and their originating intents), the amount of each `.upTo` budget used, and any stream emission counts. This is why `.loading` with a pending fetch and `.loading` after cancellation are different nodes.
@@ -232,23 +232,23 @@ The verifier checks invariants on each generated state, but only the first state
 
 A proof does not run network calls, check UI wiring, or establish that a service fulfills its contract. `ViewModel` reports detectable contract violations through `\.runtimeIssue`, including an `execute:` handler returning an undeclared outcome. Dynamic work has no declared outcomes to validate against. Use `TestDriver` or live view model tests to exercise the handlers.
 
-The repository also [checks a hand-written model of `ViewModel`](Tests/ChamTests/ViewModelFormalProofTests.swift) for dispatch, cancellation, and task cleanup. Those safety results apply to the model. Separate tests exercise the implementation.
+The repository also [checks a hand-written model of `ViewModel`](Tests/VouchTests/ViewModelFormalProofTests.swift) for dispatch, cancellation, and task cleanup. Those safety results apply to the model. Separate tests exercise the implementation.
 
 ## Modules
 
-The [package manifest](Package.swift) defines seven products. Most apps use `Cham` in the app target and `ChamTesting` in the test target.
+The [package manifest](Package.swift) defines seven products. Most apps use `Vouch` in the app target and `VouchTesting` in the test target.
 
 | Product | Purpose | Dependencies |
 |---|---|---|
-| `Cham` | Define features with `StateMachine`, `ExecutableStateMachine`, `ComposedStateMachine`, or `DelegatingStateMachine`. Run them with `ViewModel` or script scenarios with `TestDriver`. Includes `AsyncWork`, `ProofKey`, and `@ProofIgnored`. | None |
-| `ChamTesting` | Write proofs with `verify`, key-path predicates, and `ProofGroup`. Inspect counterexamples, coverage, and state-space diagnostics. | `Cham`, `ChamCore` |
-| `ChamMacros` (optional) | Generate case lenses, observation support, and state projections with `@CaseLenses`, `@ObservableState`, and `@ProofKey` (`@ProofProjected`, `@ProofExcluded`). | `Cham`, `swift-syntax` via the plugin |
-| `ChamCore` | Parse, evaluate, and check a subset of TLA+. | None |
-| `ChamTranspiler` | Translate a subset of Swift, including actor specifications, into TLA+. | `ChamCore` |
-| `ChamChecker` | Run standalone checks from Swift with `ChamCheck` and `EmbeddedModelChecker`. | `ChamCore`, `ChamTranspiler` |
-| `cham` | Check specifications and inspect generated TLA+ from the command line. | `ChamCore`, `ChamTranspiler`, `ChamChecker` |
+| `Vouch` | Define features with `StateMachine`, `ExecutableStateMachine`, `ComposedStateMachine`, or `DelegatingStateMachine`. Run them with `ViewModel` or script scenarios with `TestDriver`. Includes `AsyncWork`, `ProofKey`, and `@ProofIgnored`. | None |
+| `VouchTesting` | Write proofs with `verify`, key-path predicates, and `ProofGroup`. Inspect counterexamples, coverage, and state-space diagnostics. | `Vouch`, `VouchCore` |
+| `VouchMacros` (optional) | Generate case lenses, observation support, and state projections with `@CaseLenses`, `@ObservableState`, and `@ProofKey` (`@ProofProjected`, `@ProofExcluded`). | `Vouch`, `swift-syntax` via the plugin |
+| `VouchCore` | Parse, evaluate, and check a subset of TLA+. | None |
+| `VouchTranspiler` | Translate a subset of Swift, including actor specifications, into TLA+. | `VouchCore` |
+| `VouchChecker` | Run standalone checks from Swift with `VouchCheck` and `EmbeddedModelChecker`. | `VouchCore`, `VouchTranspiler` |
+| `vouch` | Check specifications and inspect generated TLA+ from the command line. | `VouchCore`, `VouchTranspiler`, `VouchChecker` |
 
-In `Cham`, `AsyncWork` supports declared outcomes through `.run`, `.throwing`, `.branching`, `.stream`, and `.debounced`. Use `.fireAndForget` when the work sends no intent. Use `.dynamic` or `.dynamicStream` when the handler can deliver intents you cannot enumerate in advance.
+In `Vouch`, `AsyncWork` supports declared outcomes through `.run`, `.throwing`, `.branching`, `.stream`, and `.debounced`. Use `.fireAndForget` when the work sends no intent. Use `.dynamic` or `.dynamicStream` when the handler can deliver intents you cannot enumerate in advance.
 
 For one-time signals such as dismissal, `DelegatingStateMachine` lets `reduce(_:intent:events:)` emit synchronous events. `ViewModel` delivers them to `onDelegate:` in order after committing state. The default two-argument reducer used by proofs discards those events. Assert them separately with `TestDriver.expectDelegates(_:)`.
 
@@ -256,14 +256,14 @@ For one-time signals such as dismissal, `DelegatingStateMachine` lets `reduce(_:
 
 [Examples/Apps](Examples/Apps) contains two features with SwiftUI and UIKit screens, proofs, and runtime tests with fake services. The [demo app](Examples/Apps/Demo) also has separate UI tests.
 
-- [Search](Examples/Apps/Tests/ChamExamplesTests/SearchProofTests.swift) combines debouncing, pagination, and refresh. With the stale-response guard disabled, a late reply can replace the results for a newer query. The proof catches this only when it includes cancellation races.
-- [Checkout](Examples/Apps/Tests/ChamExamplesTests/CheckoutProofTests.swift) models authorization, a bank challenge, and capture. With the attempt check disabled, the proof finds a cancelled payment's authorization arriving during the next attempt.
+- [Search](Examples/Apps/Tests/VouchExamplesTests/SearchProofTests.swift) combines debouncing, pagination, and refresh. With the stale-response guard disabled, a late reply can replace the results for a newer query. The proof catches this only when it includes cancellation races.
+- [Checkout](Examples/Apps/Tests/VouchExamplesTests/CheckoutProofTests.swift) models authorization, a bank challenge, and capture. With the attempt check disabled, the proof finds a cancelled payment's authorization arriving during the next attempt.
 
 ### The Composable Architecture
 
-The separate [ChamTCA package](Adapters/ChamTCA) hosts a Cham machine as a `StateMachineFeature` reducer in an existing store. Proofs still target the Cham machine. The adapter cannot verify arbitrary TCA reducers.
+The separate [VouchTCA package](Adapters/VouchTCA) hosts a Vouch machine as a `StateMachineFeature` reducer in an existing store. Proofs still target the Vouch machine. The adapter cannot verify arbitrary TCA reducers.
 
-The adapter's [conformance tests](Adapters/ChamTCA/Tests/ChamTCATests/ConformanceTests.swift) compare state and in-flight work across the store, `ViewModel`, and a reference model after each event. See the [adapter setup](Adapters/ChamTCA/README.md) for installation by local path.
+The adapter's [conformance tests](Adapters/VouchTCA/Tests/VouchTCATests/ConformanceTests.swift) compare state and in-flight work across the store, `ViewModel`, and a reference model after each event. See the [adapter setup](Adapters/VouchTCA/README.md) for installation by local path.
 
 ## Standalone CLI
 
@@ -273,14 +273,14 @@ Run these commands from the repository root. The first actor allows two concurre
 
 ```bash
 # Expect a counterexample, then a pass.
-swift run cham Examples/TokenRefreshActor.swift
-swift run cham Examples/TokenRefreshActorFixed.swift
+swift run vouch Examples/TokenRefreshActor.swift
+swift run vouch Examples/TokenRefreshActorFixed.swift
 
 # Inspect the generated TLA+ and configuration.
-swift run cham transpile Examples/TokenRefreshActor.swift
+swift run vouch transpile Examples/TokenRefreshActor.swift
 
 # Check a TLA+ specification and show action coverage.
-swift run cham Examples/Mutex.tla --coverage
+swift run vouch Examples/Mutex.tla --coverage
 ```
 
 A violation exits with code 1. If `--max-states` or `--max-depth` cuts the search short, the CLI reports `INCOMPLETE` and exits with code 3.
@@ -296,4 +296,4 @@ CI runs the reference TLC model checker on a [conformance corpus](Tests/TLCConfo
 
 ## License
 
-Cham is available under the [MIT License](LICENSE).
+Vouch is available under the [MIT License](LICENSE).

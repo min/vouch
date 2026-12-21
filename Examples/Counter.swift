@@ -1,5 +1,5 @@
 // Top-level Swift spec (tla-ts style)
-// Run: swift run cham Examples/Counter.swift
+// Run: swift run vouch Examples/Counter.swift
 
 var count = 0
 

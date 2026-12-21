@@ -1,7 +1,7 @@
 excluded:
   - DerivedData
   - .build
-  - Adapters/ChamTCA/.build
+  - Adapters/VouchTCA/.build
   - .swiftpm
   - build
   - .build-artifacts

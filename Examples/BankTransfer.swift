@@ -1,5 +1,5 @@
 // Non-deterministic bank transfers with a conservation invariant.
-// Run: swift run cham Examples/BankTransfer.swift
+// Run: swift run vouch Examples/BankTransfer.swift
 
 @NoDeadlock
 struct BankTransfer {

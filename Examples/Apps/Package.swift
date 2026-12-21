@@ -4,7 +4,7 @@ import PackageDescription
 /// Complete example features: each has a `StateMachine`, a SwiftUI screen, a UIKit screen, and proofs
 /// that run against the same machine the screens use.
 let package = Package(
-    name: "ChamExamples",
+    name: "VouchExamples",
     platforms: [
         .macOS(.v14),
         .iOS(.v17),
@@ -13,22 +13,22 @@ let package = Package(
         .visionOS(.v1),
     ],
     products: [
-        .library(name: "ChamExamples", targets: ["ChamExamples"]),
+        .library(name: "VouchExamples", targets: ["VouchExamples"]),
     ],
     dependencies: [
-        .package(name: "Cham", path: "../.."),
+        .package(name: "Vouch", path: "../.."),
     ],
     targets: [
         .target(
-            name: "ChamExamples",
-            dependencies: [.product(name: "Cham", package: "Cham")]
+            name: "VouchExamples",
+            dependencies: [.product(name: "Vouch", package: "Vouch")]
         ),
         .testTarget(
-            name: "ChamExamplesTests",
+            name: "VouchExamplesTests",
             dependencies: [
-                "ChamExamples",
-                .product(name: "Cham", package: "Cham"),
-                .product(name: "ChamTesting", package: "Cham"),
+                "VouchExamples",
+                .product(name: "Vouch", package: "Vouch"),
+                .product(name: "VouchTesting", package: "Vouch"),
             ]
         ),
     ]

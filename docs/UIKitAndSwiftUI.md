@@ -74,9 +74,9 @@ Outside a view/controller, use the top-level `observeState { ... }` function (st
 ## Navigation, Alerts, Form Bindings & Granular Observation
 
 - **Presentation & Stack Bindings (SwiftUI)**: Use `vm.presentationBinding(state:intent:onDismiss:)` with `.sheet(item:)` / `.popover(item:)` / `.fullScreenCover(item:)`, `vm.stackPathBinding(state:popToCount:)` with `NavigationStack(path:)`, and `vm.scopeIfPresent` / `vm.scopeIfCase` / `vm.scopeForEach` / `vm.scopeStackElement` for dynamic child projections.
-- **Alerts & Confirmation Dialogs**: Drive SwiftUI alerts and action sheets from `AlertState` / `ConfirmationDialogState` using `vm.alertBinding(_:onDismiss:)`, `vm.confirmationDialogBinding(_:onDismiss:)`, `.chamAlert(_:onAction:)`, and `.chamConfirmationDialog(_:onAction:)`.
+- **Alerts & Confirmation Dialogs**: Drive SwiftUI alerts and action sheets from `AlertState` / `ConfirmationDialogState` using `vm.alertBinding(_:onDismiss:)`, `vm.confirmationDialogBinding(_:onDismiss:)`, `.vouchAlert(_:onAction:)`, and `.vouchConfirmationDialog(_:onAction:)`.
 - **Single-Intent Form Bindings (`BindingUpdate`)**: Route any number of form fields through one `case binding(BindingUpdate<State>)` intent with `vm.binding(\.name, via: Intent.binding)` while staying `Hashable & Sendable` for formal proofs.
-- **Granular Per-Field Observation (Zero Macros Built In)**: Reading any `Equatable` property on `ViewModel` or `ScopedViewModel` (stored, computed, `@ProofIgnored`, or `@SharedValue`) automatically tracks per-field dependencies with zero macros. Optional `@ObservableState` (from `ChamMacros`) and `vm.slice(\.field)` (`StateSlice`) remain supported as well.
+- **Granular Per-Field Observation (Zero Macros Built In)**: Reading any `Equatable` property on `ViewModel` or `ScopedViewModel` (stored, computed, `@ProofIgnored`, or `@SharedValue`) automatically tracks per-field dependencies with zero macros. Optional `@ObservableState` (from `VouchMacros`) and `vm.slice(\.field)` (`StateSlice`) remain supported as well.
 
 ## Scoped View Models
 

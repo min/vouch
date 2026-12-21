@@ -5,11 +5,11 @@ Two complete features. Each one has a `StateMachine`, a SwiftUI screen and a UIK
 ```bash
 cd Examples/Apps
 swift test                                   # proofs + runtime tests
-xcodebuild -scheme ChamExamples \
+xcodebuild -scheme VouchExamples \
   -destination 'generic/platform=iOS Simulator' build   # compiles the UIKit screens
 ```
 
-## Search (`Sources/ChamExamples/Search`)
+## Search (`Sources/VouchExamples/Search`)
 
 Search-as-you-type with debounce, pagination, pull-to-refresh and retry.
 
@@ -26,7 +26,7 @@ Two things the proofs found:
 - **A bug in the first draft of this example.** The machine cancelled the in-flight request on every `.queryChanged`. Re-submitting the same text left the state untouched but cancelled the request, so the screen stayed on "Searching…" forever. The liveness rule reported it as a four-step trace. The fix is the comment on `shouldCancel`.
 - **The classic stale-response bug**, kept behind `SearchMachine(rejectsStaleResponses: false)`. The proof fails with the interleaving: search "a", type "b", and "a" answers after "b" started. A second test shows the same buggy machine *passes* when late responses are not explored, which is why this bug survives ordinary testing.
 
-## Checkout (`Sources/ChamExamples/Checkout`)
+## Checkout (`Sources/VouchExamples/Checkout`)
 
 Authorize, optionally pass a bank challenge, capture. The user can cancel while authorizing and pay again.
 
@@ -49,8 +49,8 @@ Authorize, optionally pass a bank challenge, capture. The user can cancel while 
 ```bash
 cd Examples/Apps/Demo
 xcodegen generate
-open ChamExamplesDemo.xcodeproj        # run the Demo scheme, or:
-xcodebuild test -project ChamExamplesDemo.xcodeproj -scheme Demo \
+open VouchExamplesDemo.xcodeproj        # run the Demo scheme, or:
+xcodebuild test -project VouchExamplesDemo.xcodeproj -scheme Demo \
   -destination 'platform=iOS Simulator,name=iPhone 17'
 ```
 

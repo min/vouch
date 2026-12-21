@@ -1,12 +1,12 @@
 # Generates the demo app that hosts the example screens, and its UI tests:
 #   xcodegen generate && xcodebuild test -scheme Demo -destination 'platform=iOS Simulator,name=iPhone 17'
-name: ChamExamplesDemo
+name: VouchExamplesDemo
 options:
-  bundleIdPrefix: dev.cham.examples
+  bundleIdPrefix: dev.vouch.examples
   deploymentTarget:
     iOS: "17.0"
 packages:
-  ChamExamples:
+  VouchExamples:
     path: ..
 settings:
   base:
@@ -20,11 +20,11 @@ targets:
     platform: iOS
     sources: [App]
     dependencies:
-      - package: ChamExamples
-        product: ChamExamples
+      - package: VouchExamples
+        product: VouchExamples
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.cham.examples.demo
+        PRODUCT_BUNDLE_IDENTIFIER: dev.vouch.examples.demo
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
   DemoUITests:
     type: bundle.ui-testing
@@ -34,7 +34,7 @@ targets:
       - target: Demo
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.cham.examples.demo.uitests
+        PRODUCT_BUNDLE_IDENTIFIER: dev.vouch.examples.demo.uitests
 schemes:
   Demo:
     build:

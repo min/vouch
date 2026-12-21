@@ -5,11 +5,11 @@
     Scripts/tlc-conformance.py --check    # fail if TLC disagrees with the checked-in expected.json
     Scripts/tlc-conformance.py --transpile  # also regenerate Tests/TLCConformance/transpiled first
 
-Two groups of specs are checked: `specs` (hand-written TLA+) and `transpiled` (what Cham's
+Two groups of specs are checked: `specs` (hand-written TLA+) and `transpiled` (what Vouch's
 Swift-to-TLA+ transpiler produces for the actor examples in Examples/). A test pins the transpiled
 files to the transpiler's current output, so TLC is always judging what the transpiler really emits.
 
-`ChamCoreTests` compares Cham's own TLA+ engine against expected.json, so the engine is held to
+`VouchCoreTests` compares Vouch's own TLA+ engine against expected.json, so the engine is held to
 TLC's answers without needing Java to run the tests. CI runs `--check` so expected.json cannot
 drift from what TLC really says.
 
@@ -100,13 +100,13 @@ def parse(output, name):
 
 
 def regenerate_transpiled():
-    subprocess.run(["swift", "build", "--product", "cham"], cwd=ROOT, check=True)
+    subprocess.run(["swift", "build", "--product", "vouch"], cwd=ROOT, check=True)
     target = CORPUS / "transpiled"
     shutil.rmtree(target, ignore_errors=True)
     target.mkdir(parents=True)
     for example in TRANSPILED_EXAMPLES:
         completed = subprocess.run(
-            [str(ROOT / ".build" / "debug" / "cham"), "transpile", f"Examples/{example}.swift",
+            [str(ROOT / ".build" / "debug" / "vouch"), "transpile", f"Examples/{example}.swift",
              "--format", "json"],
             cwd=ROOT, capture_output=True, text=True, check=True,
         )

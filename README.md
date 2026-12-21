@@ -259,6 +259,19 @@ For one-time signals such as dismissal, `DelegatingStateMachine` lets `reduce(_:
 - [Search](Examples/Apps/Tests/VouchExamplesTests/SearchProofTests.swift) combines debouncing, pagination, and refresh. With the stale-response guard disabled, a late reply can replace the results for a newer query. The proof catches this only when it includes cancellation races.
 - [Checkout](Examples/Apps/Tests/VouchExamplesTests/CheckoutProofTests.swift) models authorization, a bank challenge, and capture. With the attempt check disabled, the proof finds a cancelled payment's authorization arriving during the next attempt.
 
+### Proof size and timing
+
+Measured with `swift test` (Debug build) on the checked-in proofs:
+
+| Proof | Interleaved inputs and work | Distinct states | Transitions | Time |
+|---|---|---:|---:|---:|
+| [Feed](Tests/VouchTests/ReadmeExampleTests.swift) | 1 refresh, 1 fetch (success or failure) | 4 | 3 | < 1 ms |
+| [Checkout](Examples/Apps/Tests/VouchExamplesTests/CheckoutProofTests.swift) | 2 pay taps, bank challenge/abandon, capture retry, cancel races | 328 | 1,332 | ~34 ms |
+| [Dashboard](Tests/VouchTests/DashboardHydrationTests.swift) | 3 parallel sources, partial failure/retry, background filter, cancel races | 8,740 | 37,716 | ~1.2 s |
+| [Search](Examples/Apps/Tests/VouchExamplesTests/SearchProofTests.swift) | 3 query edits, debounce, 2 pages, refresh, retry, cancel races | 14,650 | 114,490 | ~4.5 s |
+
+Because Vouch deduplicates snapshots (state, in-flight work, and counters) into a graph, two different histories that reach the same snapshot are merged and only explored once from there. A graph of 14,650 states and 114,490 transitions covers millions of distinct event orderings. By default, exploration is capped at `maxStates = 100,000` (configurable via `maxStates(...)`) and fails if the cap is hit rather than silently passing a partial check.
+
 ### The Composable Architecture
 
 The separate [VouchTCA package](Adapters/VouchTCA) hosts a Vouch machine as a `StateMachineFeature` reducer in an existing store. Proofs still target the Vouch machine. The adapter cannot verify arbitrary TCA reducers.

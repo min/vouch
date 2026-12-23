@@ -66,7 +66,7 @@ targets: [
 
 `Vouch` and `VouchTesting` have no third-party dependencies. SwiftPM still resolves `swift-syntax` when you add the package because it powers the compiler plugin for the optional `VouchMacros` product.
 
-> **Migrating from Verity 0.2.0:** `0.3.0` is the first release under the `Vouch` name (`Verity` → `Vouch`, `VerityTesting` → `VouchTesting`, `VerityMacros` → `VouchMacros`, `VerityTCA` → `VouchTCA`, and `verity` CLI → `vouch`). Tag `0.2.0` remains unchanged for existing `Verity` checkouts.
+> **Migrating from Verity 0.2.0:** `0.3.0` is the first release under the `Vouch` name (`Verity` → `Vouch`, `VerityTesting` → `VouchTesting`, `VerityMacros` → `VouchMacros`, `VerityTCA` → `VouchTCA`, and `verity` CLI → `vouch`).
 
 ## Walkthrough
 

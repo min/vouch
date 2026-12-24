@@ -138,8 +138,8 @@ A proof calls your machine's own `reduce` on every state the feature can reach. 
 | Work completes | For each in-flight item and each outcome it declares | Removes one instance of the item and calls `reduce` with that outcome |
 | Fire-and-forget work finishes | For each in-flight non-stream item that declares no outcomes | Removes it; state is unchanged |
 | Stream emits | For each in-flight stream, up to `maxStreamEmissions` | Calls `reduce` with the emission; the stream stays in flight |
-| Intent cancelled | The machine declares a `cancellationIntent` for an in-flight origin | Drops any non-empty subset of that origin's work (modelling both `handle.cancel()` and `cancel(intent)`) and dispatches the cancellation intent |
-| Cancel race | `simulateCancelRaces()` | As above, but the cancelled work's result is also delivered late, once |
+| Intent cancelled | The machine declares a `cancellationIntent` for an in-flight origin | Drops all the work of one dispatch (`handle.cancel()`), of every dispatch of that intent (`cancel(intent)`), or of several intents at once (`cancel(where:)`), then dispatches the cancellation intent of each, in every order |
+| Cancel race | `simulateCancelRaces()` | As above, but any of the cancelled work can also deliver one late result |
 | Silent cancel | `simulateSilentCancellation()` | Drops work with no intent dispatched, as `handle.cancel()` (without `cancellationIntent`) or `cancelAllWork()` does |
 
 **Checks.** State invariants are evaluated on every generated state and transition invariants on every edge, before deduplication. Once the graph is complete, liveness rules are checked by looking for dead ends and cycles that never satisfy the property.
@@ -155,9 +155,9 @@ A proof calls your machine's own `reduce` on every state the feature can reach. 
 | Bound | Default | If it is hit |
 |---|---|---|
 | `maxStates(n)` | 100,000 | Run fails as not exhaustive; liveness not checked |
-| `maxDepth(n)` | none | Same |
+| `maxDepth(n)` | none | Same. Every rule except liveness still checks the states at the limit |
 | `maxInFlightWork(n)` | 8 | Same (a transition had to be discarded) |
-| `maxStreamEmissions(n)` | 2 | Noted in the report; does not fail the run |
+| `maxStreamEmissions(n)` | 2 for each running stream | Noted in the report; does not fail the run |
 
 `result.isExhaustive`, `result.boundsHit`, `result.truncatingBounds`, and `result.livenessChecked` say what happened. To accept a bounded check deliberately, add `allowBoundedExploration()`: the run can then pass, and its report is headed `PASS (BOUNDED CHECK - NOT A PROOF)`. When `maxStates` is hit the report includes a field-cardinality advisory showing which fields drove the growth.
 

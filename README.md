@@ -188,13 +188,13 @@ A scripted test chooses one sequence of events. A proof describes which steps ar
   <img alt="A scripted test follows one refresh to success. A proof can also explore declared intents, late responses and cancellations, and show the path to a violation." src="assets/vouch-verification-flow.png" width="600">
 </p>
 
-Each node is a **snapshot**. Its key combines the state's `ProofKey`, the work in flight (including duplicate requests and their originating intents), the amount of each `.upTo` budget used, and any stream emission counts. This is why `.loading` with a pending fetch and `.loading` after cancellation are different nodes.
+Each node is a **snapshot**. Its key combines the state's `ProofKey`, the work in flight (including duplicate requests and their originating intents), the amount of each `.upTo` budget used, and how many times each running stream has emitted. This is why `.loading` with a pending fetch and `.loading` after cancellation are different nodes.
 
 From each snapshot, the verifier considers every enabled step.
 
 - **External intents.** An `allow` rule can fire when its guard holds and its budget permits. For each intent it dispatches, the verifier calls `reduce`, removes work cancelled by `shouldCancel` or a cancel group, and adds the returned work.
 - **Work outcomes.** Any pending request can finish next. The verifier tries each declared outcome in turn. A stream can emit repeatedly and stays in flight until cancellation or a terminal outcome. A `.fireAndForget` item finishes without sending an intent.
-- **Cancellation.** By default, the verifier explores external cancellation when `cancellationIntent(for:)` returns an intent. `simulateCancelRaces()` also allows a cancelled task's result to arrive once after cancellation; `ViewModel` and `VouchTCA` already drop results from cancelled tasks at runtime, so this mode is a defensive over-approximation that checks whether your reducer handles late replies on its own. `simulateSilentCancellation()` covers `cancelAllWork()` and calls to `cancel(_:)` for which the machine returns no cancellation intent.
+- **Cancellation.** By default, the verifier explores external cancellation when `cancellationIntent(for:)` returns an intent. `simulateCancelRaces()` also allows a result from any of the cancelled tasks to arrive once after cancellation; `ViewModel` and `VouchTCA` already drop results from cancelled tasks at runtime, so this mode is a defensive over-approximation that checks whether your reducer handles late replies on its own. `simulateSilentCancellation()` covers `cancelAllWork()` and calls to `cancel(_:)` for which the machine returns no cancellation intent.
 
 **Safety** rules such as `always` and `never` check the initial state and every generated successor. Transition rules such as `neverDecreases` and `onEveryTransition` check each edge. These checks run before the verifier merges equivalent snapshots. The default breadth-first search finds a shortest path to a safety violation.
 
@@ -266,7 +266,7 @@ Measured with `swift test` (Debug build, Apple Silicon) on the checked-in proofs
 |---|---|---:|---:|---:|
 | [Feed](Tests/VouchTests/ReadmeExampleTests.swift) | 1 refresh, 1 fetch (success or failure) | 4 | 3 | < 1 ms |
 | [Checkout](Examples/Apps/Tests/VouchExamplesTests/CheckoutProofTests.swift) | 2 pay taps, bank challenge/abandon, capture retry, cancel races | 328 | 1,332 | ~34 ms |
-| [Dashboard](Tests/VouchTests/DashboardHydrationTests.swift) | 3 parallel sources, partial failure/retry, background filter, cancel races | 8,740 | 37,716 | ~1.2 s |
+| [Dashboard](Tests/VouchTests/DashboardHydrationTests.swift) | 3 parallel sources, partial failure/retry, background filter, cancel races | 9,162 | 40,884 | ~1.2 s |
 | [Search](Examples/Apps/Tests/VouchExamplesTests/SearchProofTests.swift) | 3 query edits, debounce, 2 pages, refresh, retry, cancel races | 14,650 | 114,490 | ~4.5 s |
 
 Because Vouch deduplicates snapshots (state, in-flight work, and counters) into a graph, two different histories that reach the same snapshot are merged and only explored once from there. A graph of 14,650 states and 114,490 transitions covers millions of distinct event orderings. By default, exploration is capped at `maxStates = 100,000` and `maxInFlightWork = 8` (both configurable) and fails if a cap is hit rather than silently passing a partial check.

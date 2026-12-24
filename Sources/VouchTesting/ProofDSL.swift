@@ -968,6 +968,7 @@ struct ProofPlan<M: StateMachine>: Sendable {
     var outcomeOverride: (@Sendable (M.Work) -> [M.Intent])?
     var terminalOutcomeOverride: (@Sendable (M.Work) -> [M.Intent])?
     var hasOutcomeOverride: (@Sendable (M.Work) -> Bool)?
+    var hasTerminalOverride: (@Sendable (M.Work) -> Bool)?
     var invariants: [Invariant<M.State>] = []
     var transitionInvariants: [TransitionInvariant<M>] = []
     var liveness: [Liveness<M.State>] = []
@@ -1019,10 +1020,10 @@ struct ProofPlan<M: StateMachine>: Sendable {
             let slices = partialOutcomes
             let terminalSlices = partialTerminals
             hasOutcomeOverride = { work in
-                if baseHas?(work) == true { return true }
-                if slices.contains(where: { $0(work) != nil }) { return true }
-                if terminalSlices.contains(where: { $0(work) != nil }) { return true }
-                return false
+                baseHas?(work) == true || slices.contains(where: { $0(work) != nil })
+            }
+            hasTerminalOverride = { work in
+                terminalSlices.contains(where: { $0(work) != nil })
             }
         }
         if !partialOutcomes.isEmpty {

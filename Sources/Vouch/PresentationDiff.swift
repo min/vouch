@@ -215,8 +215,8 @@ package enum PresentationDiff {
         return mirror.children.contains { containsSharedBox($0.value, in: ids) }
     }
 
-    /// How far the checks for proofs look into a value: a value can describe itself as holding
-    /// itself. Only what lies deeper than `usualDepth` counts.
+    /// How many values deeper than `usualDepth` the checks for proofs look into: a value can describe itself as holding
+    /// itself.
     private nonisolated static let mostBelow = 10000
     private nonisolated static let usualDepth = 100
 
@@ -225,6 +225,7 @@ package enum PresentationDiff {
     private nonisolated static func finds(in value: Any, _ isFound: (Any) -> Bool?) -> Bool? {
         var waiting: [(value: Any, depth: Int)] = [(value, 0)]
         var room = mostBelow
+        var isCut = false
         while let (value, depth) = waiting.popLast() {
             if let found = isFound(value) {
                 if found { return true }
@@ -233,10 +234,13 @@ package enum PresentationDiff {
             let mirror = Mirror(reflecting: value)
             if mirror.children.isEmpty || mirror.displayStyle == .class { continue }
             if depth >= usualDepth { room -= 1 }
-            guard room > 0 else { return nil }
+            guard room > 0 else {
+                isCut = true
+                continue
+            }
             waiting.append(contentsOf: mirror.children.map { ($0.value, depth + 1) })
         }
-        return false
+        return isCut ? nil : false
     }
 
     /// Returns `true` when `value` embeds any ``SharedValue`` bound to a live ``SharedBox``.
@@ -256,6 +260,7 @@ package enum PresentationDiff {
     package nonisolated static func proofIgnoredDiffers(_ old: Any, _ new: Any, orCannotTell: Bool = false) -> Bool {
         var waiting: [(old: Any, new: Any, depth: Int)] = [(old, new, 0)]
         var room = mostBelow
+        var isCut = false
         while let (old, new, depth) = waiting.popLast() {
             if let ignored = old as? any ProofIgnoredProtocol {
                 if ignored.proofIgnoredPayloadDiffers(from: new, orCannotTell: orCannotTell) { return true }
@@ -265,7 +270,10 @@ package enum PresentationDiff {
             let newMirror = Mirror(reflecting: new)
             if oldMirror.displayStyle == .class || newMirror.displayStyle == .class { continue }
             if depth >= usualDepth { room -= 1 }
-            guard room > 0 else { return orCannotTell }
+            guard room > 0 else {
+                isCut = true
+                continue
+            }
             let newChildren = newMirror.children.makeIterator()
             for lhs in oldMirror.children {
                 guard let rhs = newChildren.next(), lhs.label == rhs.label else { return true }
@@ -273,7 +281,7 @@ package enum PresentationDiff {
             }
             if newChildren.next() != nil { return true }
         }
-        return false
+        return isCut && orCannotTell
     }
 }
 

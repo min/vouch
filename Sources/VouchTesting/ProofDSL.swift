@@ -549,7 +549,7 @@ public func neverDecreases<M: StateMachine>(
     _ keyPath: KeyPath<M.State, some Comparable & Sendable> & Sendable
 ) -> ProofRule<M> {
     .transitionInvariant(
-        TransitionInvariant(name) { before, _, after in
+        TransitionInvariant(states: name) { before, after in
             after[keyPath: keyPath] >= before[keyPath: keyPath]
         }
     )
@@ -569,7 +569,7 @@ public func neverIncreases<M: StateMachine>(
     _ keyPath: KeyPath<M.State, some Comparable & Sendable> & Sendable
 ) -> ProofRule<M> {
     .transitionInvariant(
-        TransitionInvariant(name) { before, _, after in
+        TransitionInvariant(states: name) { before, after in
             after[keyPath: keyPath] <= before[keyPath: keyPath]
         }
     )

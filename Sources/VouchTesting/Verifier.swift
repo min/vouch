@@ -115,6 +115,8 @@ public enum ExplorationBound: Sendable, Hashable, CustomStringConvertible {
 public struct TransitionInvariant<M: StateMachine>: Sendable {
     public let name: String
     public let check: @Sendable (M.State, VerificationEvent<M.Intent, M.Work>, M.State) -> Bool
+    /// Whether the answer can depend on the event.
+    let readsEvent: Bool
 
     public init(
         _ name: String,
@@ -122,6 +124,14 @@ public struct TransitionInvariant<M: StateMachine>: Sendable {
     ) {
         self.name = name
         self.check = check
+        readsEvent = true
+    }
+
+    /// A rule about the states before and after a step only.
+    init(states name: String, check: @escaping @Sendable (M.State, M.State) -> Bool) {
+        self.name = name
+        self.check = { before, _, after in check(before, after) }
+        readsEvent = false
     }
 }
 
@@ -1280,8 +1290,37 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
 
         // Unexpanded nodes sitting at the depth cap that still have outgoing transitions.
         var depthCutNodes: Set<Int> = []
-        // `true` when the depth limit kept step rules from being checked on a state that a `ProofKey` merged.
-        var depthCutSteps = false
+        // Merged states on which step rules are checked, by the node they were merged into, with the least depth at
+        // which
+        // each was found. Kept only with a depth limit.
+        var mergedDepths: [Int: [(state: M.State, depth: Int)]] = [:]
+        // Whether the depth limit kept step rules from being checked on a merged state.
+        var depthCutSteps: Bool {
+            guard let most = options.maxDepth else { return false }
+            return mergedDepths.values.contains { $0.contains { $0.depth >= most } }
+        }
+
+        /// The place of `state` in `mergedDepths[id]`. Only the latest ones are looked at, so that many of them do not
+        /// take long: more checks than needed do no harm.
+        func indexOfMerged(_ state: M.State, into id: Int) -> Int? {
+            let known = mergedDepths[id, default: []]
+            return known.indices.suffix(50).first { index in
+                known[index].state == state
+                    && !PresentationDiff.proofIgnoredDiffers(known[index].state, state, orCannotTell: true)
+            }
+        }
+
+        /// Whether step rules are still to be checked on `state`, which was merged into node `id`.
+        func isToCheck(_ state: M.State, mergedInto id: Int, depth: Int) -> Bool {
+            guard options.maxDepth != nil else { return true }
+            guard let same = indexOfMerged(state, into: id) else {
+                mergedDepths[id, default: []].append((state, depth))
+                return true
+            }
+            guard let known = mergedDepths[id]?[same].depth, depth < known else { return false }
+            mergedDepths[id]?[same].depth = depth
+            return true
+        }
 
         func stats(transitions: Int, maxDepth: Int, hitLimit: Bool) -> ModelCheckStatistics {
             ModelCheckStatistics(
@@ -1340,6 +1379,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var transitionsExplored = 0
         var maxDepthReached = 0
         var hitLimit = false
+        var choicesLeftOut = false
         var inFlightCapHit = false
         var streamCapHit = false
         var externalCancellationSkipped = false
@@ -1353,7 +1393,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
 
         func boundsReached() -> [ExplorationBound] {
             var bounds: [ExplorationBound] = []
-            if hitLimit { bounds.append(.maxStates(options.maxStates)) }
+            if hitLimit || choicesLeftOut { bounds.append(.maxStates(options.maxStates)) }
             if let maxD = options.maxDepth, !depthCutNodes.isEmpty || depthCutSteps { bounds.append(.maxDepth(maxD)) }
             if inFlightCapHit { bounds.append(.maxInFlightWork(options.maxInFlightWork)) }
             if streamCapHit { bounds.append(.maxStreamEmissions(options.maxStreamEmissions)) }
@@ -1426,8 +1466,13 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 guard let start = merged.removeValue(forKey: curId) else { continue }
                 let expansion = enumerateTransitions(from: start.state)
                 if expansion.droppedByInFlightCap { inFlightCapHit = true }
+                if expansion.choicesLeftOut { choicesLeftOut = true }
                 if let maxD = options.maxDepth, start.depth >= maxD {
-                    if !expansion.transitions.isEmpty { depthCutSteps = true }
+                    // Without steps there is nothing that was not checked.
+                    if expansion.transitions.isEmpty, let id = snapshotToId[start.state.key],
+                       let index = indexOfMerged(start.state.state, into: id) {
+                        mergedDepths[id]?[index].depth = 0
+                    }
                     continue
                 }
                 if let (after, index) = brokenStep(from: start.state, expansion.transitions) {
@@ -1469,6 +1514,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             let firstLook = examined.insert(curId).inserted
             if firstLook {
                 if expansion.droppedByInFlightCap { inFlightCapHit = true }
+                if expansion.choicesLeftOut { choicesLeftOut = true }
                 if expansion.streamCapReached { streamCapHit = true }
                 if expansion.skippedExternalCancellation { externalCancellationSkipped = true }
                 if expansion.assumedDynamicOutcomes { dynamicOutcomesAssumed = true }
@@ -1581,7 +1627,10 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 }
                 let (nextId, inserted) = intern(nextSnap, d: curDepth + 1, p: (curId, event))
                 if inserted { look(at: nextSnap.state, id: nextId) }
-                if !inserted, firstExpansion, mayDiffer(nextSnap, from: nextId) {
+                let isMerged = !inserted &&
+                    (firstExpansion || (options.maxDepth != nil && !transitionInvariants.isEmpty))
+                    && mayDiffer(nextSnap, from: nextId)
+                if isMerged, firstExpansion {
                     look(at: nextSnap.state, id: nextId)
                     let known = views[nextId] ?? view(of: snapshots[nextId])
                     views[nextId] = known
@@ -1603,11 +1652,12 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                             boundsHit: boundsReached()
                         )
                     }
-                    if !transitionInvariants.isEmpty {
-                        mergedCount += 1
-                        merged[-mergedCount] = (curId, event, nextSnap, curDepth + 1)
-                        frontier.append(-mergedCount)
-                    }
+                }
+                if isMerged, !transitionInvariants.isEmpty,
+                   isToCheck(nextSnap.state, mergedInto: nextId, depth: curDepth + 1) {
+                    mergedCount += 1
+                    merged[-mergedCount] = (curId, event, nextSnap, curDepth + 1)
+                    frontier.append(-mergedCount)
                 }
                 if firstExpansion, needEdges {
                     edges[curId].append(
@@ -1783,7 +1833,12 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         func unlimited(_ view: ProofView) -> Set<M.Intent> {
             zip(view.intents, actionRules ?? []).reduce(into: []) { if $1.1.maxTimes == nil { $0.formUnion($1.0) } }
         }
-        let sameUnlimited = actionRules != nil && unlimited(first) == unlimited(second)
+        /// Coverage counts intents by their text, too.
+        func isSame(_ first: Set<M.Intent>, _ second: Set<M.Intent>) -> Bool {
+            first == second
+                && (!options.requireFullCoverage || Set(first.map(IntentText.init)) == Set(second.map(IntentText.init)))
+        }
+        let sameUnlimited = actionRules != nil && isSame(unlimited(first), unlimited(second))
         /// But whether a rule without a list of intents ever does something is a question of its own.
         func isCounted(_ rule: ProofPlan<M>.ActionRule) -> Bool {
             options.requireFullCoverage && rule.declaredIntents.isEmpty
@@ -1890,9 +1945,15 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             && !(metadata.isStreaming && hasTerminalOverride?(work) == true)
     }
 
+    /// Whether `work` is a stream without an end, whose handler can return at any time.
+    private func canReturn(_ work: M.Work) -> Bool {
+        machine.workMetadata(for: work).isStreaming && machine.terminalOutcomes(of: work).isEmpty
+            && (terminalOutcomeOverride?(work) ?? []).isEmpty
+    }
+
     /// How many choices one step can have. With more, the search counts as cut off.
     private var mostChoices: Int {
-        min(max(options.maxStates, 10000), 1_000_000)
+        min(max(options.maxStates, 1000), 1_000_000)
     }
 
     private func enumerateTransitions(from snap: Snapshot) -> Expansion {
@@ -1996,7 +2057,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             guard options.exploreExternalCancellations, let sent = machine.cancellationIntent(for: intent) else {
                 return nil
             }
-            return transitionInvariants.isEmpty ? sent : intent
+            return transitionInvariants.contains(where: \.readsEvent) ? intent : sent
         }
 
         /// Applies `intent` and its cooperative cancellation, adds the work it starts, and emits the transition, with
@@ -2154,6 +2215,19 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             emitSilent(.workDropped(origin: nil), change: change)
         }
 
+        // Streams whose end can change the order of cancellation intents: the first that an intent has running, if all
+        // of those are streams that can just return, and if it has later ones. They return in one order, because no
+        // other order gives anything else.
+        var nextInFront: Set<InFlightEntry> = []
+        for (_, entries) in Dictionary(grouping: snap.entries.counts.keys, by: \.originIntent) {
+            let running = entries.filter { $0.phase == .running && $0.originIntent != nil }
+            guard let first = running.map(\.place).min(),
+                  running.contains(where: { $0.place > first }) else { continue }
+            let front = running.filter { $0.place == first }
+            guard front.allSatisfy({ canReturn($0.work) }) else { continue }
+            if let next = front.min(by: { "\($0)" < "\($1)" }) { nextInFront.insert(next) }
+        }
+
         // 3. Any in-flight async effect completing (or streaming work emitting / finishing) in ANY order
         for entry in snap.entries.distinctEntries {
             let metadata = machine.workMetadata(for: entry.work)
@@ -2211,9 +2285,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 // When the handler returns, the runtime forgets the work without sending anything. That is mostly the
                 // same as a stream that stays silent, but a deadlock can follow, and what the same intent started
                 // later can then be the first of it that a `cancel(where:)` finds.
-                let isInFront = snap.entries.counts.keys.contains {
-                    $0.phase == .running && $0.originIntent == entry.originIntent && $0.place > entry.place
-                }
+                let isInFront = nextInFront.contains(entry)
                 if canEnd, options.checkDeadlock || isInFront {
                     emitSilent(.workFinished(entry.work), change: ending(entry))
                 }

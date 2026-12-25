@@ -138,7 +138,7 @@ A proof calls your machine's own `reduce` on every state the feature can reach. 
 | Work completes | For each in-flight item and each outcome it declares | Removes one instance of the item and calls `reduce` with that outcome |
 | Fire-and-forget work finishes | For each in-flight non-stream item that declares no outcomes | Removes it; state is unchanged |
 | Stream emits | For each in-flight stream, up to `maxStreamEmissions` | Calls `reduce` with the emission; the stream stays in flight |
-| Endless stream ends | Its handler returns. Only with `checkDeadlock()`, or where it changes the order of later cancellation intents; otherwise it is the same as a stream that stays silent | Removes it. `finish(with:)` is two steps, an emission and this one |
+| Endless stream ends | Its handler returns. Only with `checkDeadlock()`, or where it changes the order of later cancellation intents; otherwise it is the same as a stream that stays silent | Removes it. The runtime delivers the result of `finish(with:)` and removes the stream in one step; a proof takes that as an emission, and this step where it is explored |
 | Intent cancelled | The machine declares a `cancellationIntent` for an in-flight origin | Drops all the work of one dispatch (`handle.cancel()`), of every dispatch of that intent (`cancel(intent)`), or of several intents at once (`cancel(where:)`), then dispatches the cancellation intent of each, in the order the work was launched and with nothing in between |
 | Cancel race | `simulateCancelRaces()` | As above, but any of the cancelled work, also work that is cancelled silently, can deliver one late result. A stream that has used up `maxStreamEmissions` can only deliver a terminal outcome |
 | Silent cancel | `simulateSilentCancellation()` | Drops work with no intent dispatched, as `handle.cancel()` (without `cancellationIntent`) or `cancelAllWork()` does |
@@ -152,10 +152,13 @@ A proof calls your machine's own `reduce` on every state the feature can reach. 
 - *Cancelling work without a cancellation intent*, alone or together with other work in one `cancel(where:)`, needs `simulateSilentCancellation()`.
 - *The predicate of `cancel(where:)`* is taken to depend on the intent only, so work that one dispatch started is cancelled together.
 - *A custom `ProofKey`* must also hold what `shouldCancel` reads, and what gives new elements their ids, such as the counter of a navigation stack.
-- *Ignored values inside intents and work.* Two that differ only in `ProofIgnored` payloads are one to the proof. Let nothing depend on the payload, and declare the same outcomes for both.
-- *Liveness of children in a collection.* A lifted `leadsTo` or `alwaysEventually` rule waits until the goal holds for all elements at once. A lifted `eventually` rule must hold again and again, not once, so it can fail for a child that has already met it.
+- *Equal intents and work.* Two that are equal are one to the proof, also when they differ in `ProofIgnored` payloads or are the same text in other Unicode characters. Let nothing depend on the payload, and declare the same outcomes for both.
+- *Liveness of children in a collection.* A lifted `leadsTo` or `alwaysEventually` rule waits until the goal holds for all elements at once. A lifted `eventually` rule must hold again and again, not once, so it can fail for a child that has already met it. For an optional child it applies each time the child is there.
 - *Outcomes from the proof.* `sliceTerminalWork` alone for a dynamic stream takes it to send nothing before its end, and to end at some time. Give what it sends with `sliceWork`.
-- *Shared boxes* are only looked for in the initial state.
+- *Shared boxes* are only looked for in the initial state, and not in every part of a value with more than 10,000 parts that are nested over 100 levels deep.
+- *A machine next to a `Reduce` block* that says its work sends nothing, although the work declares outcomes. The proof cannot tell whose work it is, so it takes what the work declares: a rule can fail, and `mustReach` can be met, by a result that never comes.
+- *Several cancellations that send the same intent.* A counterexample can name the cancelled intents in another order than the app would.
+- *`result.livenessChecked`* is `true` on a proof that failed early because of its `ProofKey`, although rules about time were not checked.
 - *Automatic keys of `ForEachStack`* leave out the counter that gives new elements their ids. After a pop and a push the proof can take the new element for the old one. Use a key of your own that holds the whole path if a rule or the reducer looks at ids.
 - *`@ProofIgnored` inside `@ProofIgnored`.* A difference in the inner value is not seen: `mustReach`, step rules and conditions of `allow` rules can be wrong about it.
 - *Work started by a reply* can be cancelled one dispatch at a time in a proof. In an app nobody holds a handle for it, so `mustReach` can be met, and a rule can fail, by a run that cannot happen.

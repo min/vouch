@@ -198,7 +198,7 @@ From each snapshot, the verifier considers every enabled step.
 
 **Safety** rules such as `always` and `never` check the initial state and every generated successor. Transition rules such as `neverDecreases` and `onEveryTransition` check each edge. These checks run before the verifier merges equivalent snapshots. The default breadth-first search finds a shortest path to a safety violation.
 
-**Liveness** rules such as `mustEventually` check the completed graph for states where progress can stop and cycles where the required condition never holds. The checker assumes that a request or finite stream that remains able to finish will eventually finish. This is called *weak fairness*. It makes no such assumption about external intents, cancellations, or stream emissions.
+**Liveness** rules such as `mustEventually` check the completed graph for states where progress can stop and cycles where the required condition never holds. The checker assumes that each request and each finite stream eventually finishes, unless it is cancelled. This is called *weak fairness*. It makes no such assumption about external intents, cancellations, or stream emissions.
 
 **Reachability and coverage** guard against passing a check because the relevant path was never exercised. `mustReach` requires a matching state somewhere in the graph. `requireFullCoverage()` requires each declared external intent to change state or in-flight work at least once.
 
@@ -223,7 +223,7 @@ On failure, read `result.report` for the reason and any counterexample. For a re
 
 When `State` is `Hashable`, the default `ProofKey` is the state itself. For large payloads, implement `proofKey(for:)` to project an `Equatable & Sendable` state onto a smaller, hashable key. For a display-only field, `@ProofIgnored` excludes its value from synthesized equality and hashing.
 
-The verifier checks invariants on each generated state, but only the first state for a given snapshot key drives further exploration, liveness, and `mustReach`. The key must preserve every distinction that affects those checks or the reducer's decisions. Never branch on an ignored field.
+The verifier checks invariants and `mustReach` on each generated state, but only the first state for a given snapshot key drives further exploration and liveness. The key must preserve every distinction that affects those checks or the reducer's decisions. Step rules are also checked on the steps out of a state that was merged, but not on what follows those steps. Never branch on an ignored field.
 
 `result.projectedStatesMerged` counts generated states (on passing runs) that differed from the state already stored under the same custom `ProofKey` or `@ProofIgnored` projection. The verifier cannot tell whether the projection is sound.
 

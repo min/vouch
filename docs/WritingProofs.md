@@ -128,7 +128,7 @@ try await driver.finish() // fails if unasserted intents or leaked tasks remain
 
 A proof calls your machine's own `reduce` on every state the feature can reach. Nothing is translated or generated.
 
-**Snapshots.** Each node of the search graph is keyed by a snapshot key: `machine.proofKey(for: state)` (which defaults to `state` itself when `State: Hashable`), the bag of in-flight work (a multiset, so two identical requests in flight are two entries, each remembering the intent that started it), and how much of each `.upTo` budget has been used. Two snapshots with equal keys are the same node. `reduce` and invariants run on the full `State` of every generated successor; liveness, `mustReach`, and further exploration use the first `State` seen for each key.
+**Snapshots.** Each node of the search graph is keyed by a snapshot key: `machine.proofKey(for: state)` (which defaults to `state` itself when `State: Hashable`), the bag of in-flight work (a multiset, so two identical requests in flight are two entries, each remembering the intent that started it, and the order of launch, where cancelling it can show those), and how much of each `.upTo` budget has been used. Two snapshots with equal keys are the same node. `reduce` and invariants run on the full `State` of every generated successor. So do `mustReach` predicates, until one state satisfies them. Liveness and further exploration use the first `State` seen for each key.
 
 **Steps.** From each snapshot, Vouch generates every possible next step:
 
@@ -138,13 +138,28 @@ A proof calls your machine's own `reduce` on every state the feature can reach. 
 | Work completes | For each in-flight item and each outcome it declares | Removes one instance of the item and calls `reduce` with that outcome |
 | Fire-and-forget work finishes | For each in-flight non-stream item that declares no outcomes | Removes it; state is unchanged |
 | Stream emits | For each in-flight stream, up to `maxStreamEmissions` | Calls `reduce` with the emission; the stream stays in flight |
-| Intent cancelled | The machine declares a `cancellationIntent` for an in-flight origin | Drops all the work of one dispatch (`handle.cancel()`), of every dispatch of that intent (`cancel(intent)`), or of several intents at once (`cancel(where:)`), then dispatches the cancellation intent of each, in every order |
-| Cancel race | `simulateCancelRaces()` | As above, but any of the cancelled work can also deliver one late result |
+| Endless stream ends | Its handler returns or calls `finish(with:)`. Only with `checkDeadlock()`, or with `refines` and a closure that reads the work; other rules cannot tell | Removes it, and calls `reduce` with the outcome if there is one |
+| Intent cancelled | The machine declares a `cancellationIntent` for an in-flight origin | Drops all the work of one dispatch (`handle.cancel()`), of every dispatch of that intent (`cancel(intent)`), or of several intents at once (`cancel(where:)`), then dispatches the cancellation intent of each, in the order the work was launched and with nothing in between |
+| Cancel race | `simulateCancelRaces()` | As above, but any of the cancelled work, also work that is cancelled silently, can deliver one late result. A stream that has used up `maxStreamEmissions` can only deliver a terminal outcome |
 | Silent cancel | `simulateSilentCancellation()` | Drops work with no intent dispatched, as `handle.cancel()` (without `cancellationIntent`) or `cancelAllWork()` does |
 
 **Checks.** State invariants are evaluated on every generated state and transition invariants on every edge, before deduplication. Once the graph is complete, liveness rules are checked by looking for dead ends and cycles that never satisfy the property.
 
-**Fairness.** A cycle is only a liveness counterexample if it is fair. Non-streaming work and finite stream terminal outcomes that stay in flight around the whole cycle without completing or being cancelled are assumed to complete eventually, so such a cycle is dismissed; work that is cancelled and replaced around the cycle (for example via `cancelsPrevious`) is not starved and remains a real livelock. Unbounded streams and mid-stream emissions carry no fairness assumption: an unbounded stream may stay silent forever, so a liveness rule that needs it to emit fails.
+**Fairness.** A cycle is only a liveness counterexample if it is fair. Each task that can end is assumed to do so, unless it is cancelled: a request delivers its result, and a stream with terminal outcomes delivers one of those. Two tasks that do the same work are two tasks, so one of them ending says nothing about the other. A cycle in which some task stays in flight for good is dismissed; a cycle in which every task is cancelled or replaced in time (for example via `cancelsPrevious`) is a real livelock. Unbounded streams and mid-stream emissions carry no fairness assumption: an unbounded stream may stay silent forever, so a liveness rule that needs it to emit fails.
+
+**What a proof does not cover.** Keep these in mind when you read "passed":
+
+- *Cancelling work without a cancellation intent*, alone or together with other work in one `cancel(where:)`, needs `simulateSilentCancellation()`.
+- *The predicate of `cancel(where:)`* is taken to depend on the intent only, so work that one dispatch started is cancelled together.
+- *A custom `ProofKey`* must also hold what `shouldCancel` reads, and what gives new elements their ids, such as the counter of a navigation stack.
+- *Ignored values inside intents and work.* Two that differ only in `ProofIgnored` payloads are one to the proof. Let nothing depend on the payload, and declare the same outcomes for both.
+- *Liveness of children in a collection.* A lifted `leadsTo` rule waits until the goal holds for all elements at once, and a lifted `eventually` rule applies each time an optional child is there.
+- *Outcomes from the proof.* `sliceTerminalWork` for a dynamic stream says how it ends, not what it sends before that.
+- *Shared boxes* are only looked for in the initial state.
+- *Observers that act during a cancellation.* An observer or delegate that sends or cancels while `ViewModel` handles an intent can get in between the steps of a cancellation. Proofs take a cancellation as one step.
+- *Handlers that do not keep to the declared outcomes*: `onBranch:`, `perform:` or `execute:` that returns `nil` where an outcome is declared, or work that is not a stream and delivers twice through `stream:`.
+- *`onWork` for work without outcomes.* The replies it gives replace the silent end of that work, and the result does not say so.
+- *Automatic keys of `ForEachChild`* leave out the ids of the elements when the child's own key does.
 
 **Keeping the state space finite.** An intent that spawns work and can fire without limit makes the bag grow forever. Give such intents a guard (`.unless(\.isLoading)`) or a budget (`.upTo(n)`). The same goes for counters and for `NavigationPathState`, whose element IDs are never reused: bound `.push`.
 
@@ -167,7 +182,7 @@ Both custom `ProofKey` projections (`func proofKey(for state: State) -> ProofKey
 
 - **Prefer `ProofKey` for data-heavy features** where `State` holds non-`Hashable` models or fields whose presence/emptiness drives reducer control flow (`!state.messages.isEmpty`, `!state.draft.isEmpty`, `state.working != nil`). `State` only needs `Equatable & Sendable`, the reducer reads real production fields directly without shadow booleans, and `ViewModel` keeps full per-field `Equatable` observation tracking.
 - **Use `@ProofIgnored` for small opaque fields** on a `Hashable` `State` (e.g. timestamps or debug metadata) or for payload-carrying `Intent` associated values (`case loaded(items: ProofIgnored<[Item]> = [])`).
-- **Soundness rule:** Invariants are evaluated on every generated successor before deduplication, so an invariant reading unprojected fields is checked on each one. However, if two states share the same `ProofKey`, only the first is explored further — so include every predicate the reducer branches on in `ProofKey` (and never mark a field `@ProofIgnored` if the reducer branches on it). `mustReach` predicates are evaluated on that first state too, so they should read only what the key holds.
+- **Soundness rule:** Invariants are evaluated on every generated successor before deduplication, so an invariant reading unprojected fields is checked on each one. A transition invariant is also checked on the steps out of each such successor. However, if two states share the same `ProofKey`, only the first is explored further — so include every predicate the reducer branches on in `ProofKey` (and never mark a field `@ProofIgnored` if the reducer branches on it).
 - **What the proof itself asks is checked.** If two states share a key, but an `allow` rule gives other intents in one than in the other, or the condition of a liveness rule has another answer, the proof fails and says which rule it is. Add what the rule reads to the key.
 - **The report tells you when a key merged states.** `result.projectedStatesMerged` counts generated states that shared a key with an already-explored state while differing as a full `State`, and a passing report carries a `NOTE` with that count. A non-zero count is expected for a data-heavy feature; it is the reminder that the pass depends on the key being faithful. The verifier cannot see what the reducer branches on, so it cannot check that part for you.
 

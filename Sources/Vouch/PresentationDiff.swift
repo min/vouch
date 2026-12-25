@@ -215,8 +215,12 @@ package enum PresentationDiff {
         return mirror.children.contains { containsSharedBox($0.value, in: ids) }
     }
 
+    /// How deep the checks for proofs look into a value. A value can describe itself as holding itself.
+    private nonisolated static let maxDepth = 100
+
     /// Returns `true` when `value` embeds any ``SharedValue`` bound to a live ``SharedBox``.
-    package nonisolated static func containsLiveSharedBox(_ value: Any) -> Bool {
+    package nonisolated static func containsLiveSharedBox(_ value: Any, depth: Int = 0) -> Bool {
+        guard depth < maxDepth else { return false }
         if let shared = value as? any SharedValueProtocol {
             return shared.hasLiveBox
         }
@@ -224,11 +228,12 @@ package enum PresentationDiff {
         if mirror.children.isEmpty || mirror.displayStyle == .class {
             return false
         }
-        return mirror.children.contains { containsLiveSharedBox($0.value) }
+        return mirror.children.contains { containsLiveSharedBox($0.value, depth: depth + 1) }
     }
 
     /// Returns `true` when `value` embeds any ``ProofIgnored`` wrapper (at any nesting depth).
-    package nonisolated static func containsProofIgnored(_ value: Any) -> Bool {
+    package nonisolated static func containsProofIgnored(_ value: Any, depth: Int = 0) -> Bool {
+        guard depth < maxDepth else { return false }
         if value is any ProofIgnoredProtocol {
             return true
         }
@@ -236,13 +241,18 @@ package enum PresentationDiff {
         if mirror.children.isEmpty || mirror.displayStyle == .class {
             return false
         }
-        return mirror.children.contains { containsProofIgnored($0.value) }
+        return mirror.children.contains { containsProofIgnored($0.value, depth: depth + 1) }
     }
 
     /// Non-isolated comparison of `@ProofIgnored` payloads used by `VouchTesting` to count merged states.
-    package nonisolated static func proofIgnoredDiffers(_ old: Any, _ new: Any) -> Bool {
+    ///
+    /// Payloads that are not `Equatable` are compared by their description, or, with `orCannotTell`, always differ.
+    package nonisolated static func proofIgnoredDiffers(
+        _ old: Any, _ new: Any, orCannotTell: Bool = false, depth: Int = 0
+    ) -> Bool {
+        guard depth < maxDepth else { return false }
         if let ignored = old as? any ProofIgnoredProtocol {
-            return ignored.proofIgnoredPayloadDiffers(from: new)
+            return ignored.proofIgnoredPayloadDiffers(from: new, orCannotTell: orCannotTell)
         }
         let oldMirror = Mirror(reflecting: old)
         let newMirror = Mirror(reflecting: new)
@@ -253,7 +263,9 @@ package enum PresentationDiff {
         let newChildren = newMirror.children.makeIterator()
         while let lhs = oldChildren.next() {
             guard let rhs = newChildren.next(), lhs.label == rhs.label else { return true }
-            if proofIgnoredDiffers(lhs.value, rhs.value) { return true }
+            if proofIgnoredDiffers(lhs.value, rhs.value, orCannotTell: orCannotTell, depth: depth + 1) {
+                return true
+            }
         }
         return newChildren.next() != nil
     }

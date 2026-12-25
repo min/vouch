@@ -5,7 +5,7 @@ import Foundation
 /// Marker protocol for `@ProofIgnored` values, used by `VouchTesting` to omit ignored fields from diff reports
 /// and detect states merged due to `@ProofIgnored`.
 package protocol ProofIgnoredProtocol {
-    func proofIgnoredPayloadDiffers(from other: Any) -> Bool
+    func proofIgnoredPayloadDiffers(from other: Any, orCannotTell: Bool) -> Bool
 }
 
 /// Property wrapper for production `State` fields (e.g., `[Order]`, `Date`, `Error` strings)
@@ -46,11 +46,11 @@ public struct ProofIgnored<Value: Sendable>: Hashable, Sendable, CustomStringCon
         set { wrappedValue[keyPath: keyPath] = newValue }
     }
 
-    package func proofIgnoredPayloadDiffers(from other: Any) -> Bool {
+    package func proofIgnoredPayloadDiffers(from other: Any, orCannotTell: Bool) -> Bool {
         guard let other = other as? Self else { return true }
         guard let lhs = wrappedValue as? any Equatable,
               let rhs = other.wrappedValue as? any Equatable else {
-            return String(describing: wrappedValue) != String(describing: other.wrappedValue)
+            return orCannotTell || String(describing: wrappedValue) != String(describing: other.wrappedValue)
         }
         return !erasedEquatableEquals(lhs, rhs)
     }

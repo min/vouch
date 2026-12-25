@@ -7,7 +7,7 @@ import VouchTesting
 // search hid a result it had already seen.
 
 /// A machine put together from closures, so that each test shows all of its behavior.
-private struct Scripted: StateMachine {
+struct Scripted: StateMachine {
     var step: @Sendable (inout Int, Int) -> [String] = { state, intent in
         state = intent
         return []
@@ -51,7 +51,7 @@ private struct Scripted: StateMachine {
 }
 
 /// Two texts that the reports shorten to the same label.
-private struct Labels: StateMachine {
+struct Labels: StateMachine {
     let initialState = 0
 
     func reduce(_ state: inout Int, intent: String) -> [Never] {

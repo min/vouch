@@ -10,6 +10,10 @@ import Vouch
 /// with the verifier. The two are compared step by step, so that a step that the verifier leaves out or makes up shows.
 @Suite("The verifier against a plain model of the runtime")
 struct RuntimeModelComparisonTests {
+    /// How many machines to try. `VOUCH_RANDOM_MACHINES=150` takes minutes; run it after a change to the verifier.
+    private static let seeds = 0..<(ProcessInfo.processInfo.environment["VOUCH_RANDOM_MACHINES"]
+        .flatMap(Int.init) ?? 25)
+
     private struct Generator: RandomNumberGenerator {
         var state: UInt64
 
@@ -356,7 +360,7 @@ struct RuntimeModelComparisonTests {
         }
     }
 
-    @Test("Both take the same steps", arguments: 0..<150)
+    @Test("Both take the same steps", arguments: Self.seeds)
     func takeTheSameSteps(seed: Int) {
         var random = Generator(state: UInt64(seed) &* 7919)
         // Draw again until the machine is small enough to try everything.
@@ -394,7 +398,7 @@ struct RuntimeModelComparisonTests {
         #expect(taken.withLock { $0 }.filter { $0[0] != $0[1] } == visible)
     }
 
-    @Test("Both agree on what must happen", arguments: 0..<150)
+    @Test("Both agree on what must happen", arguments: Self.seeds)
     func agreeAboutTime(seed: Int) {
         var random = Generator(state: UInt64(seed) &* 104_729)
         while true {

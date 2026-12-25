@@ -351,6 +351,10 @@ public struct StateMachineComponent<
     let explicitExecutor: @Sendable (Work) -> Executor?
     /// Metadata for work this component owns, or `nil` when the work belongs to another component.
     let metadata: @Sendable (Work) -> WorkMetadata?
+    /// Whether this work certainly belongs to this component, because its lens takes it.
+    let owns: @Sendable (Work) -> Bool
+    /// Whether this is a `Reduce` block, whose work belongs to no component.
+    let isBlock: Bool
     let userIntents: @Sendable (State) -> [Intent]
     let outcomes: @Sendable (Work) -> [Intent]
     let terminalOutcomes: @Sendable (Work) -> [Intent]
@@ -367,6 +371,8 @@ public struct StateMachineComponent<
             let described = machine.workMetadata(for: work)
             return described == .none ? nil : described
         }
+        owns = { work in (machine as? any WorkOwner)?.owns(work) ?? false }
+        isBlock = false
         userIntents = { state in machine.userIntents(in: state) }
         outcomes = { work in machine.outcomes(of: work) }
         terminalOutcomes = { work in machine.terminalOutcomes(of: work) }
@@ -386,9 +392,12 @@ public struct StateMachineComponent<
         terminalOutcomes: @escaping @Sendable (Work) -> [Intent] = { _ in [] },
         invariants: [Invariant<State>] = [],
         liveness: [Liveness<State>] = [],
-        proofKeyContribution: (label: String, project: @Sendable (State) -> AnyProofKey)? = nil
+        proofKeyContribution: (label: String, project: @Sendable (State) -> AnyProofKey)? = nil,
+        isBlock: Bool = false
     ) {
         self.reduce = reduce
+        self.isBlock = isBlock
+        owns = { metadata($0) != nil }
         self.metadata = metadata
         self.shouldCancel = shouldCancel
         self.cancellationIntent = cancellationIntent
@@ -399,6 +408,27 @@ public struct StateMachineComponent<
         self.invariants = invariants
         self.liveness = liveness
         self.proofKeyContribution = proofKeyContribution
+    }
+}
+
+/// A machine that can tell which work is its own.
+private protocol WorkOwner {
+    func owns(_ work: Any) -> Bool
+}
+
+extension ScopedStateMachine: WorkOwner {
+    fileprivate func owns(_ work: Any) -> Bool {
+        (work as? ParentWork).flatMap(workLens.extract) != nil
+    }
+}
+
+private extension Array {
+    /// Whether `work` can come from a `Reduce` block: there is one, and no component says anything about the work.
+    func mayStartItself<State, Intent, Work>(_ work: Work) -> Bool
+        where Element == StateMachineComponent<State, Intent, Work> {
+        contains(where: \.isBlock) && !contains {
+            $0.owns(work) || !$0.outcomes(work).isEmpty || !$0.terminalOutcomes(work).isEmpty
+        }
     }
 }
 
@@ -550,7 +580,7 @@ public enum StateMachineBuilder<
     public static func buildExpression(
         _ reducer: Reduce<State, Intent, Work>
     ) -> [StateMachineComponent<State, Intent, Work>] {
-        [StateMachineComponent(reduce: reducer.body)]
+        [StateMachineComponent(reduce: reducer.body, isBlock: true)]
     }
 
     public static func buildBlock(
@@ -719,8 +749,8 @@ public struct Compose<
                 result.append(intent)
             }
         }
-        // Work that a `Reduce` block starts belongs to no component, and describes itself.
-        if result.isEmpty, components.allSatisfy({ $0.metadata(work) == nil }) {
+        // What a `Reduce` block starts belongs to no component, and describes itself.
+        if components.mayStartItself(work) {
             return (work as? any SelfDescribingWork)?.outcomes(as: Intent.self) ?? []
         }
         return result
@@ -734,8 +764,8 @@ public struct Compose<
                 result.append(intent)
             }
         }
-        // Work that a `Reduce` block starts belongs to no component, and describes itself.
-        if result.isEmpty, components.allSatisfy({ $0.metadata(work) == nil }) {
+        // What a `Reduce` block starts belongs to no component, and describes itself.
+        if components.mayStartItself(work) {
             return (work as? any SelfDescribingWork)?.terminalOutcomes(as: Intent.self) ?? []
         }
         return result
@@ -819,8 +849,8 @@ public extension ComposedStateMachine {
                 result.append(intent)
             }
         }
-        // Work that a `Reduce` block starts belongs to no component, and describes itself.
-        if result.isEmpty, body.allSatisfy({ $0.metadata(work) == nil }) {
+        // What a `Reduce` block starts belongs to no component, and describes itself.
+        if body.mayStartItself(work) {
             return (work as? any SelfDescribingWork)?.outcomes(as: Intent.self) ?? []
         }
         return result
@@ -834,8 +864,8 @@ public extension ComposedStateMachine {
                 result.append(intent)
             }
         }
-        // Work that a `Reduce` block starts belongs to no component, and describes itself.
-        if result.isEmpty, body.allSatisfy({ $0.metadata(work) == nil }) {
+        // What a `Reduce` block starts belongs to no component, and describes itself.
+        if body.mayStartItself(work) {
             return (work as? any SelfDescribingWork)?.terminalOutcomes(as: Intent.self) ?? []
         }
         return result

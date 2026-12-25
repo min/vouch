@@ -382,4 +382,46 @@ struct VerifierModelTests {
         #expect(always.isSubset(of: finished), "\(result.report)")
         #expect(trace.steps.last?.inFlight == trace.steps[start].inFlight)
     }
+
+    // MARK: - ProofKey
+
+    @Test("A key that hides what an allow rule depends on is refused")
+    func hiddenGuard() {
+        let machine = Scripted(key: { $0 / 2 })
+        let guarded = machine.verify {
+            allow(1)
+            allow(2).when { $0 == 1 }
+            never("two") { $0 == 2 }
+        }
+        #expect(!guarded.passed)
+        #expect(guarded.counterexample?.propertyName.contains("allow rule #2 allows other intents") == true)
+        #expect(guarded.counterexample?.steps.map(\.state) == [0, 1])
+        let computed = machine.verify {
+            allow(1)
+            allowIntents { $0 == 1 ? [2] : [] }
+            never("two") { $0 == 2 }
+        }
+        #expect(computed.counterexample?.propertyName.contains("allow rule #2") == true)
+    }
+
+    @Test("A key that hides the condition of a liveness rule is refused")
+    func hiddenLiveness() {
+        let result = Scripted(key: { $0 / 2 }).verify {
+            allow(1).upTo(1)
+            allow(0)
+            eventuallyFinishes("odd ends") { $0 == 1 }
+        }
+        #expect(result.counterexample?.propertyName.contains("liveness rule \"odd ends\"") == true)
+    }
+
+    @Test("A key that only leaves out what nothing asks about is fine")
+    func harmlessKey() {
+        let result = Scripted(key: { min($0, 1) }).verify {
+            allow(anyOf: 1, 2)
+            allow(0).when { $0 > 0 }
+            eventually("anything") { $0 >= 0 }
+        }
+        #expect(result.passed, "\(result.report)")
+        #expect(result.projectedStatesMerged > 0)
+    }
 }

@@ -831,7 +831,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         /// Adds the tasks that one dispatch of `intent` starts.
         mutating func insert(_ started: [M.Work], from intent: M.Intent, cancelledTogether: Bool) {
             let members = started.map { DispatchMember(work: $0) }
-            let dispatch = cancelledTogether ? Self.dispatch(Dictionary(members.map { ($0, 1) }, uniquingKeysWith: +)) : nil
+            let dispatch = cancelledTogether ? Self
+                .dispatch(Dictionary(members.map { ($0, 1) }, uniquingKeysWith: +)) : nil
             for member in members {
                 insert(InFlightEntry(member: member, originIntent: intent, dispatch: dispatch))
             }
@@ -917,7 +918,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 var out: [InFlightEntry: Int] = [:]
                 for (entry, count) in bag.counts where !entry.lateAfterCancel {
                     let late = InFlightEntry(
-                        member: DispatchMember(work: entry.work), originIntent: entry.originIntent, lateAfterCancel: true
+                        member: DispatchMember(work: entry.work), originIntent: entry.originIntent,
+                        lateAfterCancel: true
                     )
                     out[late, default: 0] += count
                 }
@@ -1020,11 +1022,16 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         let hasProofIgnored = PresentationDiff.containsProofIgnored(machine.initialState)
         var projectedStatesMerged = 0
 
+        /// Whether `snap` is more than another way to reach snapshot `id`: a different state with the same key.
+        func isMerged(_ snap: Snapshot, into id: Int) -> Bool {
+            // Also with the default key type: `proofKey(for:)` can still leave something out.
+            snapshots[id].state != snap.state
+                || (hasProofIgnored && PresentationDiff.proofIgnoredDiffers(snapshots[id].state, snap.state))
+        }
+
         func intern(_ snap: Snapshot, d: Int, p: (Int, Event)? = nil) -> (Int, Bool) {
             if let id = snapshotToId[snap.key] {
-                // Also with the default key type: `proofKey(for:)` can still leave something out.
-                if snapshots[id].state != snap.state
-                    || (hasProofIgnored && PresentationDiff.proofIgnoredDiffers(snapshots[id].state, snap.state)) {
+                if isMerged(snap, into: id) {
                     projectedStatesMerged += 1
                 }
                 return (id, false)
@@ -1119,6 +1126,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var workOutcomesSlicedAtRuntime = false
         // `true` once what a node's transitions say about limits and unusable work was noted.
         var examined: Set<Int> = []
+        // What the proof asks about states that others were merged into.
+        var views: [Int: ProofView] = [:]
         // Unexpanded nodes sitting at the depth cap that still have outgoing transitions.
         var depthCutNodes: Set<Int> = []
         let needEdges = options.checkLiveness && !liveness.isEmpty
@@ -1305,6 +1314,28 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                     break
                 }
                 let (nextId, inserted) = intern(nextSnap, d: curDepth + 1, p: (curId, event))
+                if !inserted, firstExpansion, isMerged(nextSnap, into: nextId) {
+                    let known = views[nextId] ?? view(of: snapshots[nextId].state)
+                    views[nextId] = known
+                    if let difference = difference(between: known, and: view(of: nextSnap.state)) {
+                        return VerificationResult(
+                            machineName: name,
+                            passed: false,
+                            counterexample: VerificationTrace(
+                                kind: .invariant,
+                                propertyName: "Two states with the same ProofKey are not the same to this proof: \(difference). "
+                                    +
+                                    "Only the first of them is followed, so include what this depends on in the ProofKey.",
+                                steps: trace(to: curId) + [step(depth[curId] + 1, event, nextSnap)]
+                            ),
+                            statistics: stats(
+                                transitions: transitionsExplored, maxDepth: maxDepthReached, hitLimit: false
+                            ),
+                            coverage: makeCoverage(),
+                            boundsHit: boundsReached()
+                        )
+                    }
+                }
                 if firstExpansion, needEdges {
                     edges[curId].append(
                         Edge(
@@ -1421,6 +1452,39 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             livenessChecked: livenessChecked,
             projectedStatesMerged: projectedStatesMerged
         )
+    }
+
+    /// What the proof itself asks about a state, apart from the rules that are checked on every state found.
+    private struct ProofView {
+        /// The intents that each `allow` rule gives, or `userIntents(in:)` without such rules.
+        var intents: [Set<M.Intent>]
+        /// Whether the conditions of each liveness rule hold.
+        var liveness: [[Bool]]
+    }
+
+    private func view(of state: M.State) -> ProofView {
+        ProofView(
+            intents: actionRules.map { rules in
+                rules.map { $0.condition?(state) == false ? [] : Set($0.intents(state)) }
+            } ?? [Set(machine.userIntents(in: state))],
+            liveness: !options.checkLiveness ? [] : liveness.map { rule in
+                switch rule {
+                case .eventually(_, let condition), .alwaysEventually(_, let condition): [condition(state)]
+                case .leadsTo(_, let from, let to): [from(state), to(state)]
+                }
+            }
+        )
+    }
+
+    private func difference(between first: ProofView, and second: ProofView) -> String? {
+        if let index = first.intents.indices.first(where: { first.intents[$0] != second.intents[$0] }) {
+            return actionRules == nil
+                ? "userIntents(in:) allows other intents" : "allow rule #\(index + 1) allows other intents"
+        }
+        if let index = first.liveness.indices.first(where: { first.liveness[$0] != second.liveness[$0] }) {
+            return "the liveness rule \"\(liveness[index].name)\" has another answer"
+        }
+        return nil
     }
 
     private func analyzeStateSpace(snapshots: [Snapshot]) -> StateSpaceDiagnostics {

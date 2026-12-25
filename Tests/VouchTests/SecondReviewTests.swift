@@ -225,8 +225,8 @@ struct SecondReviewTests {
     func laterIgnoredValue() {
         let result = Hidden().verify {
             allow(anyOf: 0, 1).when { $0 == .idle }
-            allow(2).when {
-                guard case .loaded(let value) = $0 else { return false }
+            allow(2).when { state in
+                guard case .loaded(let value) = state else { return false }
                 return value.wrappedValue == 1
             }
         }

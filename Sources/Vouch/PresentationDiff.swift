@@ -258,10 +258,10 @@ package enum PresentationDiff {
     ///
     /// Payloads that are not `Equatable` are compared by their description, or, with `orCannotTell`, always differ.
     package nonisolated static func proofIgnoredDiffers(_ old: Any, _ new: Any, orCannotTell: Bool = false) -> Bool {
-        var waiting: [(old: Any, new: Any, depth: Int)] = [(old, new, 0)]
+        var waiting: [(pair: (old: Any, new: Any), depth: Int)] = [((old, new), 0)]
         var room = mostBelow
         var isCut = false
-        while let (old, new, depth) = waiting.popLast() {
+        while let ((old, new), depth) = waiting.popLast() {
             if let ignored = old as? any ProofIgnoredProtocol {
                 if ignored.proofIgnoredPayloadDiffers(from: new, orCannotTell: orCannotTell) { return true }
                 continue
@@ -277,7 +277,7 @@ package enum PresentationDiff {
             let newChildren = newMirror.children.makeIterator()
             for lhs in oldMirror.children {
                 guard let rhs = newChildren.next(), lhs.label == rhs.label else { return true }
-                waiting.append((lhs.value, rhs.value, depth + 1))
+                waiting.append(((lhs.value, rhs.value), depth + 1))
             }
             if newChildren.next() != nil { return true }
         }

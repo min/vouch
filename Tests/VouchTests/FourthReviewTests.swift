@@ -7,25 +7,25 @@ struct FourthReviewTests {
     @Test("A child's lens does not hide what the work of a Reduce block sends")
     @MainActor
     func overlappingWork() async {
-        typealias W = AsyncWork<String, Int>
+        typealias Job = AsyncWork<String, Int>
 
         let child = ScopedStateMachine(
             child: Scripted(step: { _, _ in [] }),
             initialParentState: 0,
             state: \Int.self,
             intent: CaseLens<Int, Int>.identity,
-            work: CaseLens<W, String>(
+            work: CaseLens<Job, String>(
                 embed: { .run($0, onComplete: 2) },
-                extract: {
-                    $0 == .run($0.operation, onComplete: 2)
-                        ? $0.operation : nil
+                extract: { job in
+                    job == .run(job.operation, onComplete: 2)
+                        ? job.operation : nil
                 }
             )
         )
 
-        let machine = Compose<Int, Int, W>(initialState: 0) {
+        let machine = Compose<Int, Int, Job>(initialState: 0) {
             child
-            Reduce<Int, Int, W> { state, intent in
+            Reduce<Int, Int, Job> { state, intent in
                 state = intent
                 return intent == 1 ? [.run("save", onComplete: 2)] : []
             }
@@ -47,8 +47,8 @@ struct FourthReviewTests {
         let machine = Scripted(key: { $0 == 5 ? 4 : $0 })
 
         let result = machine.verify {
-            allowIntents {
-                switch $0 {
+            allowIntents { state in
+                switch state {
                 case 0: [1, 2]
                 case 2: [3]
                 case 1, 3: [4]
@@ -73,7 +73,7 @@ struct FourthReviewTests {
     func exhaustedWalk() {
         struct DeepPair: StateMachine {
             indirect enum Tree: Hashable, Sendable {
-                case next(Tree)
+                case next(Self)
                 case leaves([[Int]])
             }
 
@@ -81,8 +81,8 @@ struct FourthReviewTests {
                 var box: SharedValue<Int>
                 @ProofIgnored var n = 0
 
-                let tree = (0..<105).reduce(
-                    Tree.leaves(Array(repeating: [0], count: 10001))
+                let tree: Tree = (0..<105).reduce(
+                    .leaves(Array(repeating: [0], count: 10001))
                 ) { t, _ in .next(t) }
             }
 

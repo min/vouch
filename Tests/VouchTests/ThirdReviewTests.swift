@@ -4,13 +4,11 @@ import VouchTesting
 
 private struct Deep: StateMachine {
     indirect enum Tree: Sendable, Hashable {
-        case link(Tree)
+        case link(Self)
         case leaf(ProofIgnored<Int>)
 
         init(_ i: Int) {
-            self = (0..<110).reduce(Self.leaf(ProofIgnored(i))) {
-                tree, _ in .link(tree)
-            }
+            self = (0..<110).reduce(.leaf(ProofIgnored(i))) { tree, _ in .link(tree) }
         }
 
         var value: Int {
@@ -139,7 +137,7 @@ struct ThirdReviewTests {
     @Test("A scoped child does not claim the work of a Reduce block")
     @MainActor
     func scopedChildDoesNotConsumeParentWork() async {
-        typealias W = AsyncWork<String, Int>
+        typealias Job = AsyncWork<String, Int>
 
         let child = ScopedStateMachine(
             child: Scripted(step: { _, _ in [] }),
@@ -149,20 +147,20 @@ struct ThirdReviewTests {
                 embed: { $0 },
                 extract: { $0 < 0 ? $0 : nil }
             ),
-            work: CaseLens<W, String>(
+            work: CaseLens<Job, String>(
                 embed: { .fireAndForget($0) },
-                extract: {
-                    if case .fireAndForget = $0.kind {
-                        return $0.operation
+                extract: { job in
+                    if case .fireAndForget = job.kind {
+                        return job.operation
                     }
                     return nil
                 }
             )
         )
 
-        let machine = Compose<Int, Int, W>(initialState: 0) {
+        let machine = Compose<Int, Int, Job>(initialState: 0) {
             child
-            Reduce<Int, Int, W> { state, intent in
+            Reduce<Int, Int, Job> { state, intent in
                 state = intent
                 return intent == 1
                     ? [.run("save", onComplete: 2, cancelGroup: "g")]
@@ -336,7 +334,7 @@ struct ThirdReviewTests {
     func deepSharedBox() {
         struct Boxed: StateMachine {
             indirect enum Tree: Sendable, Hashable {
-                case link(Tree)
+                case link(Self)
                 case leaf(SharedValue<Int>)
             }
 

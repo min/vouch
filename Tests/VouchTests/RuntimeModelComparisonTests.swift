@@ -288,9 +288,15 @@ struct RuntimeModelComparisonTests {
             return out
         }
 
-        /// The worlds that follow from `world`. For each, what the jobs of `world` became, by place: `nil` for one that
-        /// ended.
-        private mutating func successors(of world: World) -> [(world: World, passed: [Int], jobs: [Int?])] {
+        private struct Successor {
+            let world: World
+            let passed: [Int]
+            /// What the jobs of the world before became, by place: `nil` for one that ended.
+            let jobs: [Int?]
+        }
+
+        /// The worlds that follow from `world`.
+        private mutating func successors(of world: World) -> [Successor] {
             next(world).map { next in
                 // Numbers only tell tasks apart, so give out the lowest ones again.
                 var next = next
@@ -306,7 +312,7 @@ struct RuntimeModelComparisonTests {
                 next.count = next.jobs.count
                 let passed = next.passed
                 next.passed = []
-                return (next, passed, jobs)
+                return Successor(world: next, passed: passed, jobs: jobs)
             }
         }
 
@@ -315,7 +321,7 @@ struct RuntimeModelComparisonTests {
             var worlds: Set<World> = [World()]
             var frontier = [World()]
             while let world = frontier.popLast() {
-                for (next, _, _) in successors(of: world) where worlds.insert(next).inserted {
+                for next in successors(of: world).map(\.world) where worlds.insert(next).inserted {
                     frontier.append(next)
                 }
                 if worlds.count > 4000 {
@@ -332,7 +338,7 @@ struct RuntimeModelComparisonTests {
         /// job
         /// cannot get to its end any more, until there is nothing to take away.
         mutating func canAvoid(_ mode: Int, fromStart: Bool) -> Bool? {
-            var steps: [World: [(world: World, passed: [Int], jobs: [Int?])]] = [:]
+            var steps: [World: [Successor]] = [:]
             var frontier = [World()]
             while let world = frontier.popLast() {
                 guard steps[world] == nil else { continue }

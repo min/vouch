@@ -934,7 +934,12 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             self.tracksTasks = tracksTasks
         }
 
-        private typealias Move = (from: InFlightEntry, count: Int, to: InFlightEntry?)
+        /// What `count` equal tasks became: `to` is `nil` for tasks that are gone.
+        private struct Move {
+            let from: InFlightEntry
+            let count: Int
+            let to: InFlightEntry?
+        }
 
         private mutating func apply(_ changes: [Move]) {
             guard !changes.isEmpty else { return }
@@ -981,7 +986,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             var changed = entry
             guard var rest = entry.dispatch else {
                 if let member { changed.member = member }
-                return apply([(entry, 1, member == nil ? nil : changed)])
+                return apply([Move(from: entry, count: 1, to: member == nil ? nil : changed)])
             }
             Self.take(entry.member, from: &rest)
             let siblings = rest
@@ -992,10 +997,10 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 var after = changed
                 before.member = sibling
                 after.member = sibling
-                return (before, count, after)
+                return Move(from: before, count: count, to: after)
             }
             if let member { changed.member = member }
-            changes.append((entry, 1, member == nil ? nil : changed))
+            changes.append(Move(from: entry, count: 1, to: member == nil ? nil : changed))
             apply(changes)
         }
 
@@ -1018,7 +1023,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         mutating func cancel(where isCancelled: (InFlightEntry) -> Bool) {
             apply(bag.counts.compactMap { entry, count in
                 guard entry.phase == .running else { return nil }
-                guard !isCancelled(entry) else { return (entry, count, Self.cancelled(entry)) }
+                guard !isCancelled(entry) else { return Move(from: entry, count: count, to: Self.cancelled(entry)) }
                 guard let dispatch = entry.dispatch else { return nil }
                 var kept = entry
                 kept.dispatch = Self.dispatch(dispatch.filter { member, _ in
@@ -1026,7 +1031,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                     sibling.member = member
                     return !isCancelled(sibling)
                 })
-                return kept == entry ? nil : (entry, count, kept)
+                return kept == entry ? nil : Move(from: entry, count: count, to: kept)
             })
         }
 
@@ -1035,7 +1040,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             apply((entry.dispatch ?? [entry.member: 1]).map { member, count in
                 var sibling = entry
                 sibling.member = member
-                return (sibling, count, Self.cancelled(sibling))
+                return Move(from: sibling, count: count, to: Self.cancelled(sibling))
             })
         }
 
@@ -1068,7 +1073,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 guard entry.phase == .running else { return nil }
                 var moved = entry
                 moved.place = signs[entry] == nil ? 0 : places[entry.place] ?? 0
-                return moved == entry ? nil : (entry, count, moved)
+                return moved == entry ? nil : Move(from: entry, count: count, to: moved)
             })
         }
 
@@ -1104,6 +1109,14 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             }
             return out
         }
+    }
+
+    /// A state that another one with the same key stands for, and how the search came to it.
+    private struct MergedState {
+        let from: Int
+        let event: Event
+        let state: Snapshot
+        let depth: Int
     }
 
     struct SnapshotKey: Hashable, Sendable {
@@ -1211,7 +1224,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var hasProofIgnored: [Int: Bool] = [:]
         var projectedStatesMerged = 0
 
-        /// Whether `snap` is more than another way to reach snapshot `id`: a different state with the same key.
+        // Whether `snap` is more than another way to reach snapshot `id`: a different state with the same key.
         func isMerged(_ snap: Snapshot, into id: Int) -> Bool {
             // Also with the default key type: `proofKey(for:)` can still leave something out.
             if snapshots[id].state != snap.state { return true }
@@ -1225,15 +1238,15 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             return holds
         }
 
-        /// Like `isMerged`, but also when it cannot be told: an ignored value need not be `Equatable`.
+        // Like `isMerged`, but also when it cannot be told: an ignored value need not be `Equatable`.
         func mayDiffer(_ snap: Snapshot, from id: Int) -> Bool {
             snapshots[id].state != snap.state || (holdsIgnored(id)
                 && PresentationDiff.proofIgnoredDiffers(snapshots[id].state, snap.state, orCannotTell: true))
         }
 
-        /// Looks whether `state` is one that a `mustReach` rule still waits for. `id` is the state that stands for it,
-        /// or
-        /// `nil` when `maxStates` left no room.
+        // Looks whether `state` is one that a `mustReach` rule still waits for. `id` is the state that stands for it,
+        // or
+        // `nil` when `maxStates` left no room.
         func look(at state: M.State, id: Int?) {
             for (index, expectation) in reachability.enumerated()
                 where witnesses[index] == nil && expectation.predicate(state) {
@@ -1300,8 +1313,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             return mergedDepths.values.contains { $0.contains { $0.depth >= most } }
         }
 
-        /// The place of `state` in `mergedDepths[id]`. Only the latest ones are looked at, so that many of them do not
-        /// take long: more checks than needed do no harm.
+        // The place of `state` in `mergedDepths[id]`. Only the latest ones are looked at, so that many of them do not
+        // take long: more checks than needed do no harm.
         func indexOfMerged(_ state: M.State, into id: Int) -> Int? {
             let known = mergedDepths[id, default: []]
             return known.indices.suffix(50).first { index in
@@ -1310,7 +1323,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             }
         }
 
-        /// Whether step rules are still to be checked on `state`, which was merged into node `id`.
+        // Whether step rules are still to be checked on `state`, which was merged into node `id`.
         func isToCheck(_ state: M.State, mergedInto id: Int, depth: Int) -> Bool {
             guard options.maxDepth != nil else { return true }
             guard let same = indexOfMerged(state, into: id) else {
@@ -1370,7 +1383,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         }
 
         // Merged states, in the place where the search would follow them. Only the step rules are checked on them.
-        var merged: [Int: (from: Int, event: Event, state: Snapshot, depth: Int)] = [:]
+        var merged: [Int: MergedState] = [:]
         var mergedCount = 0
 
         // What is still to be looked at: nodes, and as negative numbers the merged states.
@@ -1656,7 +1669,9 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 if isMerged, !transitionInvariants.isEmpty,
                    isToCheck(nextSnap.state, mergedInto: nextId, depth: curDepth + 1) {
                     mergedCount += 1
-                    merged[-mergedCount] = (curId, event, nextSnap, curDepth + 1)
+                    merged[-mergedCount] = MergedState(
+                        from: curId, event: event, state: nextSnap, depth: curDepth + 1
+                    )
                     frontier.append(-mergedCount)
                 }
                 if firstExpansion, needEdges {
@@ -1833,13 +1848,13 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         func unlimited(_ view: ProofView) -> Set<M.Intent> {
             zip(view.intents, actionRules ?? []).reduce(into: []) { if $1.1.maxTimes == nil { $0.formUnion($1.0) } }
         }
-        /// Coverage counts intents by their text, too.
+        // Coverage counts intents by their text, too.
         func isSame(_ first: Set<M.Intent>, _ second: Set<M.Intent>) -> Bool {
             first == second
                 && (!options.requireFullCoverage || Set(first.map(IntentText.init)) == Set(second.map(IntentText.init)))
         }
         let sameUnlimited = actionRules != nil && isSame(unlimited(first), unlimited(second))
-        /// But whether a rule without a list of intents ever does something is a question of its own.
+        // But whether a rule without a list of intents ever does something is a question of its own.
         func isCounted(_ rule: ProofPlan<M>.ActionRule) -> Bool {
             options.requireFullCoverage && rule.declaredIntents.isEmpty
         }
@@ -1996,8 +2011,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             )
         }
 
-        /// What a task that was cancelled still is, if its result was on its way: one delivery, within
-        /// `maxStreamEmissions`. `nil` when it has nothing to deliver.
+        // What a task that was cancelled still is, if its result was on its way: one delivery, within
+        // `maxStreamEmissions`. `nil` when it has nothing to deliver.
         func late(_ entry: InFlightEntry) -> InFlightEntry? {
             let work = entry.work
             let isStream = machine.workMetadata(for: work).isStreaming
@@ -2009,7 +2024,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             return InFlightEntry(member: member, originIntent: nil, phase: .late)
         }
 
-        /// The choices, other than none, among `elements`.
+        // The choices, other than none, among `elements`.
         func choices<Element>(of elements: [Element]) -> [[Element]] {
             var out: [[Element]] = [[]]
             fill: for element in elements {
@@ -2024,8 +2039,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             return Array(out.dropFirst())
         }
 
-        /// The change with every choice of the results that still arrive from the tasks it cancelled. Only none without
-        /// `allowCancelRaces`.
+        // The change with every choice of the results that still arrive from the tasks it cancelled. Only none without
+        // `allowCancelRaces`.
         func settled(_ change: InFlightChange) -> [InFlightChange] {
             var choices: [[InFlightEntry: Int]] = [[:]]
             fill: for (entry, count) in options.allowCancelRaces ? change.lateCandidates(late) : [:] {
@@ -2042,17 +2057,17 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             return choices.map { change.settled($0, late) }
         }
 
-        /// Whether tasks that one dispatch of `intent` starts can be cancelled together from outside.
+        // Whether tasks that one dispatch of `intent` starts can be cancelled together from outside.
         func isCancellable(_ intent: M.Intent) -> Bool {
             options.exploreSilentCancellation || isNotified(intent)
         }
 
-        /// Whether cancelling what `intent` started from outside sends an intent.
+        // Whether cancelling what `intent` started from outside sends an intent.
         func isNotified(_ intent: M.Intent) -> Bool {
             options.exploreExternalCancellations && machine.cancellationIntent(for: intent) != nil
         }
 
-        /// What one `cancel(where:)` shows of an origin: the intent that it sends, and to step rules the origin itself.
+        // What one `cancel(where:)` shows of an origin: the intent that it sends, and to step rules the origin itself.
         func sign(of intent: M.Intent) -> M.Intent? {
             guard options.exploreExternalCancellations, let sent = machine.cancellationIntent(for: intent) else {
                 return nil
@@ -2060,11 +2075,11 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             return transitionInvariants.contains(where: \.readsEvent) ? intent : sent
         }
 
-        /// Applies `intent` and its cooperative cancellation, adds the work it starts, and emits the transition, with
-        /// a raced variant for every choice of late results when `allowCancelRaces` is on.
-        ///
-        /// `change` has what happened to the work before: the task that this very event ends, or a cancellation from
-        /// outside.
+        // Applies `intent` and its cooperative cancellation, adds the work it starts, and emits the transition, with
+        // a raced variant for every choice of late results when `allowCancelRaces` is on.
+        //
+        // `change` has what happened to the work before: the task that this very event ends, or a cancellation from
+        // outside.
         func emitDispatch(
             _ event: Event,
             intent: M.Intent,
@@ -2103,7 +2118,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             }
         }
 
-        /// A step that changes only the work in flight.
+        // A step that changes only the work in flight.
         func emitSilent(_ event: Event, change: InFlightChange, isTerminal: Bool = false) {
             for settled in settled(change) {
                 var settled = settled
@@ -2131,8 +2146,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             return change
         }
 
-        /// What cancelling work of `origin` can do: end one dispatch, through its `IntentHandle`, or all of them, with
-        /// `ViewModel.cancel(_:)`. Cancelling several handles is several steps.
+        // What cancelling work of `origin` can do: end one dispatch, through its `IntentHandle`, or all of them, with
+        // `ViewModel.cancel(_:)`. Cancelling several handles is several steps.
         func cancellations(of origin: M.Intent) -> [InFlightChange] {
             var out = [cancelling([origin])]
             var seen = Set(out.map(\.bag))
@@ -2575,7 +2590,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var tasks = endingTasks(of: snapshots[anchor]).sorted { "\($0.key)" < "\($1.key)" }
             .flatMap { Array(repeating: $0.key, count: $0.value) }
 
-        /// Takes `edge`, on which `first` becomes `after`, and says what the other tasks become.
+        // Takes `edge`, on which `first` becomes `after`, and says what the other tasks become.
         func take(_ edge: Edge, first: InFlightEntry?, after: InFlightEntry?) {
             var ended: Set<InFlightEntry> = []
             if let first, after == nil { ended.insert(first) }

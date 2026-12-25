@@ -104,7 +104,7 @@ A proof that uses `sliceWork`, `sliceTerminalWork`, or `ignoreWork` no longer ex
 
 ## Cancel-Race Verification (`simulateCancelRaces()`)
 
-On real background threads, a task can finish and queue its result right as `cancel()` fires on `@MainActor`. Enabling `simulateCancelRaces()` explores both clean cancellation and the late-delivery race, proving your reducer guards state defensively rather than relying solely on task cancellation.
+On real background threads, a task can finish and queue its result right as `cancel()` fires on `@MainActor`. `ViewModel` drops such a result. Enabling `simulateCancelRaces()` explores both clean cancellation and the late delivery, proving your reducer guards state defensively rather than relying solely on that. So a counterexample with a late result can be one that `ViewModel` never shows.
 
 ## Scripted Scenario Testing (`TestDriver`)
 
@@ -128,7 +128,7 @@ try await driver.finish() // fails if unasserted intents or leaked tasks remain
 
 A proof calls your machine's own `reduce` on every state the feature can reach. Nothing is translated or generated.
 
-**Snapshots.** Each node of the search graph is keyed by a snapshot key: `machine.proofKey(for: state)` (which defaults to `state` itself when `State: Hashable`), the bag of in-flight work (a multiset, so two identical requests in flight are two entries, each remembering the intent that started it, and the order of launch, where cancelling it can show those), and how much of each `.upTo` budget has been used. Two snapshots with equal keys are the same node. `reduce` and invariants run on the full `State` of every generated successor. So do `mustReach` predicates, until one state satisfies them. Liveness and further exploration use the first `State` seen for each key.
+**Snapshots.** Each node of the search graph is keyed by a snapshot key: `machine.proofKey(for: state)` (which defaults to `state` itself when `State: Hashable`), the bag of in-flight work (a multiset, so two identical requests in flight are two entries, each remembering the intent that started it, and the order of launch, where the cancellation intents can show it), and how much of each `.upTo` budget has been used. Two snapshots with equal keys are the same node. `reduce` and invariants run on the full `State` of every generated successor. So do `mustReach` predicates, until one state satisfies them. Liveness and further exploration use the first `State` seen for each key.
 
 **Steps.** From each snapshot, Vouch generates every possible next step:
 
@@ -138,7 +138,7 @@ A proof calls your machine's own `reduce` on every state the feature can reach. 
 | Work completes | For each in-flight item and each outcome it declares | Removes one instance of the item and calls `reduce` with that outcome |
 | Fire-and-forget work finishes | For each in-flight non-stream item that declares no outcomes | Removes it; state is unchanged |
 | Stream emits | For each in-flight stream, up to `maxStreamEmissions` | Calls `reduce` with the emission; the stream stays in flight |
-| Endless stream ends | Its handler returns or calls `finish(with:)`. Only with `checkDeadlock()`, or with `refines` and a closure that reads the work; other rules cannot tell | Removes it, and calls `reduce` with the outcome if there is one |
+| Endless stream ends | Its handler returns. Only with `checkDeadlock()`, or where it changes the order of later cancellation intents; otherwise it is the same as a stream that stays silent | Removes it. `finish(with:)` is two steps, an emission and this one |
 | Intent cancelled | The machine declares a `cancellationIntent` for an in-flight origin | Drops all the work of one dispatch (`handle.cancel()`), of every dispatch of that intent (`cancel(intent)`), or of several intents at once (`cancel(where:)`), then dispatches the cancellation intent of each, in the order the work was launched and with nothing in between |
 | Cancel race | `simulateCancelRaces()` | As above, but any of the cancelled work, also work that is cancelled silently, can deliver one late result. A stream that has used up `maxStreamEmissions` can only deliver a terminal outcome |
 | Silent cancel | `simulateSilentCancellation()` | Drops work with no intent dispatched, as `handle.cancel()` (without `cancellationIntent`) or `cancelAllWork()` does |
@@ -153,9 +153,15 @@ A proof calls your machine's own `reduce` on every state the feature can reach. 
 - *The predicate of `cancel(where:)`* is taken to depend on the intent only, so work that one dispatch started is cancelled together.
 - *A custom `ProofKey`* must also hold what `shouldCancel` reads, and what gives new elements their ids, such as the counter of a navigation stack.
 - *Ignored values inside intents and work.* Two that differ only in `ProofIgnored` payloads are one to the proof. Let nothing depend on the payload, and declare the same outcomes for both.
-- *Liveness of children in a collection.* A lifted `leadsTo` rule waits until the goal holds for all elements at once, and a lifted `eventually` rule applies each time an optional child is there.
-- *Outcomes from the proof.* `sliceTerminalWork` for a dynamic stream says how it ends, not what it sends before that.
+- *Liveness of children in a collection.* A lifted `leadsTo` or `alwaysEventually` rule waits until the goal holds for all elements at once. A lifted `eventually` rule must hold again and again, not once, so it can fail for a child that has already met it.
+- *Outcomes from the proof.* `sliceTerminalWork` alone for a dynamic stream takes it to send nothing before its end, and to end at some time. Give what it sends with `sliceWork`.
 - *Shared boxes* are only looked for in the initial state.
+- *Automatic keys of `ForEachStack`* leave out the counter that gives new elements their ids. After a pop and a push the proof can take the new element for the old one. Use a key of your own that holds the whole path if a rule or the reducer looks at ids.
+- *`@ProofIgnored` inside `@ProofIgnored`.* A difference in the inner value is not seen: `mustReach`, step rules and conditions of `allow` rules can be wrong about it.
+- *Work started by a reply* can be cancelled one dispatch at a time in a proof. In an app nobody holds a handle for it, so `mustReach` can be met, and a rule can fail, by a run that cannot happen.
+- *Coverage of intents that look the same.* Two declared intents that differ only in ignored values, and have the same description, are counted as one.
+- *Traces with `searchStrategy(.dfs)` and `maxDepth`* can show a state that only shares its `ProofKey` with the real one.
+- *A `ProofKey` can be refused without need*: conditions of `allow` rules are compared also between the steps of one cancellation, where no user intent can come in.
 - *Observers that act during a cancellation.* An observer or delegate that sends or cancels while `ViewModel` handles an intent can get in between the steps of a cancellation. Proofs take a cancellation as one step.
 - *Handlers that do not keep to the declared outcomes*: `onBranch:`, `perform:` or `execute:` that returns `nil` where an outcome is declared, or work that is not a stream and delivers twice through `stream:`.
 - *`onWork` for work without outcomes.* The replies it gives replace the silent end of that work, and the result does not say so.

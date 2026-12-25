@@ -215,59 +215,65 @@ package enum PresentationDiff {
         return mirror.children.contains { containsSharedBox($0.value, in: ids) }
     }
 
-    /// How deep the checks for proofs look into a value. A value can describe itself as holding itself.
-    private nonisolated static let maxDepth = 100
+    /// How far the checks for proofs look into a value: a value can describe itself as holding
+    /// itself. Only what lies deeper than `usualDepth` counts.
+    private nonisolated static let mostBelow = 10000
+    private nonisolated static let usualDepth = 100
 
-    /// Returns `true` when `value` embeds any ``SharedValue`` bound to a live ``SharedBox``.
-    package nonisolated static func containsLiveSharedBox(_ value: Any, depth: Int = 0) -> Bool {
-        guard depth < maxDepth else { return false }
-        if let shared = value as? any SharedValueProtocol {
-            return shared.hasLiveBox
+    /// Whether `isFound` gives `true` for `value` or a value inside it. It gives `nil` to look further inside.
+    /// `nil` when the value goes on for too long to tell.
+    private nonisolated static func finds(in value: Any, _ isFound: (Any) -> Bool?) -> Bool? {
+        var waiting: [(value: Any, depth: Int)] = [(value, 0)]
+        var room = mostBelow
+        while let (value, depth) = waiting.popLast() {
+            if let found = isFound(value) {
+                if found { return true }
+                continue
+            }
+            let mirror = Mirror(reflecting: value)
+            if mirror.children.isEmpty || mirror.displayStyle == .class { continue }
+            if depth >= usualDepth { room -= 1 }
+            guard room > 0 else { return nil }
+            waiting.append(contentsOf: mirror.children.map { ($0.value, depth + 1) })
         }
-        let mirror = Mirror(reflecting: value)
-        if mirror.children.isEmpty || mirror.displayStyle == .class {
-            return false
-        }
-        return mirror.children.contains { containsLiveSharedBox($0.value, depth: depth + 1) }
+        return false
     }
 
-    /// Returns `true` when `value` embeds any ``ProofIgnored`` wrapper (at any nesting depth).
-    package nonisolated static func containsProofIgnored(_ value: Any, depth: Int = 0) -> Bool {
-        guard depth < maxDepth else { return false }
-        if value is any ProofIgnoredProtocol {
-            return true
-        }
-        let mirror = Mirror(reflecting: value)
-        if mirror.children.isEmpty || mirror.displayStyle == .class {
-            return false
-        }
-        return mirror.children.contains { containsProofIgnored($0.value, depth: depth + 1) }
+    /// Returns `true` when `value` embeds any ``SharedValue`` bound to a live ``SharedBox``.
+    package nonisolated static func containsLiveSharedBox(_ value: Any) -> Bool {
+        finds(in: value) { ($0 as? any SharedValueProtocol)?.hasLiveBox } ?? false
+    }
+
+    /// Returns `true` when `value` embeds any ``ProofIgnored`` wrapper (at any nesting depth), or when that cannot be
+    /// told.
+    package nonisolated static func containsProofIgnored(_ value: Any) -> Bool {
+        finds(in: value) { $0 is any ProofIgnoredProtocol ? true : nil } ?? true
     }
 
     /// Non-isolated comparison of `@ProofIgnored` payloads used by `VouchTesting` to count merged states.
     ///
     /// Payloads that are not `Equatable` are compared by their description, or, with `orCannotTell`, always differ.
-    package nonisolated static func proofIgnoredDiffers(
-        _ old: Any, _ new: Any, orCannotTell: Bool = false, depth: Int = 0
-    ) -> Bool {
-        guard depth < maxDepth else { return false }
-        if let ignored = old as? any ProofIgnoredProtocol {
-            return ignored.proofIgnoredPayloadDiffers(from: new, orCannotTell: orCannotTell)
-        }
-        let oldMirror = Mirror(reflecting: old)
-        let newMirror = Mirror(reflecting: new)
-        if oldMirror.displayStyle == .class || newMirror.displayStyle == .class {
-            return false
-        }
-        let oldChildren = oldMirror.children.makeIterator()
-        let newChildren = newMirror.children.makeIterator()
-        while let lhs = oldChildren.next() {
-            guard let rhs = newChildren.next(), lhs.label == rhs.label else { return true }
-            if proofIgnoredDiffers(lhs.value, rhs.value, orCannotTell: orCannotTell, depth: depth + 1) {
-                return true
+    package nonisolated static func proofIgnoredDiffers(_ old: Any, _ new: Any, orCannotTell: Bool = false) -> Bool {
+        var waiting: [(old: Any, new: Any, depth: Int)] = [(old, new, 0)]
+        var room = mostBelow
+        while let (old, new, depth) = waiting.popLast() {
+            if let ignored = old as? any ProofIgnoredProtocol {
+                if ignored.proofIgnoredPayloadDiffers(from: new, orCannotTell: orCannotTell) { return true }
+                continue
             }
+            let oldMirror = Mirror(reflecting: old)
+            let newMirror = Mirror(reflecting: new)
+            if oldMirror.displayStyle == .class || newMirror.displayStyle == .class { continue }
+            if depth >= usualDepth { room -= 1 }
+            guard room > 0 else { return orCannotTell }
+            let newChildren = newMirror.children.makeIterator()
+            for lhs in oldMirror.children {
+                guard let rhs = newChildren.next(), lhs.label == rhs.label else { return true }
+                waiting.append((lhs.value, rhs.value, depth + 1))
+            }
+            if newChildren.next() != nil { return true }
         }
-        return newChildren.next() != nil
+        return false
     }
 }
 

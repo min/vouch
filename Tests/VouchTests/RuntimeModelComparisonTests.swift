@@ -70,6 +70,23 @@ struct RuntimeModelComparisonTests {
             cancels = [0: 6, 1: 7].filter { _ in Int.random(in: 0..<4, using: &random) > 0 }
         }
 
+        /// Makes it likely that only running tasks lead back to mode 0: leaving it starts work, replies mostly go back,
+        /// and what the user does meanwhile mostly starts nothing.
+        mutating func waitForTasks(using random: inout Generator) {
+            for intent in 0..<3 where next[0][intent] != 0 && starts[0][intent].isEmpty {
+                starts[0][intent] = [Int.random(in: 0..<3, using: &random)]
+            }
+            for mode in 1..<4 {
+                for intent in 0..<3 where Int.random(in: 0..<4, using: &random) > 0 {
+                    starts[mode][intent] = []
+                    next[mode][intent] = mode
+                }
+                for intent in 3..<6 where Bool.random(using: &random) {
+                    next[mode][intent] = 0
+                }
+            }
+        }
+
         func reduce(_ state: inout State, intent: Int) -> [Int] {
             let before = state.mode
             state.mode = next[before][intent]
@@ -145,6 +162,9 @@ struct RuntimeModelComparisonTests {
         var steps: Set<Step> = []
         /// Whether some world had more than `maxJobs`.
         var isCut = false
+        /// Whether the last answer of `canAvoid` depends on which tasks end: there are worlds without the mode, and in
+        /// each of them runs a task that can end.
+        var dependsOnTasks = false
 
         /// The worlds that `world` can be, given which of the `cancelled` tasks still deliver a result.
         private func late(_ cancelled: [Job], _ world: World) -> [World] {
@@ -325,7 +345,11 @@ struct RuntimeModelComparisonTests {
                 let world: World
                 let job: Int
             }
+            func canEnd(_ job: Job) -> Bool {
+                job.isLate || !machine.streams.contains(job.work) || !machine.ends[job.work].isEmpty
+            }
             var left = Set(steps.keys.filter { $0.state.mode != mode })
+            dependsOnTasks = !left.isEmpty && left.allSatisfy { $0.jobs.contains(where: canEnd) }
             while true {
                 var ending: Set<Place> = []
                 var isGrowing = true
@@ -347,10 +371,7 @@ struct RuntimeModelComparisonTests {
                 }
                 let kept = left.filter { world in
                     world.jobs.indices.allSatisfy { job in
-                        let work = world.jobs[job].work
-                        let isEndless = !world.jobs[job].isLate && machine.streams.contains(work)
-                            && machine.ends[work].isEmpty
-                        return isEndless || ending.contains(Place(world: world, job: job))
+                        !canEnd(world.jobs[job]) || ending.contains(Place(world: world, job: job))
                     }
                 }
                 if kept.count == left.count { break }
@@ -402,15 +423,18 @@ struct RuntimeModelComparisonTests {
     func agreeAboutTime(seed: Int) {
         var random = Generator(state: UInt64(seed) &* 104_729)
         while true {
-            let machine = Machine(remembers: false, using: &random)
+            var machine = Machine(remembers: false, using: &random)
+            // In every other machine the answer must depend on the tasks. Then the mode is the one it starts in.
+            let isAboutTasks = !seed.isMultiple(of: 2)
+            if isAboutTasks { machine.waitForTasks(using: &random) }
             let races = Bool.random(using: &random)
             let silent = Int.random(in: 0..<3, using: &random) == 0
-            let mode = Int.random(in: 0..<4, using: &random)
+            let mode = isAboutTasks ? 0 : Int.random(in: 0..<4, using: &random)
             let fromStart = mode != 0 && Bool.random(using: &random)
             var runtime = Runtime(machine: machine, races: races, silent: silent, sendsOnce: false, maxJobs: 4)
             // Not the machines in which nothing can go on without `mode`: most of those hardly do anything.
             guard let canAvoid = runtime.canAvoid(mode, fromStart: fromStart),
-                  !canAvoid || Int.random(in: 0..<4, using: &random) == 0 else { continue }
+                  isAboutTasks ? runtime.dependsOnTasks : !canAvoid || Int.random(in: 0..<4, using: &random) == 0 else { continue }
             let rules = ProofGroup<Machine> {
                 allow(0)
                 allow(1)

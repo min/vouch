@@ -167,9 +167,6 @@ public enum VerificationEvent<Intent: Sendable, Work: Sendable>: Sendable, Custo
     }
 }
 
-extension VerificationEvent: Equatable where Intent: Equatable, Work: Equatable {}
-extension VerificationEvent: Hashable where Intent: Hashable, Work: Hashable {}
-
 public struct VerificationStep<M: StateMachine>: Sendable {
     public let stepIndex: Int
     public let event: VerificationEvent<M.Intent, M.Work>
@@ -180,7 +177,7 @@ public struct VerificationStep<M: StateMachine>: Sendable {
     /// How many identical instances of each work item are in flight (the runtime tracks a multiset).
     public let inFlightCounts: [M.Work: Int]
     /// Work that was cancelled, but whose result is still on its way (`simulateCancelRaces()`). It no longer runs.
-    public let lateCounts: [M.Work: Int]
+    package let lateCounts: [M.Work: Int]
 
     public init(
         stepIndex: Int,
@@ -188,8 +185,22 @@ public struct VerificationStep<M: StateMachine>: Sendable {
         state: M.State,
         inFlight: Set<M.Work>,
         inFlightCounts: [M.Work: Int]? = nil,
-        proofKey: M.ProofKey? = nil,
-        lateCounts: [M.Work: Int] = [:]
+        proofKey: M.ProofKey? = nil
+    ) {
+        self.init(
+            stepIndex: stepIndex, event: event, state: state, inFlight: inFlight, inFlightCounts: inFlightCounts,
+            proofKey: proofKey, lateCounts: [:]
+        )
+    }
+
+    package init(
+        stepIndex: Int,
+        event: VerificationEvent<M.Intent, M.Work>,
+        state: M.State,
+        inFlight: Set<M.Work>,
+        inFlightCounts: [M.Work: Int]?,
+        proofKey: M.ProofKey?,
+        lateCounts: [M.Work: Int]
     ) {
         self.lateCounts = lateCounts
         self.stepIndex = stepIndex
@@ -825,7 +836,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         /// It holds what runs and no number, so that two dispatches running the same work are one case to explore.
         var dispatch: [DispatchMember: Int]?
         /// Its place in the order of launch, as far as that order counts: one `cancel(where:)` sends the cancellation
-        /// intents of several origins in that order. Neighbours of the same origin share a place.
+        /// intents of several origins in that order. Neighbours that look the same there share a place.
         var place = 0
 
         var work: M.Work {
@@ -871,9 +882,15 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
 
         /// Origins of work that is still registered (and therefore still cancellable), in the order of launch.
         var originIntents: [M.Intent] {
-            var seen: Set<M.Intent> = []
-            return counts.keys.filter { $0.phase == .running }.sorted { $0.place < $1.place }
-                .compactMap(\.originIntent).filter { seen.insert($0).inserted }
+            var places: [M.Intent: Int] = [:]
+            for entry in counts.keys where entry.phase == .running {
+                if let origin = entry.originIntent {
+                    places[origin] = min(places[origin] ?? .max, entry.place)
+                }
+            }
+            return places.sorted { first, second in
+                first.value == second.value ? "\(first.key)" < "\(second.key)" : first.value < second.value
+            }.map(\.key)
         }
 
         mutating func insert(_ entry: InFlightEntry, count: Int = 1) {
@@ -1022,23 +1039,25 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             }
         }
 
-        /// Gives out the lowest places again. Only the origins for which `counts` holds have one, and only if there
-        /// are several.
-        mutating func renumber(_ counts: (M.Intent) -> Bool) {
-            let ordered = bag.counts.keys.filter { $0.phase == .running && $0.originIntent.map(counts) == true }
-                .sorted { $0.place < $1.place }
+        /// Gives out the lowest places again. `sign` is what the order shows of an origin, or `nil` for nothing. There
+        /// are places only if there are several signs.
+        mutating func renumber(_ sign: (M.Intent) -> M.Intent?) {
+            let signs = Dictionary(uniqueKeysWithValues: bag.counts.keys.compactMap { entry in
+                entry.phase == .running ? entry.originIntent.flatMap(sign).map { (entry, $0) } : nil
+            })
+            let ordered = signs.sorted { $0.key.place < $1.key.place }
             var place = 0
             var places: [Int: Int] = [:]
-            if Set(ordered.map(\.originIntent)).count > 1 {
+            if Set(signs.values).count > 1 {
                 for (index, entry) in ordered.enumerated() {
-                    if index > 0, entry.originIntent != ordered[index - 1].originIntent { place += 1 }
-                    places[entry.place] = place
+                    if index > 0, entry.value != ordered[index - 1].value { place += 1 }
+                    places[entry.key.place] = place
                 }
             }
             apply(bag.counts.compactMap { entry, count in
                 guard entry.phase == .running else { return nil }
                 var moved = entry
-                moved.place = entry.originIntent.map(counts) == true ? places[entry.place] ?? 0 : 0
+                moved.place = signs[entry] == nil ? 0 : places[entry.place] ?? 0
                 return moved == entry ? nil : (entry, count, moved)
             })
         }
@@ -1116,6 +1135,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         let fullyCancelledWork: Set<M.Work>
         /// What became of the tasks in flight, for rules about time.
         let moves: Moves
+        /// Whether the step started work, which can look the same as work that it replaced.
+        let startsWork: Bool
     }
 
     struct Expansion {
@@ -1133,6 +1154,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         var assumedDynamicOutcomes = false
         /// At least one non-dynamic work item had a declared outcome omitted by `onWork` / `sliceWork`.
         var workOutcomesSliced = false
+        /// There were more choices of what to cancel, or of what still arrives, than were followed.
+        var choicesLeftOut = false
     }
 
     struct IntentText: Hashable {
@@ -1257,6 +1280,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
 
         // Unexpanded nodes sitting at the depth cap that still have outgoing transitions.
         var depthCutNodes: Set<Int> = []
+        // `true` when the depth limit kept step rules from being checked on a state that a `ProofKey` merged.
+        var depthCutSteps = false
 
         func stats(transitions: Int, maxDepth: Int, hitLimit: Bool) -> ModelCheckStatistics {
             ModelCheckStatistics(
@@ -1265,7 +1290,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 maxDepthReached: maxDepth,
                 durationSeconds: Date().timeIntervalSince(startTime),
                 hitStateLimit: hitLimit,
-                hitDepthLimit: !depthCutNodes.isEmpty
+                hitDepthLimit: !depthCutNodes.isEmpty || depthCutSteps
             )
         }
 
@@ -1305,6 +1330,11 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             )
         }
 
+        // Merged states, in the place where the search would follow them. Only the step rules are checked on them.
+        var merged: [Int: (from: Int, event: Event, state: Snapshot, depth: Int)] = [:]
+        var mergedCount = 0
+
+        // What is still to be looked at: nodes, and as negative numbers the merged states.
         var frontier = [initId]
         var head = 0
         var transitionsExplored = 0
@@ -1324,7 +1354,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         func boundsReached() -> [ExplorationBound] {
             var bounds: [ExplorationBound] = []
             if hitLimit { bounds.append(.maxStates(options.maxStates)) }
-            if let maxD = options.maxDepth, !depthCutNodes.isEmpty { bounds.append(.maxDepth(maxD)) }
+            if let maxD = options.maxDepth, !depthCutNodes.isEmpty || depthCutSteps { bounds.append(.maxDepth(maxD)) }
             if inFlightCapHit { bounds.append(.maxInFlightWork(options.maxInFlightWork)) }
             if streamCapHit { bounds.append(.maxStreamEmissions(options.maxStreamEmissions)) }
             if externalCancellationSkipped { bounds.append(.externalCancellationsExcluded) }
@@ -1370,14 +1400,14 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             )
         }
 
-        func unverifiedResult(_ work: M.Work, in id: Int) -> VerificationResult<M> {
+        func unverifiedResult(_ work: M.Work, _ steps: [VerificationStep<M>]) -> VerificationResult<M> {
             let message =
                 "Unverified dynamic work '\(work)' has no declared outcomes — "
                     + "declare finite outcomes on AsyncWork, or provide sliceWork / ignoreWork in this proof."
             return VerificationResult(
                 machineName: name,
                 passed: false,
-                counterexample: VerificationTrace(kind: .invariant, propertyName: message, steps: trace(to: id)),
+                counterexample: VerificationTrace(kind: .invariant, propertyName: message, steps: steps),
                 statistics: stats(transitions: transitionsExplored, maxDepth: maxDepthReached, hitLimit: hitLimit),
                 coverage: makeCoverage(),
                 boundsHit: boundsReached(),
@@ -1391,6 +1421,38 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 curId = frontier[head]; head += 1
             } else {
                 curId = frontier.removeLast()
+            }
+            if curId < 0 {
+                guard let start = merged.removeValue(forKey: curId) else { continue }
+                let expansion = enumerateTransitions(from: start.state)
+                if expansion.droppedByInFlightCap { inFlightCapHit = true }
+                if let maxD = options.maxDepth, start.depth >= maxD {
+                    if !expansion.transitions.isEmpty { depthCutSteps = true }
+                    continue
+                }
+                if let (after, index) = brokenStep(from: start.state, expansion.transitions) {
+                    let steps = trace(to: start.from, then: start.event, start.state)
+                    return VerificationResult(
+                        machineName: name,
+                        passed: false,
+                        counterexample: VerificationTrace(
+                            kind: .transition, propertyName: transitionInvariants[index].name,
+                            steps: steps + [step(steps.count, after.event, after.next)]
+                        ),
+                        statistics: stats(
+                            transitions: transitionsExplored, maxDepth: max(maxDepthReached, start.depth + 1),
+                            hitLimit: false
+                        ),
+                        coverage: makeCoverage(),
+                        boundsHit: boundsReached(),
+                        livenessChecked: liveness.isEmpty
+                    )
+                }
+                if expansion.choicesLeftOut {
+                    hitLimit = true
+                    break
+                }
+                continue
             }
             // A node can be queued more than once (DFS depth relaxation); stale entries are skipped.
             guard queued[curId] else { continue }
@@ -1412,7 +1474,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 if expansion.assumedDynamicOutcomes { dynamicOutcomesAssumed = true }
                 if expansion.workOutcomesSliced { workOutcomesSlicedAtRuntime = true }
                 if let unverified = expansion.unverifiedWork {
-                    return unverifiedResult(unverified, in: curId)
+                    return unverifiedResult(unverified, trace(to: curId))
                 }
             }
 
@@ -1460,7 +1522,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                         // intent the reducer ignores must not satisfy `requireFullCoverage`.
                         let effective = nextSnap.key.proofKey != curSnap.key.proofKey
                             || nextSnap.state != curSnap.state
-                            || nextSnap.entries != curSnap.entries
+                            || nextSnap.entries != curSnap.entries || transition.startsWork
                             || (holdsIgnored(curId)
                                 && PresentationDiff.proofIgnoredDiffers(curSnap.state, nextSnap.state))
                         let intent = IntentText(intent)
@@ -1512,6 +1574,9 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 if snapshotToId[nextSnap.key] == nil, snapshots.count >= options.maxStates {
                     look(at: nextSnap.state, id: nil)
                     hitLimit = true
+                    if let unverified = nextSnap.entries.distinctEntries.map(\.work).first(where: isUnverified) {
+                        return unverifiedResult(unverified, trace(to: curId, then: event, nextSnap))
+                    }
                     break
                 }
                 let (nextId, inserted) = intern(nextSnap, d: curDepth + 1, p: (curId, event))
@@ -1538,34 +1603,10 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                             boundsHit: boundsReached()
                         )
                     }
-                    if !transitionInvariants.isEmpty, let (after, index) = brokenStep(from: nextSnap) {
-                        // A state of its own in the record, because the one it was merged into keeps the rule.
-                        let from = snapshots.count
-                        snapshots.append(nextSnap)
-                        edges.append([])
-                        depth.append(curDepth + 1)
-                        expanded.append(true)
-                        queued.append(false)
-                        parent[from] = (curId, event)
-                        edges[curId].append(Edge(
-                            event: event, isTerminal: transition.isTerminal,
-                            fullyCancelledWork: transition.fullyCancelledWork, moves: transition.moves, target: from
-                        ))
-                        return VerificationResult(
-                            machineName: name,
-                            passed: false,
-                            counterexample: VerificationTrace(
-                                kind: .transition, propertyName: transitionInvariants[index].name,
-                                steps: trace(to: from, then: after.event, after.next)
-                            ),
-                            statistics: stats(
-                                transitions: transitionsExplored, maxDepth: max(maxDepthReached, curDepth + 2),
-                                hitLimit: false
-                            ),
-                            coverage: makeCoverage(),
-                            boundsHit: boundsReached(),
-                            livenessChecked: liveness.isEmpty
-                        )
+                    if !transitionInvariants.isEmpty {
+                        mergedCount += 1
+                        merged[-mergedCount] = (curId, event, nextSnap, curDepth + 1)
+                        frontier.append(-mergedCount)
                     }
                 }
                 if firstExpansion, needEdges {
@@ -1592,6 +1633,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                     }
                 }
             }
+            if expansion.choicesLeftOut { hitLimit = true }
             if hitLimit { break }
         }
 
@@ -1599,7 +1641,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         if hitLimit {
             for id in snapshots.indices where !examined.contains(id) {
                 if let unverified = snapshots[id].entries.distinctEntries.map(\.work).first(where: isUnverified) {
-                    return unverifiedResult(unverified, in: id)
+                    return unverifiedResult(unverified, trace(to: id))
                 }
             }
         }
@@ -1698,9 +1740,9 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         )
     }
 
-    /// The first step out of `snapshot` that breaks a step rule, if any, and the rule.
-    private func brokenStep(from snapshot: Snapshot) -> (Transition, Int)? {
-        for transition in enumerateTransitions(from: snapshot).transitions {
+    /// The first of the steps out of `snapshot` that breaks a step rule, if any, and the rule.
+    private func brokenStep(from snapshot: Snapshot, _ steps: [Transition]) -> (Transition, Int)? {
+        for transition in steps {
             if let index = transitionInvariants
                 .firstIndex(where: { !$0.check(snapshot.state, transition.event, transition.next.state) }) {
                 return (transition, index)
@@ -1742,8 +1784,13 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             zip(view.intents, actionRules ?? []).reduce(into: []) { if $1.1.maxTimes == nil { $0.formUnion($1.0) } }
         }
         let sameUnlimited = actionRules != nil && unlimited(first) == unlimited(second)
-        if let index = first.intents.indices.first(where: {
-            first.intents[$0] != second.intents[$0] && !(sameUnlimited && actionRules?[$0].maxTimes == nil)
+        /// But whether a rule without a list of intents ever does something is a question of its own.
+        func isCounted(_ rule: ProofPlan<M>.ActionRule) -> Bool {
+            options.requireFullCoverage && rule.declaredIntents.isEmpty
+        }
+        if let index = first.intents.indices.first(where: { index in
+            first.intents[index] != second.intents[index]
+                && !(sameUnlimited && actionRules.map { $0[index].maxTimes == nil && !isCounted($0[index]) } == true)
         }) {
             return actionRules == nil
                 ? "userIntents(in:) allows other intents" : "allow rule #\(index + 1) allows other intents"
@@ -1843,17 +1890,9 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             && !(metadata.isStreaming && hasTerminalOverride?(work) == true)
     }
 
-    /// The choices, other than none, among `elements`. No more than the search can follow: each choice leads to another
-    /// state, so more of them than `maxStates` end the search anyway.
-    private func choices<Element>(of elements: [Element]) -> [[Element]] {
-        var out: [[Element]] = [[]]
-        for element in elements {
-            for choice in out {
-                guard out.count <= options.maxStates + 1 else { return Array(out.dropFirst()) }
-                out.append(choice + [element])
-            }
-        }
-        return Array(out.dropFirst())
+    /// How many choices one step can have. With more, the search counts as cut off.
+    private var mostChoices: Int {
+        min(max(options.maxStates, 10000), 1_000_000)
     }
 
     private func enumerateTransitions(from snap: Snapshot) -> Expansion {
@@ -1868,7 +1907,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             ruleIndex: Int? = nil,
             isTerminal: Bool = false,
             fullyCancelledWork: Set<M.Work> = [],
-            moves: Moves = [:]
+            moves: Moves = [:],
+            startsWork: Bool = false
         ) {
             guard entries.total <= options.maxInFlightWork else {
                 result.droppedByInFlightCap = true
@@ -1889,7 +1929,8 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                     ruleIndex: ruleIndex,
                     isTerminal: isTerminal,
                     fullyCancelledWork: fullyCancelledWork,
-                    moves: moves
+                    moves: moves,
+                    startsWork: startsWork
                 )
             )
         }
@@ -1907,6 +1948,21 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             return InFlightEntry(member: member, originIntent: nil, phase: .late)
         }
 
+        /// The choices, other than none, among `elements`.
+        func choices<Element>(of elements: [Element]) -> [[Element]] {
+            var out: [[Element]] = [[]]
+            fill: for element in elements {
+                for choice in out {
+                    guard out.count < mostChoices else {
+                        result.choicesLeftOut = true
+                        break fill
+                    }
+                    out.append(choice + [element])
+                }
+            }
+            return Array(out.dropFirst())
+        }
+
         /// The change with every choice of the results that still arrive from the tasks it cancelled. Only none without
         /// `allowCancelRaces`.
         func settled(_ change: InFlightChange) -> [InFlightChange] {
@@ -1914,8 +1970,10 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             fill: for (entry, count) in options.allowCancelRaces ? change.lateCandidates(late) : [:] {
                 for choice in choices {
                     for copies in 1...count {
-                        // As in `choices(of:)`.
-                        guard choices.count <= options.maxStates + 1 else { break fill }
+                        guard choices.count < mostChoices else {
+                            result.choicesLeftOut = true
+                            break fill
+                        }
                         choices.append(choice.merging([entry: copies]) { $1 })
                     }
                 }
@@ -1931,6 +1989,14 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         /// Whether cancelling what `intent` started from outside sends an intent.
         func isNotified(_ intent: M.Intent) -> Bool {
             options.exploreExternalCancellations && machine.cancellationIntent(for: intent) != nil
+        }
+
+        /// What one `cancel(where:)` shows of an origin: the intent that it sends, and to step rules the origin itself.
+        func sign(of intent: M.Intent) -> M.Intent? {
+            guard options.exploreExternalCancellations, let sent = machine.cancellationIntent(for: intent) else {
+                return nil
+            }
+            return transitionInvariants.isEmpty ? sent : intent
         }
 
         /// Applies `intent` and its cooperative cancellation, adds the work it starts, and emits the transition, with
@@ -1967,11 +2033,11 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
             // delivered, once, after the cancellation.
             for change in settled(change) {
                 var change = change
-                change.renumber(isNotified)
+                change.renumber(sign)
                 emit(
                     event, state: nextState, entries: change.bag, actionCounts: actionCounts, pending: pending,
                     ruleIndex: ruleIndex, isTerminal: isTerminal, fullyCancelledWork: fullyCancelled,
-                    moves: change.moves
+                    moves: change.moves, startsWork: !spawned.isEmpty
                 )
             }
         }
@@ -1980,7 +2046,7 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
         func emitSilent(_ event: Event, change: InFlightChange, isTerminal: Bool = false) {
             for settled in settled(change) {
                 var settled = settled
-                settled.renumber(isNotified)
+                settled.renumber(sign)
                 emit(
                     event, state: snap.state, entries: settled.bag, isTerminal: isTerminal,
                     fullyCancelledWork: change.fullyCancelledWork, moves: settled.moves
@@ -2142,9 +2208,13 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                         change: ending(entry), isTerminal: true
                     )
                 }
-                // When the handler returns, the runtime forgets the work without sending anything. For every
-                // rule this is the same as a stream that stays silent, but a deadlock can follow.
-                if canEnd, options.checkDeadlock {
+                // When the handler returns, the runtime forgets the work without sending anything. That is mostly the
+                // same as a stream that stays silent, but a deadlock can follow, and what the same intent started
+                // later can then be the first of it that a `cancel(where:)` finds.
+                let isInFront = snap.entries.counts.keys.contains {
+                    $0.phase == .running && $0.originIntent == entry.originIntent && $0.place > entry.place
+                }
+                if canEnd, options.checkDeadlock || isInFront {
                     emitSilent(.workFinished(entry.work), change: ending(entry))
                 }
             } else {

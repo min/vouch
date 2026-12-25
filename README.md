@@ -41,13 +41,13 @@ Unlike external model checkers such as TLA+/TLC, there is no separate specificat
 
 ## Installation
 
-Vouch 0.3.1 uses Swift 6.0 and supports iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, and later versions.
+Vouch 0.3.2 uses Swift 6.0 and supports iOS 17, macOS 14, tvOS 17, watchOS 10, visionOS 1, and later versions.
 
 Add `https://github.com/min/vouch.git` in Xcode or use these entries in `Package.swift`. The package is pre-1.0, so the example limits updates to the 0.3.x series.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/min/vouch.git", .upToNextMinor(from: "0.3.1")),
+    .package(url: "https://github.com/min/vouch.git", .upToNextMinor(from: "0.3.2")),
 ],
 targets: [
     .target(

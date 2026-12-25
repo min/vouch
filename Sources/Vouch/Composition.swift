@@ -719,6 +719,10 @@ public struct Compose<
                 result.append(intent)
             }
         }
+        // Work that a `Reduce` block starts belongs to no component, and describes itself.
+        if result.isEmpty, components.allSatisfy({ $0.metadata(work) == nil }) {
+            return (work as? any SelfDescribingWork)?.outcomes(as: Intent.self) ?? []
+        }
         return result
     }
 
@@ -729,6 +733,10 @@ public struct Compose<
             for intent in component.terminalOutcomes(work) where seen.insert(intent).inserted {
                 result.append(intent)
             }
+        }
+        // Work that a `Reduce` block starts belongs to no component, and describes itself.
+        if result.isEmpty, components.allSatisfy({ $0.metadata(work) == nil }) {
+            return (work as? any SelfDescribingWork)?.terminalOutcomes(as: Intent.self) ?? []
         }
         return result
     }
@@ -811,6 +819,10 @@ public extension ComposedStateMachine {
                 result.append(intent)
             }
         }
+        // Work that a `Reduce` block starts belongs to no component, and describes itself.
+        if result.isEmpty, body.allSatisfy({ $0.metadata(work) == nil }) {
+            return (work as? any SelfDescribingWork)?.outcomes(as: Intent.self) ?? []
+        }
         return result
     }
 
@@ -821,6 +833,10 @@ public extension ComposedStateMachine {
             for intent in component.terminalOutcomes(work) where seen.insert(intent).inserted {
                 result.append(intent)
             }
+        }
+        // Work that a `Reduce` block starts belongs to no component, and describes itself.
+        if result.isEmpty, body.allSatisfy({ $0.metadata(work) == nil }) {
+            return (work as? any SelfDescribingWork)?.terminalOutcomes(as: Intent.self) ?? []
         }
         return result
     }

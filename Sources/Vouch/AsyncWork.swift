@@ -135,6 +135,18 @@ public protocol SelfDescribingWork: Hashable, Sendable {
     var debounceDuration: Duration? { get }
 }
 
+extension SelfDescribingWork {
+    /// ``autoOutcomes``, if they are intents of this type.
+    func outcomes<Intent>(as _: Intent.Type) -> [Intent] {
+        autoOutcomes as? [Intent] ?? []
+    }
+
+    /// ``autoTerminalOutcomes``, if they are intents of this type.
+    func terminalOutcomes<Intent>(as _: Intent.Type) -> [Intent] {
+        autoTerminalOutcomes as? [Intent] ?? []
+    }
+}
+
 public extension SelfDescribingWork {
     var autoTerminalOutcomes: [AssociatedIntent] {
         []

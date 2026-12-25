@@ -1315,9 +1315,9 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
                 }
                 let (nextId, inserted) = intern(nextSnap, d: curDepth + 1, p: (curId, event))
                 if !inserted, firstExpansion, isMerged(nextSnap, into: nextId) {
-                    let known = views[nextId] ?? view(of: snapshots[nextId].state)
+                    let known = views[nextId] ?? view(of: snapshots[nextId])
                     views[nextId] = known
-                    if let difference = difference(between: known, and: view(of: nextSnap.state)) {
+                    if let difference = difference(between: known, and: view(of: nextSnap)) {
                         return VerificationResult(
                             machineName: name,
                             passed: false,
@@ -1456,16 +1456,21 @@ private struct StateMachineVerifier<M: StateMachine>: Sendable {
 
     /// What the proof itself asks about a state, apart from the rules that are checked on every state found.
     private struct ProofView {
-        /// The intents that each `allow` rule gives, or `userIntents(in:)` without such rules.
+        /// The intents that each `allow` rule gives, or `userIntents(in:)` without such rules. None for a rule that
+        /// has been used as often as it may be: what it depends on no longer matters.
         var intents: [Set<M.Intent>]
         /// Whether the conditions of each liveness rule hold.
         var liveness: [[Bool]]
     }
 
-    private func view(of state: M.State) -> ProofView {
-        ProofView(
+    private func view(of snapshot: Snapshot) -> ProofView {
+        let state = snapshot.state
+        return ProofView(
             intents: actionRules.map { rules in
-                rules.map { $0.condition?(state) == false ? [] : Set($0.intents(state)) }
+                zip(rules, snapshot.actionCounts).map { rule, used in
+                    if let most = rule.maxTimes, used >= most { return [] }
+                    return rule.condition?(state) == false ? [] : Set(rule.intents(state))
+                }
             } ?? [Set(machine.userIntents(in: state))],
             liveness: !options.checkLiveness ? [] : liveness.map { rule in
                 switch rule {

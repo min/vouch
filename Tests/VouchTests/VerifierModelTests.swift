@@ -414,6 +414,26 @@ struct VerifierModelTests {
         #expect(result.counterexample?.propertyName.contains("liveness rule \"odd ends\"") == true)
     }
 
+    @Test("A key may leave out what only a used-up allow rule depends on")
+    func hiddenGuardOfUsedUpRule() {
+        // 2 leads to 0 or 1, which have the same key and which only the first rule tells apart.
+        let machine = Scripted(step: { state, intent in
+            if intent == 2 { state = 2 } else if state == 2 { state = intent }
+            return []
+        }, key: { $0 / 2 })
+        let result = machine.verify {
+            allow(2).when { $0 == 0 }.upTo(1)
+            allow(anyOf: 0, 1)
+        }
+        #expect(result.passed, "\(result.report)")
+        #expect(result.projectedStatesMerged > 0)
+        let usable = machine.verify {
+            allow(2).when { $0 == 0 }.upTo(2)
+            allow(anyOf: 0, 1)
+        }
+        #expect(usable.counterexample?.propertyName.contains("allow rule #1 allows other intents") == true)
+    }
+
     @Test("A key that only leaves out what nothing asks about is fine")
     func harmlessKey() {
         let result = Scripted(key: { min($0, 1) }).verify {

@@ -204,6 +204,58 @@ struct PresentationDiffSoundnessTests {
         }
     }
 
+    /// Values that a cast to a protocol would look inside of, so one of a type says nothing about the next.
+    private struct NestedOptionalsMachine: StateMachine {
+        struct State: Hashable, Sendable {
+            var deep: WrappedPayload??
+            var erased: Selection?
+            var list: [WrappedPayload?] = [nil]
+        }
+
+        enum Intent: Hashable, Sendable {
+            case noop
+            case setDeep(ProofIgnored<String>)
+            case setErased(ProofIgnored<String>)
+            case setErasedPlain
+            case setListed(ProofIgnored<String>)
+        }
+
+        let initialState = State()
+
+        func reduce(_ state: inout State, intent: Intent) -> [Never] {
+            switch intent {
+            case .noop: break
+            case .setDeep(let text): state.deep = .some(.some(WrappedPayload(detail: text.wrappedValue)))
+            case .setErased(let text): state.erased = Selection(base: [WrappedPayload(detail: text.wrappedValue)])
+            case .setErasedPlain: state.erased = Selection(base: 1)
+            case .setListed(let text): state.list[0] = WrappedPayload(detail: text.wrappedValue)
+            }
+            return []
+        }
+    }
+
+    /// A payload that cannot be compared, in an optional.
+    private struct IncomparablePayloadMachine: StateMachine {
+        struct State: Hashable, Sendable {
+            @ProofIgnored var rows: [any Row]?
+        }
+
+        enum Intent: Hashable, Sendable {
+            case noop
+            case setRow(ProofIgnored<Int>)
+        }
+
+        let initialState = State(rows: nil)
+
+        func reduce(_ state: inout State, intent: Intent) -> [Never] {
+            switch intent {
+            case .noop: break
+            case .setRow(let key): state.rows = [PlainRow(key: key.wrappedValue)]
+            }
+            return []
+        }
+    }
+
     @Test("Nil optional becoming populated with ProofIgnored is never skipped by wrapper-free cache")
     @MainActor
     func deferredOptionalWithProofIgnored() {
@@ -333,5 +385,46 @@ struct PresentationDiffSoundnessTests {
         vm.send(.setDetail("v3"))
 
         #expect(observed == ["v1", "v2", "v3"])
+    }
+
+    @Test("Optionals in optionals, in a list and round an erased value are looked into each time")
+    @MainActor
+    func nestedOptionals() {
+        let vm = ViewModel(NestedOptionalsMachine())
+        var observed: [String] = []
+        let token = vm.observe(\.self) { state in
+            let erased = (state.erased?.base.base as? [WrappedPayload])?.first?.detail
+            observed.append([state.deep??.detail, erased, state.list[0]?.detail].map { $0 ?? "-" }.joined())
+        }
+        defer { token.cancel() }
+
+        vm.send(.noop)
+        vm.send(.setDeep("a"))
+        vm.send(.setDeep("b"))
+        vm.send(.setErasedPlain)
+        vm.send(.setErasedPlain) // unchanged -> deduplicated
+        vm.send(.setErased("c"))
+        vm.send(.setErased("d"))
+        vm.send(.setListed("e"))
+        vm.send(.setListed("f"))
+        vm.send(.setListed("f")) // unchanged -> deduplicated
+
+        #expect(observed == ["---", "a--", "b--", "b--", "bc-", "bd-", "bde", "bdf"])
+    }
+
+    @Test("An optional payload that cannot be compared is unchanged for as long as it is the same one")
+    @MainActor
+    func incomparableOptionalPayload() {
+        let vm = ViewModel(IncomparablePayloadMachine())
+        var observed: [Int?] = []
+        let token = vm.observe(\.self) { observed.append($0.rows?.first?.key) }
+        defer { token.cancel() }
+
+        vm.send(.noop) // still nil -> deduplicated
+        vm.send(.setRow(1))
+        vm.send(.noop) // the same storage -> deduplicated
+        vm.send(.setRow(2))
+
+        #expect(observed == [nil, 1, 2])
     }
 }

@@ -11,6 +11,7 @@ import Foundation
 /// - Copy-on-write collections (`Array`) short-circuit in O(1) via buffer pointer identity when unchanged.
 /// - Pure value types with no `ProofIgnored`, `SharedValue`, or `enum` fields are cached once on
 ///   `@MainActor` in ``PresentationDiff/knownWrapperFree`` so subsequent checks skip `Mirror` in O(1).
+/// - What a type conforms to is looked up once (``PresentationDiff/conformances(of:)``).
 ///
 /// The cache is per type, so it is only filled where one value speaks for every value of its type.
 /// Type-erased storage does not: `AnyHashable`, collections of existentials, and collection types
@@ -28,11 +29,34 @@ protocol PresentationDiffable {
     func containsSharedBox(in ids: Set<ObjectIdentifier>) -> Bool
 }
 
+extension PresentationDiffable {
+    /// ``presentationDiffers(from:)`` of `old`, which is a `Self`.
+    static func presentationDiffers(_ old: Any, from new: Any) -> Bool {
+        guard let old = old as? Self else { return true }
+        return old.presentationDiffers(from: new)
+    }
+
+    /// ``containsSharedBox(in:)`` of `value`, which is a `Self`.
+    static func containsSharedBox(_ value: Any, in ids: Set<ObjectIdentifier>) -> Bool {
+        guard let value = value as? Self else { return false }
+        return value.containsSharedBox(in: ids)
+    }
+}
+
 /// Fast O(1) storage-identity check for copy-on-write value containers (such as `Array`).
 /// When two values share the exact same immutable backing buffer, neither `==` nor `ProofIgnored`
 /// payloads inside them can differ.
+@MainActor
 protocol FastSameStorageCheckable {
     func hasIdenticalStorage(to other: Any) -> Bool
+}
+
+extension FastSameStorageCheckable {
+    /// ``hasIdenticalStorage(to:)`` of `old`, which is a `Self`.
+    static func hasIdenticalStorage(_ old: Any, _ new: Any) -> Bool {
+        guard let old = old as? Self else { return false }
+        return old.hasIdenticalStorage(to: new)
+    }
 }
 
 /// Static wrapper-presence classification for container types (`Optional`, `Array`, `Dictionary`, `Set`,
@@ -41,6 +65,14 @@ protocol FastSameStorageCheckable {
 @MainActor
 protocol WrapperClassifiable {
     func classifyPresentationWrappers() -> WrapperClassification
+}
+
+extension WrapperClassifiable {
+    /// ``classifyPresentationWrappers()`` of `value`, which is a `Self`.
+    static func classifyPresentationWrappers(_ value: Any) -> WrapperClassification {
+        guard let value = value as? Self else { return .mayContainWrapper }
+        return value.classifyPresentationWrappers()
+    }
 }
 
 enum WrapperClassification {
@@ -72,6 +104,43 @@ package enum PresentationDiff {
     /// about what it will hold later.
     private static var knownMayContainWrapper: Set<ObjectIdentifier> = [ObjectIdentifier(AnyHashable.self)]
 
+    /// A type as the protocols here that it conforms to.
+    private struct Conformances {
+        let classifiable: (any WrapperClassifiable.Type)?
+        let diffable: (any PresentationDiffable.Type)?
+        let fast: (any FastSameStorageCheckable.Type)?
+
+        init(type: Any.Type) {
+            classifiable = type as? any WrapperClassifiable.Type
+            diffable = type as? any PresentationDiffable.Type
+            fast = type as? any FastSameStorageCheckable.Type
+        }
+    }
+
+    private static var knownConformances: [ObjectIdentifier: Conformances] = [:]
+
+    /// What `type` conforms to, looked up the first time it is asked.
+    ///
+    /// The Swift runtime keeps the answers to `as? any P` too, but drops all of them whenever a library with
+    /// conformances of its own is loaded, as the first keyboard in an iOS app does. Every type in the state was then
+    /// searched for among all the conformances of the process again, in the middle of a `send`. An answer kept here
+    /// stays true: the protocols are internal, and all their conformances are in this file, without conditions.
+    ///
+    /// It is the type that is asked, not a value: a cast of an `Optional` or `AnyHashable` value looks at what is
+    /// inside it, so two values of one type can answer differently.
+    private static func conformances(of type: Any.Type) -> Conformances {
+        let typeID = ObjectIdentifier(type)
+        if let known = knownConformances[typeID] { return known }
+        let found = Conformances(type: type)
+        knownConformances[typeID] = found
+        return found
+    }
+
+    /// Returns `true` when two values are known to share their storage, so nothing in them can differ.
+    static func hasIdenticalStorage(_ old: Any, _ new: Any) -> Bool {
+        conformances(of: type(of: old)).fast?.hasIdenticalStorage(old, new) ?? false
+    }
+
     static func isKnownWrapperFree(_ type: Any.Type) -> Bool {
         knownWrapperFree.contains(ObjectIdentifier(type))
     }
@@ -96,8 +165,8 @@ package enum PresentationDiff {
         if knownWrapperFree.contains(typeID) { return .wrapperFree }
         if knownMayContainWrapper.contains(typeID) { return .mayContainWrapper }
 
-        if let classifiable = value as? any WrapperClassifiable {
-            let result = classifiable.classifyPresentationWrappers()
+        if let classifiable = conformances(of: concreteType).classifiable {
+            let result = classifiable.classifyPresentationWrappers(value)
             switch result {
             case .wrapperFree:
                 knownWrapperFree.insert(typeID)
@@ -176,14 +245,14 @@ package enum PresentationDiff {
         if isKnownWrapperFree(type(of: old)) {
             return false
         }
-        if let fast = old as? any FastSameStorageCheckable, fast.hasIdenticalStorage(to: new) {
+        if hasIdenticalStorage(old, new) {
             return false
         }
         if classify(old) == .wrapperFree {
             return false
         }
-        if let diffable = old as? any PresentationDiffable {
-            return diffable.presentationDiffers(from: new)
+        if let diffable = conformances(of: type(of: old)).diffable {
+            return diffable.presentationDiffers(old, from: new)
         }
         let oldMirror = Mirror(reflecting: old)
         if oldMirror.children.isEmpty || oldMirror.displayStyle == .class {
@@ -205,8 +274,8 @@ package enum PresentationDiff {
         if isKnownWrapperFree(type(of: value)) || classify(value) == .wrapperFree {
             return false
         }
-        if let diffable = value as? any PresentationDiffable {
-            return diffable.containsSharedBox(in: ids)
+        if let diffable = conformances(of: type(of: value)).diffable {
+            return diffable.containsSharedBox(value, in: ids)
         }
         let mirror = Mirror(reflecting: value)
         if mirror.children.isEmpty || mirror.displayStyle == .class {
@@ -297,7 +366,7 @@ public enum PresentationContext {
     /// `true` when a slice observer that last delivered `old` can skip `new`.
     public static func isUnchanged<Slice: Equatable>(_ old: Slice?, _ new: Slice) -> Bool {
         guard let old else { return false }
-        if let fast = old as? any FastSameStorageCheckable, fast.hasIdenticalStorage(to: new) {
+        if PresentationDiff.hasIdenticalStorage(old, new) {
             return changedBoxes.isEmpty || !PresentationDiff.containsSharedBox(new, in: changedBoxes)
         }
         guard old == new else { return false }
@@ -315,8 +384,7 @@ extension ProofIgnored: PresentationDiffable, WrapperClassifiable {
 
     func presentationDiffers(from other: Any) -> Bool {
         guard let other = other as? Self else { return true }
-        if let fast = wrappedValue as? any FastSameStorageCheckable,
-           fast.hasIdenticalStorage(to: other.wrappedValue) {
+        if PresentationDiff.hasIdenticalStorage(wrappedValue, other.wrappedValue) {
             return false
         }
         // A payload that cannot be compared is conservatively treated as changed.
@@ -346,12 +414,35 @@ extension SharedValue: PresentationDiffable, WrapperClassifiable {
     }
 }
 
-extension Optional: WrapperClassifiable {
+extension Optional: PresentationDiffable, FastSameStorageCheckable, WrapperClassifiable {
+    func hasIdenticalStorage(to other: Any) -> Bool {
+        guard let other = other as? Self else { return false }
+        return switch (self, other) {
+        case (.none, .none): true
+        case (.some(let lhs), .some(let rhs)): PresentationDiff.hasIdenticalStorage(lhs, rhs)
+        default: false
+        }
+    }
+
     func classifyPresentationWrappers() -> WrapperClassification {
         if PresentationDiff.isKnownWrapperFree(Wrapped.self) { return .wrapperFree }
         if PresentationDiff.isKnownMayContainWrapper(Wrapped.self) { return .mayContainWrapper }
         guard case .some(let unwrapped) = self else { return .indeterminate }
         return PresentationDiff.classifyElement(unwrapped, declared: Wrapped.self)
+    }
+
+    func presentationDiffers(from other: Any) -> Bool {
+        guard let other = other as? Self else { return true }
+        return switch (self, other) {
+        case (.none, .none): false
+        case (.some(let lhs), .some(let rhs)): PresentationDiff.differs(lhs, rhs)
+        default: true
+        }
+    }
+
+    func containsSharedBox(in ids: Set<ObjectIdentifier>) -> Bool {
+        guard case .some(let wrapped) = self else { return false }
+        return PresentationDiff.containsSharedBox(wrapped, in: ids)
     }
 }
 

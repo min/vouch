@@ -135,11 +135,10 @@ public extension ViewModel {
                     onFinish?()
                     return ObservationToken {}
                 }
-                var lastSeen: ChildState? = deliverInitial ? nil : initial
+                var lastSeen = LastSeen<ChildState>(deliverInitial ? nil : initial)
                 return observe(deliverInitial: deliverInitial, onFinish: onFinish) { newState in
                     if let current = newState[keyPath: listPath][id: id],
-                       !PresentationContext.isUnchanged(lastSeen, current) {
-                        lastSeen = current
+                       lastSeen.isChanged(by: current) {
                         cache.last = current
                         handler(current)
                     }
@@ -190,11 +189,10 @@ public extension ViewModel {
                     onFinish?()
                     return ObservationToken {}
                 }
-                var lastSeen: Element? = deliverInitial ? nil : initial
+                var lastSeen = LastSeen<Element>(deliverInitial ? nil : initial)
                 return observe(deliverInitial: deliverInitial, onFinish: onFinish) { newState in
                     if let current = newState[keyPath: stackPath][id: id],
-                       !PresentationContext.isUnchanged(lastSeen, current) {
-                        lastSeen = current
+                       lastSeen.isChanged(by: current) {
                         cache.last = current
                         handler(current)
                     }

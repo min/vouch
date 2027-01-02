@@ -375,6 +375,27 @@ public enum PresentationContext {
     }
 }
 
+/// What an observer saw last of the slice it reads.
+///
+/// The newest value is kept even when it is unchanged. A reducer may put an equal copy in the place of a list, as when
+/// the same list is read again. Comparing with the list from before would then find no storage in common, and walk both
+/// in full at every later change of the state.
+@MainActor
+struct LastSeen<Slice: Equatable> {
+    private var slice: Slice?
+
+    init(_ slice: Slice?) {
+        self.slice = slice
+    }
+
+    /// Remembers `next`, and returns `true` when an observer has to be told of it.
+    mutating func isChanged(by next: Slice) -> Bool {
+        let isUnchanged = PresentationContext.isUnchanged(slice, next)
+        slice = next
+        return !isUnchanged
+    }
+}
+
 // MARK: - Wrapper Conformances
 
 extension ProofIgnored: PresentationDiffable, WrapperClassifiable {

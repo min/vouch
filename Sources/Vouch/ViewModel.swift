@@ -235,19 +235,17 @@ public final class ViewModel<M: StateMachine>: Observable {
     private let trackedFieldPaths: Set<AnyKeyPath>
 
     private final class DynamicKeyPathTracker {
+        /// Whether the value differs from the one the state had when this was last asked.
         let evaluateChange: @MainActor (M.State) -> Bool
-        let commitSnapshot: @MainActor (M.State) -> Void
         let willSet: @MainActor (ViewModel<M>) -> Void
         let didSet: @MainActor (ViewModel<M>) -> Void
 
         init(
             evaluateChange: @escaping @MainActor (M.State) -> Bool,
-            commitSnapshot: @escaping @MainActor (M.State) -> Void,
             willSet: @escaping @MainActor (ViewModel<M>) -> Void,
             didSet: @escaping @MainActor (ViewModel<M>) -> Void
         ) {
             self.evaluateChange = evaluateChange
-            self.commitSnapshot = commitSnapshot
             self.willSet = willSet
             self.didSet = didSet
         }
@@ -482,14 +480,10 @@ public final class ViewModel<M: StateMachine>: Observable {
 
     private func registerDynamicKeyPath<Value: Equatable>(_ keyPath: KeyPath<M.State, Value>) {
         let fullPath = (\ViewModel<M>.state).appending(path: keyPath)
-        var lastValue: Value = _state[keyPath: keyPath]
+        var lastSeen = LastSeen<Value>(_state[keyPath: keyPath])
         dynamicObservedKeyPaths[keyPath] = DynamicKeyPathTracker(
             evaluateChange: { nextState in
-                let nextValue = nextState[keyPath: keyPath]
-                return !PresentationContext.isUnchanged(lastValue, nextValue)
-            },
-            commitSnapshot: { nextState in
-                lastValue = nextState[keyPath: keyPath]
+                lastSeen.isChanged(by: nextState[keyPath: keyPath])
             },
             willSet: { viewModel in
                 viewModel.observationRegistrar.willSet(viewModel, keyPath: fullPath)
@@ -736,14 +730,10 @@ public final class ViewModel<M: StateMachine>: Observable {
         onFinish: (@Sendable () -> Void)?,
         _ handler: @escaping @MainActor (Slice) -> Void
     ) -> ObservationToken {
-        var lastValue: Slice?
-        if !deliverInitial {
-            lastValue = state[keyPath: keyPath]
-        }
+        var lastSeen = LastSeen<Slice>(deliverInitial ? nil : state[keyPath: keyPath])
         return observe(deliverInitial: deliverInitial, onFinish: onFinish) { newState in
             let nextSlice = newState[keyPath: keyPath]
-            if !PresentationContext.isUnchanged(lastValue, nextSlice) {
-                lastValue = nextSlice
+            if lastSeen.isChanged(by: nextSlice) {
                 handler(nextSlice)
             }
         }
@@ -1031,9 +1021,6 @@ public final class ViewModel<M: StateMachine>: Observable {
                     tracker.willSet(self)
                 }
                 self._state = nextState
-                for tracker in changedDynamic {
-                    tracker.commitSnapshot(nextState)
-                }
                 for tracker in changedDynamic {
                     tracker.didSet(self)
                 }
@@ -1362,11 +1349,10 @@ public final class ScopedViewModel<State: Equatable & Sendable, Intent: Hashable
         deliverInitial: Bool = true,
         _ handler: @escaping @MainActor (Slice) -> Void
     ) -> ObservationToken {
-        var lastValue: Slice? = deliverInitial ? nil : state[keyPath: keyPath]
+        var lastSeen = LastSeen<Slice>(deliverInitial ? nil : state[keyPath: keyPath])
         return observe(deliverInitial: deliverInitial) { newState in
             let nextSlice = newState[keyPath: keyPath]
-            if !PresentationContext.isUnchanged(lastValue, nextSlice) {
-                lastValue = nextSlice
+            if lastSeen.isChanged(by: nextSlice) {
                 handler(nextSlice)
             }
         }
@@ -1415,11 +1401,10 @@ public final class ScopedViewModel<State: Equatable & Sendable, Intent: Hashable
             send: { grandchildIntent in sendToParent(embedIntent(grandchildIntent)) },
             cancel: { grandchildIntent in cancelInParent(embedIntent(grandchildIntent)) },
             observe: { deliverInitial, onFinish, handler in
-                var lastValue: GrandchildState? = deliverInitial ? nil : getParentState()[keyPath: statePath]
+                var lastSeen = LastSeen<GrandchildState>(deliverInitial ? nil : getParentState()[keyPath: statePath])
                 return observeParent(deliverInitial, onFinish) { parentState in
                     let next = parentState[keyPath: statePath]
-                    if !PresentationContext.isUnchanged(lastValue, next) {
-                        lastValue = next
+                    if lastSeen.isChanged(by: next) {
                         handler(next)
                     }
                 }
@@ -1451,14 +1436,13 @@ public final class ScopedViewModel<State: Equatable & Sendable, Intent: Hashable
             send: { grandchildIntent in sendToParent(embedIntent(grandchildIntent)) },
             cancel: { grandchildIntent in cancelInParent(embedIntent(grandchildIntent)) },
             observe: { deliverInitial, onFinish, handler in
-                var lastDelivered: GrandchildState? = deliverInitial
-                    ? nil
-                    : (getParentState()[keyPath: statePath] ?? cache.last)
+                var lastSeen = LastSeen<GrandchildState>(
+                    deliverInitial ? nil : getParentState()[keyPath: statePath] ?? cache.last
+                )
                 return observeParent(deliverInitial, onFinish) { parentState in
                     guard let next = parentState[keyPath: statePath] else { return }
                     cache.last = next
-                    if !PresentationContext.isUnchanged(lastDelivered, next) {
-                        lastDelivered = next
+                    if lastSeen.isChanged(by: next) {
                         handler(next)
                     }
                 }
